@@ -1,0 +1,409 @@
+{
+  "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized store administrator record verified against UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Admin"],
+          "description": "Administrator role designation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin record was created."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Non-PII public profile metadata for a signed-in user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in customer greeting.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Avatar image URL.",
+          "maxLength": 500
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["uid", "displayName", "photoUrl", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated user PII (email, phone) strictly restricted to account owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified customer email.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "description": "Optional contact phone number.",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when record was updated."
+        }
+      },
+      "required": ["uid", "email", "phone", "createdAt", "updatedAt"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "Saved hardware product reference synced to user's Firestore wishlist.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "description": "Catalog product identifier.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "description": "Snapshot product name.",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "sku": {
+          "type": "string",
+          "description": "Snapshot product SKU.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "priceCentavos": {
+          "type": "integer",
+          "description": "Snapshot unit price in centavos."
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Snapshot image URL.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved."
+        }
+      },
+      "required": ["uid", "productId", "productName", "sku", "priceCentavos", "imageUrl", "createdAt"]
+    },
+    "SavedAddress": {
+      "title": "SavedAddress",
+      "description": "Customer shipping address book entry (PII).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Address label such as Home or Office.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "recipientName": {
+          "type": "string",
+          "description": "Recipient full name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Delivery contact number.",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "streetAddress": {
+          "type": "string",
+          "description": "Street, building, barangay.",
+          "minLength": 3,
+          "maxLength": 240
+        },
+        "city": {
+          "type": "string",
+          "description": "City or municipality.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "province": {
+          "type": "string",
+          "description": "Province or region.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "postalCode": {
+          "type": "string",
+          "description": "Postal / ZIP code.",
+          "minLength": 2,
+          "maxLength": 20
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether this is the default delivery address."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "label",
+        "recipientName",
+        "phone",
+        "streetAddress",
+        "city",
+        "province",
+        "postalCode",
+        "isDefault",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupportInquiry": {
+      "title": "SupportInquiry",
+      "description": "Customer hardware, order, warranty, or trade-in support inquiry.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the inquiry submitter.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Submitter display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "authorEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Submitter email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "inquiryType": {
+          "type": "string",
+          "enum": ["General", "Order Support", "Warranty & RMA", "Trade-In / Sell Laptop"],
+          "description": "Category of inquiry."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Short summary subject.",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "message": {
+          "type": "string",
+          "description": "Detailed customer inquiry body.",
+          "minLength": 5,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Open", "In Progress", "Resolved"],
+          "description": "Support resolution workflow status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when submitted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "authorId",
+        "authorName",
+        "authorEmail",
+        "inquiryType",
+        "subject",
+        "message",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreCatalogItem": {
+      "title": "StoreCatalogItem",
+      "description": "Public hardware catalog item synced to Firestore by store admin.",
+      "type": "object",
+      "properties": {
+        "productId": {
+          "type": "string",
+          "description": "Catalog product ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "description": "Unique hardware SKU.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "description": "Product display title.",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe slug.",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "categoryName": {
+          "type": "string",
+          "description": "Category label.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "brandName": {
+          "type": "string",
+          "description": "Brand label.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "priceCentavos": {
+          "type": "integer",
+          "description": "Price in PHP centavos."
+        },
+        "stockQty": {
+          "type": "integer",
+          "description": "Available units in inventory."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Inactive", "Out of Stock"],
+          "description": "Catalog publication state."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when synced."
+        }
+      },
+      "required": [
+        "productId",
+        "sku",
+        "name",
+        "slug",
+        "categoryName",
+        "brandName",
+        "priceCentavos",
+        "stockQty",
+        "status",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Store admin records restricted to verified admins."
+    },
+    "/users/{userId}/profile/public": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public non-PII user display metadata."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only private PII profile info."
+    },
+    "/users/{userId}/wishlist/{productId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "User cloud-synced wishlist items."
+    },
+    "/users/{userId}/addresses/{addressId}": {
+      "schema": { "$ref": "#/entities/SavedAddress" },
+      "description": "Owner-only saved delivery addresses."
+    },
+    "/inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/SupportInquiry" },
+      "description": "Authenticated customer support & trade-in inquiries."
+    },
+    "/storeCatalog/{productId}": {
+      "schema": { "$ref": "#/entities/StoreCatalogItem" },
+      "description": "Active store catalog mirror readable by storefront visitors and managed by admin."
+    }
+  }
+}

@@ -1,0 +1,1587 @@
+import React, { useEffect, useState } from 'react';
+import {
+  BarChart3,
+  Bell,
+  Box,
+  CreditCard,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  PackageCheck,
+  Plus,
+  Search,
+  Settings,
+  Shield,
+  ShoppingBag,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+} from 'recharts';
+import { useApp, useLiveSync } from '../../context/AppContext.tsx';
+import { apiFetch, downloadOrderInvoicePDF, formatPHP } from '../../lib/api.ts';
+import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
+import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
+import {
+  AdminCustomersModule,
+  AdminPaymentsModule,
+  AdminReportsModule,
+  AdminSettingsModule,
+  AdminStaffModule,
+} from './AdminModules.tsx';
+import { AdminLoginPage } from './AdminLoginPage.tsx';
+import type { OrderStatus } from '../../shared/types.ts';
+
+type AdminTab =
+  | 'overview'
+  | 'products'
+  | 'inventory'
+  | 'orders'
+  | 'payments'
+  | 'customers'
+  | 'reports'
+  | 'staff'
+  | 'settings';
+
+export function AdminDashboard() {
+  const { user, authRestoring, logoutSession, navigate, notify } = useApp();
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
+
+  const loadNotifications = () => {
+    if (!user || user.role === 'Customer') return;
+    apiFetch<Record<string, unknown>[]>('/api/notifications?audience=admin')
+      .then(setNotifications)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (!user || user.role === 'Customer') {
+      return;
+    }
+    const q = new URLSearchParams(window.location.search);
+    const t = q.get('tab') as AdminTab | null;
+    if (t) setActiveTab(t);
+    loadNotifications();
+  }, [user]);
+
+  useLiveSync(['orders', 'payments', 'inventory', 'inquiries'], loadNotifications);
+
+  if (authRestoring) {
+    return (
+      <div className="min-h-screen bg-[#07090E] text-slate-300 flex items-center justify-center text-sm">
+        Restoring Admin session...
+      </div>
+    );
+  }
+
+  if (!user || user.role === 'Customer') {
+    return <AdminLoginPage />;
+  }
+
+  if (user.role !== 'Super Admin' && user.role !== 'Admin') {
+    return (
+      <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
+        <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-8 space-y-4 text-center">
+          <Shield className="w-8 h-8 text-emerald-400 mx-auto" />
+          <h1 className="font-display text-xl font-bold text-white">Admin Console Restricted</h1>
+          <p className="text-xs text-slate-400">
+            Your account (<strong>{user.role}</strong>) uses the dedicated Staff Operations Portal instead of the Store Admin Console.
+          </p>
+          <div className="flex gap-3 pt-2">
+            <button
+              onClick={() => navigate('/staff')}
+              className="flex-1 py-2.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-500"
+            >
+              Open Staff Portal
+            </button>
+            <button
+              onClick={() => {
+                logoutSession();
+                navigate('/admin/login');
+              }}
+              className="px-4 py-2.5 rounded-lg border border-white/15 text-xs text-slate-300 hover:bg-white/5"
+            >
+              Log Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const hasPerm = (perm: string) =>
+    user.role === 'Super Admin' || user.permissions.includes('*') || user.permissions.includes(perm);
+
+  const navItems: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }>; perm: string }[] = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard, perm: 'dashboard.view' },
+    { id: 'products', label: 'Products', icon: Box, perm: 'products.manage' },
+    { id: 'inventory', label: 'Inventory', icon: PackageCheck, perm: 'inventory.manage' },
+    { id: 'orders', label: 'Orders', icon: ShoppingBag, perm: 'orders.manage' },
+    { id: 'payments', label: 'Payments', icon: CreditCard, perm: 'payments.view' },
+    { id: 'customers', label: 'Customers', icon: Users, perm: 'customers.manage' },
+    { id: 'reports', label: 'Reports', icon: FileSpreadsheet, perm: 'reports.export' },
+    { id: 'staff', label: 'Admin & Staff', icon: Shield, perm: 'staff.manage' },
+    { id: 'settings', label: 'Settings', icon: Settings, perm: 'settings.manage' },
+  ];
+
+  const allowedNav = navItems.filter((n) => hasPerm(n.perm));
+  const unreadCount = notifications.filter((n) => Number(n.is_read) === 0).length;
+
+  return (
+    <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex">
+      {/* Mobile Sidebar Backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* Sidebar (Sticky / Fixed Viewport Height - Non-Scrollable Menu) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 h-dvh w-64 bg-[#0B0E16] border-r border-white/10 flex flex-col shrink-0 transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-14 px-5 border-b border-white/10 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5">
+            <BrandLogoMark className="w-6 h-6" />
+            <span className="font-display text-sm font-bold tracking-tight text-white">
+              DTB ADMIN CONSOLE
+            </span>
+          </div>
+          <button
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close admin menu"
+            className="lg:hidden text-slate-400 hover:text-white"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="flex-1 px-3 py-2.5 flex flex-col justify-start gap-0.5 overflow-hidden">
+          {allowedNav.map((item) => (
+            <button
+              key={item.id}
+              onClick={() => {
+                setActiveTab(item.id);
+                setSidebarOpen(false);
+              }}
+              className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === item.id
+                  ? 'bg-[#0088FF] text-white'
+                  : 'text-slate-300 hover:bg-white/5 hover:text-white'
+              }`}
+            >
+              <item.icon className="w-4 h-4 shrink-0" />
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="p-3 border-t border-white/10 space-y-1.5 shrink-0 bg-[#0B0E16]">
+          <button
+            onClick={() => {
+              setSidebarOpen(false);
+              navigate('/');
+            }}
+            className="w-full px-3 py-2 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 hover:bg-white/5 inline-flex items-center justify-center gap-2"
+          >
+            <ExternalLink className="w-3.5 h-3.5 text-[#0088FF]" />
+            View Storefront
+          </button>
+          <button
+            onClick={() => {
+              logoutSession();
+              navigate('/admin/login');
+            }}
+            className="w-full px-3 py-2 rounded-lg border border-red-500/25 bg-red-500/5 text-xs font-medium text-red-300 hover:bg-red-500/15 inline-flex items-center justify-center gap-2"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Log Out
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 px-4 sm:px-8 border-b border-white/10 bg-[#0A0D14] flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open admin menu"
+              className="lg:hidden p-2 rounded-lg text-slate-300 hover:bg-white/5"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="text-xs text-slate-400 whitespace-nowrap">
+              Admin Console /{' '}
+              <span className="text-white font-semibold capitalize">{activeTab}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="hidden md:block relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={globalSearch}
+                onChange={(e) => setGlobalSearch(e.target.value)}
+                placeholder="Filter current table..."
+                className="bg-[#0F131C] border border-white/12 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white w-48 lg:w-52"
+              />
+            </div>
+
+            <div className="relative">
+              <button
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Admin notifications"
+                className="p-2 rounded-lg text-slate-300 hover:bg-white/5 relative"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 text-[10px] font-mono text-[#0088FF]">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 bg-[#0F131C] border border-white/15 rounded-xl shadow-xl p-4 z-50 space-y-2 max-h-96 overflow-y-auto">
+                  <div className="flex items-center justify-between pb-2 border-b border-white/10">
+                    <span className="text-xs font-semibold text-white">Admin Alerts</span>
+                    <button
+                      onClick={async () => {
+                        await apiFetch('/api/notifications/read-all', {
+                          method: 'POST',
+                          body: JSON.stringify({ audience: 'admin' }),
+                        });
+                        const list = await apiFetch<Record<string, unknown>[]>('/api/notifications?audience=admin');
+                        setNotifications(list);
+                      }}
+                      className="text-[11px] text-[#0088FF] hover:underline"
+                    >
+                      Mark read
+                    </button>
+                  </div>
+                  {notifications.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-2">No alerts.</p>
+                  ) : (
+                    notifications.slice(0, 12).map((n) => (
+                      <div key={String(n.id)} className="text-xs border-b border-white/8 pb-2">
+                        <p className="font-medium text-white">{String(n.title)}</p>
+                        <p className="text-slate-400 mt-0.5">{String(n.message)}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="text-right hidden xl:block">
+              <p className="text-xs font-semibold text-white">{user.fullName}</p>
+              <p className="text-[11px] text-[#0088FF]">{user.role}</p>
+            </div>
+
+            <PushNotificationControl audience="admin" />
+            <PWAInstallButton compact />
+
+            <button
+              onClick={() => navigate('/')}
+              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#0088FF]" />
+              <span className="hidden sm:inline">View Storefront</span>
+            </button>
+            <button
+              onClick={() => {
+                logoutSession();
+                navigate('/admin/login');
+              }}
+              className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Log Out</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'overview' && <AdminOverviewModule onNavigateTab={setActiveTab} />}
+          {activeTab === 'products' && <AdminProductsModule searchFilter={globalSearch} />}
+          {activeTab === 'inventory' && <AdminInventoryModule searchFilter={globalSearch} />}
+          {activeTab === 'orders' && <AdminOrdersModule searchFilter={globalSearch} />}
+          {activeTab === 'payments' && (
+            <AdminPaymentsModule
+              canVerify={hasPerm('payments.verify')}
+              canRefund={hasPerm('payments.refund')}
+            />
+          )}
+          {activeTab === 'customers' && <AdminCustomersModule />}
+          {activeTab === 'reports' && <AdminReportsModule />}
+          {activeTab === 'staff' && <AdminStaffModule />}
+          {activeTab === 'settings' && <AdminSettingsModule />}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) => void }) {
+  const [overview, setOverview] = useState<{
+    kpis: Record<string, number>;
+    charts: {
+      dailySales: { period: string; revenue_centavos: number; order_count: number }[];
+      weeklySales: { period: string; revenue_centavos: number; order_count: number }[];
+      monthlySales: { period: string; revenue_centavos: number; order_count: number }[];
+      yearlySales: { period: string; revenue_centavos: number; order_count: number }[];
+    };
+    recentOrders: Record<string, unknown>[];
+    recentPayments: Record<string, unknown>[];
+    topProducts: Record<string, unknown>[];
+    inventoryAlerts: Record<string, unknown>[];
+  } | null>(null);
+  const [chartHorizon, setChartHorizon] = useState<'dailySales' | 'weeklySales' | 'monthlySales' | 'yearlySales'>('dailySales');
+
+  const loadOverview = () => {
+    apiFetch<typeof overview>('/api/admin/overview').then(setOverview).catch(() => {});
+  };
+
+  useEffect(() => {
+    loadOverview();
+  }, []);
+
+  useLiveSync(['products', 'inventory', 'orders', 'payments'], loadOverview);
+
+  if (!overview) {
+    return <div className="text-sm text-slate-400">Loading real-time store metrics...</div>;
+  }
+
+  const k = overview.kpis;
+  const chartData = (overview.charts[chartHorizon] || []).map((pt) => ({
+    period: pt.period,
+    revenuePhp: Math.round(pt.revenue_centavos / 100),
+    orders: pt.order_count,
+  }));
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
+            Operations Overview
+          </h1>
+          <p className="text-xs text-slate-400 mt-1">
+            Live metrics aggregated from centralized order, payment, and inventory database tables.
+          </p>
+        </div>
+      </div>
+
+      {/* 10 Core KPIs */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+        {[
+          { label: 'Total Revenue', val: formatPHP(k.totalRevenueCentavos) },
+          { label: 'Total Orders', val: String(k.totalOrders) },
+          { label: 'Total Customers', val: String(k.totalCustomers) },
+          { label: 'Total Products', val: String(k.totalProducts) },
+          { label: 'Units Sold (Paid)', val: String(k.totalUnitsSold) },
+          { label: 'Pending Orders', val: String(k.pendingOrders) },
+          { label: 'Pending Payments', val: String(k.pendingPayments) },
+          { label: 'Successful Payments', val: String(k.successfulPayments) },
+          { label: 'Failed Transactions', val: String(k.failedPayments) },
+          { label: 'Low Stock Alerts', val: String(k.lowStockProducts) },
+        ].map((card) => (
+          <div key={card.label} className="bg-[#0F131C] border border-white/10 rounded-xl p-4">
+            <p className="text-xs text-slate-400">{card.label}</p>
+            <p className="font-mono text-lg sm:text-xl font-bold tabular-nums text-white mt-1.5">
+              {card.val}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      {/* Sales Chart (Daily / Weekly / Monthly / Yearly) */}
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-[#0088FF]" />
+            <h2 className="font-display text-base font-semibold text-white">
+              Revenue Analytics (PHP)
+            </h2>
+          </div>
+          <div className="inline-flex p-1 bg-[#07090E] border border-white/10 rounded-lg">
+            {[
+              { id: 'dailySales', label: 'Daily' },
+              { id: 'weeklySales', label: 'Weekly' },
+              { id: 'monthlySales', label: 'Monthly' },
+              { id: 'yearlySales', label: 'Yearly' },
+            ].map((h) => (
+              <button
+                key={h.id}
+                onClick={() => setChartHorizon(h.id as typeof chartHorizon)}
+                className={`px-3 py-1 rounded text-xs font-medium ${
+                  chartHorizon === h.id ? 'bg-[#0088FF] text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {h.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="h-72">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={chartData}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
+              <XAxis dataKey="period" stroke="#94A3B8" fontSize={12} />
+              <YAxis stroke="#94A3B8" fontSize={12} />
+              <Tooltip
+                contentStyle={{ backgroundColor: '#0F131C', border: '1px solid rgba(255,255,255,0.12)' }}
+              />
+              <Area
+                type="monotone"
+                dataKey="revenuePhp"
+                stroke="#0088FF"
+                fill="#0088FF"
+                fillOpacity={0.18}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* Recent Orders & Payments + Top Products & Alerts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Recent Orders</h3>
+            <button onClick={() => onNavigateTab('orders')} className="text-xs text-[#0088FF] hover:underline">
+              Manage Orders
+            </button>
+          </div>
+          {overview.recentOrders.map((o) => (
+            <div key={String(o.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+              <div>
+                <p className="font-mono text-white">
+                  {String(o.order_number)}
+                  {Number(o.is_simulated) === 1 ? ' (Simulated)' : ''}
+                </p>
+                <p className="text-slate-400">{String(o.customer_name)} · {String(o.order_status)}</p>
+              </div>
+              <span className="font-mono tabular-nums text-white">{formatPHP(Number(o.total_centavos))}</span>
+            </div>
+          ))}
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Recent PayMongo Payments</h3>
+            <button onClick={() => onNavigateTab('payments')} className="text-xs text-[#0088FF] hover:underline">
+              View Ledger
+            </button>
+          </div>
+          {overview.recentPayments.map((p) => (
+            <div key={String(p.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+              <div>
+                <p className="font-mono text-white">{String(p.transaction_ref)}</p>
+                <p className="text-slate-400">
+                  {String(p.payment_method)} · {String(p.status)}
+                </p>
+              </div>
+              <span className="font-mono tabular-nums text-white">{formatPHP(Number(p.amount_centavos))}</span>
+            </div>
+          ))}
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white">Top-Selling Products</h3>
+          {overview.topProducts.map((tp) => (
+            <div key={String(tp.sku)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+              <div>
+                <p className="text-white font-medium">{String(tp.product_name)}</p>
+                <p className="font-mono text-slate-400">{String(tp.sku)} · {String(tp.units_sold)} sold</p>
+              </div>
+              <span className="font-mono tabular-nums text-[#0088FF]">
+                {formatPHP(Number(tp.revenue_centavos))}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Inventory Alerts</h3>
+            <button onClick={() => onNavigateTab('inventory')} className="text-xs text-[#0088FF] hover:underline">
+              Restock Now
+            </button>
+          </div>
+          {overview.inventoryAlerts.length === 0 ? (
+            <p className="text-xs text-slate-400">All SKUs are above low-stock thresholds.</p>
+          ) : (
+            overview.inventoryAlerts.map((al) => (
+              <div key={String(al.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+                <span className="text-slate-200">{String(al.name)}</span>
+                <span className="font-mono text-amber-400 tabular-nums">
+                  {String(al.stock_qty)} left
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
+  const { categories, brands, notify } = useApp();
+  const [products, setProducts] = useState<Record<string, unknown>[]>([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+
+  const [name, setName] = useState('');
+  const [sku, setSku] = useState('');
+  const [brandId, setBrandId] = useState(1);
+  const [categoryId, setCategoryId] = useState(1);
+  const [model, setModel] = useState('');
+  const [pricePeso, setPricePeso] = useState('');
+  const [salePricePeso, setSalePricePeso] = useState('');
+  const [stockQty, setStockQty] = useState('10');
+  const [warrantyInfo, setWarrantyInfo] = useState('1 Year Local Distributor Warranty');
+  const [status, setStatus] = useState('Active');
+  const [isFeatured, setIsFeatured] = useState(false);
+  const [imageUrl, setImageUrl] = useState('/src/assets/images/gpu_flagship_card_1796350820485.jpg');
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [description, setDescription] = useState('');
+
+  const load = () => {
+    apiFetch<Record<string, unknown>[]>('/api/admin/products').then(setProducts).catch(() => {});
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  useLiveSync(['products', 'inventory'], load);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setName('');
+    setSku('');
+    setBrandId(brands[0]?.id || 1);
+    setCategoryId(categories[0]?.id || 1);
+    setModel('');
+    setPricePeso('');
+    setSalePricePeso('');
+    setStockQty('10');
+    setWarrantyInfo('1 Year Local Distributor Warranty');
+    setStatus('Active');
+    setIsFeatured(false);
+    setImageUrl('/src/assets/images/gpu_flagship_card_1796350820485.jpg');
+    setUploadingImage(false);
+    setDescription('');
+    setModalOpen(true);
+  };
+
+  const openEdit = (p: Record<string, unknown>) => {
+    setEditingId(Number(p.id));
+    setName(String(p.name));
+    setSku(String(p.sku));
+    setBrandId(Number(p.brand_id));
+    setCategoryId(Number(p.category_id));
+    setModel(String(p.model || ''));
+    setPricePeso(String(Number(p.price_centavos) / 100));
+    setSalePricePeso(p.sale_price_centavos ? String(Number(p.sale_price_centavos) / 100) : '');
+    setStockQty(String(p.stock_qty ?? 0));
+    setWarrantyInfo(String(p.warranty_info || ''));
+    setStatus(String(p.status));
+    setIsFeatured(Number(p.is_featured) === 1);
+    setImageUrl(p.primary_image ? String(p.primary_image) : '/src/assets/images/pc_chassis_airflow_1796350821547.jpg');
+    setUploadingImage(false);
+    setDescription(String(p.description || ''));
+    setModalOpen(true);
+  };
+
+  const handlePhotoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+    const lowerName = file.name.toLowerCase();
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/pjpeg', 'image/webp', 'image/gif'];
+    const allowedExt = /\.(png|jpe?g|jfif|webp|gif)$/.test(lowerName);
+    if (!allowedTypes.includes(file.type) && !allowedExt) {
+      notify('Please select a PNG, JPG, WEBP, or GIF image file.', 'error');
+      inputEl.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      notify('Selected image must be smaller than 5 MB.', 'error');
+      inputEl.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => {
+      notify('Unable to read the selected image file.', 'error');
+      inputEl.value = '';
+    };
+    reader.onload = async () => {
+      let dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        inputEl.value = '';
+        return;
+      }
+      if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)) {
+        const extMatch = lowerName.match(/\.(png|jpe?g|jfif|webp|gif)$/);
+        const mime = extMatch?.[1] === 'png'
+          ? 'image/png'
+          : extMatch?.[1] === 'webp'
+          ? 'image/webp'
+          : extMatch?.[1] === 'gif'
+          ? 'image/gif'
+          : 'image/jpeg';
+        const base64Part = dataUrl.split(',')[1] || '';
+        if (base64Part) {
+          dataUrl = `data:${mime};base64,${base64Part}`;
+        }
+      }
+      setUploadingImage(true);
+      try {
+        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, filename: file.name }),
+        });
+        setImageUrl(payload.imageUrl);
+        notify('Product photo uploaded from your files.', 'success');
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Unable to upload product photo.', 'error');
+      } finally {
+        setUploadingImage(false);
+        inputEl.value = '';
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (uploadingImage || savingProduct) return;
+    if (!Number(pricePeso) || Number(pricePeso) <= 0) {
+      notify('Please enter a valid positive price in PHP.', 'error');
+      return;
+    }
+    setSavingProduct(true);
+    try {
+      if (editingId) {
+        await apiFetch(`/api/admin/products/${editingId}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            name,
+            sku,
+            brandId,
+            categoryId,
+            model,
+            pricePeso: Number(pricePeso),
+            salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+            stockQty: Number(stockQty),
+            warrantyInfo,
+            status,
+            isFeatured,
+            imageUrl: imageUrl.trim(),
+            description,
+          }),
+        });
+        notify('Product updated.', 'success');
+      } else {
+        await apiFetch('/api/admin/products', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            sku,
+            brandId,
+            categoryId,
+            model,
+            pricePeso: Number(pricePeso),
+            salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+            stockQty: Number(stockQty),
+            warrantyInfo,
+            status,
+            isFeatured,
+            imageUrl: imageUrl.trim(),
+            description,
+          }),
+        });
+        notify('Product created.', 'success');
+      }
+      setModalOpen(false);
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to save product.', 'error');
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const filtered = products.filter(
+    (p) =>
+      String(p.name).toLowerCase().includes(searchFilter.toLowerCase()) ||
+      String(p.sku).toLowerCase().includes(searchFilter.toLowerCase())
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <h2 className="font-display text-2xl font-bold text-white">Product Catalog Management</h2>
+        <button
+          onClick={openCreate}
+          className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
+        >
+          <Plus className="w-4 h-4" />
+          Add Product
+        </button>
+      </div>
+
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-white/10 text-slate-400">
+            <tr>
+              <th className="py-3 px-4">Photo</th>
+              <th className="py-3 px-4">SKU</th>
+              <th className="py-3 px-4">Product Name</th>
+              <th className="py-3 px-4">Category</th>
+              <th className="py-3 px-4 text-right">Price</th>
+              <th className="py-3 px-4 text-right">Stock</th>
+              <th className="py-3 px-4">Status</th>
+              <th className="py-3 px-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/8">
+            {filtered.length === 0 ? (
+              <tr>
+                <td colSpan={8} className="py-10 px-4 text-center text-slate-400">
+                  {products.length === 0
+                    ? 'No products yet. Click Add Product to create your first listing.'
+                    : 'No products match your search.'}
+                </td>
+              </tr>
+            ) : (
+              filtered.map((p) => (
+                <tr key={String(p.id)} className="hover:bg-white/[0.02]">
+                <td className="py-2.5 px-4">
+                  <div className="w-12 h-9 rounded-md overflow-hidden bg-[#07090E] border border-white/10">
+                    <ProductImage
+                      key={`${String(p.id)}-${String(p.primary_image || '')}`}
+                      src={String(p.primary_image || '')}
+                      alt={String(p.name)}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                </td>
+                <td className="py-3 px-4 font-mono text-slate-300">{String(p.sku)}</td>
+                <td className="py-3 px-4 font-medium text-white">
+                  {String(p.name)}
+                  {Number(p.is_featured) === 1 && (
+                    <span className="ml-2 text-[11px] text-[#0088FF]">Featured</span>
+                  )}
+                </td>
+                <td className="py-3 px-4 text-slate-400">{String(p.category_name)}</td>
+                <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
+                  {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
+                </td>
+                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                  {String(p.stock_qty ?? 0)}
+                </td>
+                <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
+                <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
+                  <button onClick={() => openEdit(p)} className="text-[#0088FF] hover:underline">
+                    Edit
+                  </button>
+                  <button
+                    onClick={async () => {
+                      const res = await apiFetch<{ message: string }>(`/api/admin/products/${String(p.id)}`, {
+                        method: 'DELETE',
+                      });
+                      notify(res.message, 'info');
+                      load();
+                    }}
+                    className="text-red-400 hover:underline"
+                  >
+                    Delete
+                  </button>
+                </td>
+              </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <form
+            onSubmit={handleSave}
+            className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <h3 className="font-display text-lg font-bold text-white">
+              {editingId ? 'Edit Product' : 'Add New Product'}
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Product Name"
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                required
+                value={sku}
+                onChange={(e) => setSku(e.target.value)}
+                placeholder="SKU (e.g. DTB-GPU-5080)"
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white uppercase font-mono"
+              />
+              <select
+                value={brandId}
+                onChange={(e) => setBrandId(Number(e.target.value))}
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                {brands.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(Number(e.target.value))}
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.parent_group})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                required
+                value={pricePeso}
+                onChange={(e) => setPricePeso(e.target.value)}
+                placeholder="Price in PHP (₱)"
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+              />
+              <input
+                type="number"
+                value={salePricePeso}
+                onChange={(e) => setSalePricePeso(e.target.value)}
+                placeholder="Sale Price PHP (Optional)"
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+              />
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Stock Quantity</label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={stockQty}
+                  onChange={(e) => setStockQty(e.target.value)}
+                  placeholder="Stock Qty"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                />
+              </div>
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value)}
+                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                <option value="Active">Active</option>
+                <option value="Inactive">Inactive</option>
+                <option value="Out of Stock">Out of Stock</option>
+              </select>
+            </div>
+            <input
+              type="text"
+              value={warrantyInfo}
+              onChange={(e) => setWarrantyInfo(e.target.value)}
+              placeholder="Warranty Details"
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            />
+            <div className="bg-[#07090E] border border-white/10 rounded-lg p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
+                <div className="w-32 aspect-[4/3] rounded-lg overflow-hidden bg-[#0F131C] border border-white/10 shrink-0">
+                  <ProductImage
+                    key={imageUrl}
+                    src={imageUrl}
+                    alt={name || 'Product Preview'}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="flex-1 space-y-2 w-full">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="cursor-pointer px-3.5 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap">
+                      <Upload className="w-3.5 h-3.5" />
+                      {uploadingImage ? 'Uploading Photo...' : 'Upload Photo from Files'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        disabled={uploadingImage}
+                        onChange={handlePhotoFileChange}
+                        className="sr-only"
+                      />
+                    </label>
+                    <span className="text-[11px] text-slate-400">
+                      PNG, JPG, WEBP, GIF (max 5 MB)
+                    </span>
+                  </div>
+                  <select
+                    value={
+                      [
+                        '/src/assets/images/gpu_flagship_card_1796350820485.jpg',
+                        '/src/assets/images/cpu_processor_chip_1796350820748.jpg',
+                        '/src/assets/images/motherboard_flagship_1796350821853.jpg',
+                        '/src/assets/images/pc_chassis_airflow_1796350821547.jpg',
+                        '/src/assets/images/gaming_peripheral_desk_1796350821776.jpg',
+                        '/src/assets/images/hero_custom_workstation_1796350819942.jpg',
+                      ].includes(imageUrl)
+                        ? imageUrl
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (e.target.value) setImageUrl(e.target.value);
+                    }}
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                  >
+                    <option value="">
+                      {imageUrl.startsWith('/uploads/') ? 'Using Uploaded Local Photo' : 'Select Studio Preset (Optional)'}
+                    </option>
+                    <option value="/src/assets/images/gpu_flagship_card_1796350820485.jpg">Studio Image: Graphics Card</option>
+                    <option value="/src/assets/images/cpu_processor_chip_1796350820748.jpg">Studio Image: CPU Processor</option>
+                    <option value="/src/assets/images/motherboard_flagship_1796350821853.jpg">Studio Image: Motherboard</option>
+                    <option value="/src/assets/images/pc_chassis_airflow_1796350821547.jpg">Studio Image: Airflow Chassis</option>
+                    <option value="/src/assets/images/gaming_peripheral_desk_1796350821776.jpg">Studio Image: Peripherals</option>
+                    <option value="/src/assets/images/hero_custom_workstation_1796350819942.jpg">Studio Image: Custom Workstation</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={imageUrl}
+                    onChange={(e) => setImageUrl(e.target.value)}
+                    placeholder="Image URL or /uploads/products/... path"
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-1.5 text-xs text-slate-300 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+            <textarea
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Product Description"
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            />
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={isFeatured}
+                onChange={(e) => setIsFeatured(e.target.checked)}
+              />
+              Feature on Storefront Homepage
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-white/15 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={uploadingImage || savingProduct}
+                className="px-5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {uploadingImage ? 'Uploading Photo...' : savingProduct ? 'Saving...' : 'Save Product'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
+  const { notify } = useApp();
+  const [data, setData] = useState<{
+    stockList: Record<string, unknown>[];
+    logs: Record<string, unknown>[];
+  }>({ stockList: [], logs: [] });
+  const [adjustTarget, setAdjustTarget] = useState<Record<string, unknown> | null>(null);
+  const [actionType, setActionType] = useState<'in' | 'out' | 'set'>('in');
+  const [quantity, setQuantity] = useState('5');
+
+  const load = () => {
+    apiFetch<typeof data>('/api/admin/inventory').then(setData).catch(() => {});
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  useLiveSync(['inventory', 'products'], load);
+
+  const handleAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustTarget) return;
+    try {
+      await apiFetch('/api/admin/inventory/adjust', {
+        method: 'POST',
+        body: JSON.stringify({
+          productId: adjustTarget.id,
+          actionType,
+          quantity: Number(quantity),
+        }),
+      });
+      notify('Inventory updated and logged.', 'success');
+      setAdjustTarget(null);
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Stock adjustment failed.', 'error');
+    }
+  };
+
+  const filtered = data.stockList.filter(
+    (s) =>
+      String(s.name).toLowerCase().includes(searchFilter.toLowerCase()) ||
+      String(s.sku).toLowerCase().includes(searchFilter.toLowerCase())
+  );
+
+  return (
+    <div className="space-y-8">
+      <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
+
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-white/10 text-slate-400">
+            <tr>
+              <th className="py-3 px-4">SKU</th>
+              <th className="py-3 px-4">Product</th>
+              <th className="py-3 px-4">Category</th>
+              <th className="py-3 px-4 text-right">Current Stock</th>
+              <th className="py-3 px-4 text-right">Threshold</th>
+              <th className="py-3 px-4">Status</th>
+              <th className="py-3 px-4 text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/8">
+            {filtered.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="py-8 px-4 text-center text-slate-400">
+                  No inventory records yet.
+                </td>
+              </tr>
+            ) : (
+              filtered.map((item) => {
+                const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
+                return (
+                  <tr key={String(item.id)}>
+                  <td className="py-3 px-4 font-mono text-slate-300">{String(item.sku)}</td>
+                  <td className="py-3 px-4 text-white font-medium">{String(item.name)}</td>
+                  <td className="py-3 px-4 text-slate-400">{String(item.category_name)}</td>
+                  <td className={`py-3 px-4 text-right font-mono tabular-nums ${low ? 'text-amber-400 font-bold' : 'text-white'}`}>
+                    {String(item.stock_qty)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
+                    {String(item.low_stock_threshold)}
+                  </td>
+                  <td className="py-3 px-4 text-slate-300">{String(item.status)}</td>
+                  <td className="py-3 px-4 text-right">
+                    <button
+                      onClick={() => {
+                        setAdjustTarget(item);
+                        setActionType('set');
+                        setQuantity(String(item.stock_qty ?? 0));
+                      }}
+                      className="text-[#0088FF] hover:underline font-medium"
+                    >
+                      Edit Stock
+                    </button>
+                  </td>
+                </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+        <h3 className="text-sm font-semibold text-white">Immutable Inventory Movement Logs</h3>
+        <div className="overflow-x-auto max-h-72 overflow-y-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-white/10 text-slate-400">
+              <tr>
+                <th className="py-2 pr-3">Date</th>
+                <th className="py-2 pr-3">SKU</th>
+                <th className="py-2 pr-3">Product</th>
+                <th className="py-2 pr-3 text-right">Prev</th>
+                <th className="py-2 pr-3 text-right">Change</th>
+                <th className="py-2 pr-3 text-right">New</th>
+                <th className="py-2 pr-3">Staff</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/8">
+              {data.logs.map((l) => (
+                <tr key={String(l.id)}>
+                  <td className="py-2 pr-3 font-mono text-slate-400">
+                    {new Date(String(l.created_at)).toLocaleString('en-PH')}
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-slate-300">{String(l.sku)}</td>
+                  <td className="py-2 pr-3 text-white">{String(l.product_name)}</td>
+                  <td className="py-2 pr-3 text-right font-mono tabular-nums text-slate-400">
+                    {String(l.previous_stock)}
+                  </td>
+                  <td className="py-2 pr-3 text-right font-mono tabular-nums text-[#0088FF]">
+                    {Number(l.quantity_changed) > 0 ? `+${String(l.quantity_changed)}` : String(l.quantity_changed)}
+                  </td>
+                  <td className="py-2 pr-3 text-right font-mono tabular-nums text-white">
+                    {String(l.new_stock)}
+                  </td>
+                  <td className="py-2 pr-3 text-slate-400">{String(l.staff_name || 'System')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {adjustTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <form
+            onSubmit={handleAdjust}
+            className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4"
+          >
+            <h3 className="font-display text-lg font-bold text-white">
+              Adjust Stock: {String(adjustTarget.sku)}
+            </h3>
+            <p className="text-xs text-slate-400">
+              Current Stock: {String(adjustTarget.stock_qty)} units
+            </p>
+            <select
+              value={actionType}
+              onChange={(e) => {
+                const next = e.target.value as 'in' | 'out' | 'set';
+                setActionType(next);
+                setQuantity(next === 'set' ? String(adjustTarget.stock_qty ?? 0) : '1');
+              }}
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            >
+              <option value="set">Set Exact Count</option>
+              <option value="in">Stock In (+ Add Units)</option>
+              <option value="out">Stock Out (- Deduct Units)</option>
+            </select>
+            <input
+              type="number"
+              min={actionType === 'set' ? 0 : 1}
+              required
+              value={quantity}
+              onChange={(e) => setQuantity(e.target.value)}
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                className="px-4 py-2 rounded-lg border border-white/15 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold">
+                Save Adjustment
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
+  const { notify, settings, refreshSettings } = useApp();
+  const [orders, setOrders] = useState<Record<string, unknown>[]>([]);
+  const [selectedOrder, setSelectedOrder] = useState<Record<string, unknown> | null>(null);
+  const [carrier, setCarrier] = useState('');
+  const [trackingNumber, setTrackingNumber] = useState('');
+  const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
+    settings.shipping_mode === 'flat'
+      ? 'flat'
+      : settings.shipping_mode === 'distance'
+      ? 'distance'
+      : 'free'
+  );
+  const [baseShippingFeePeso, setBaseShippingFeePeso] = useState(() =>
+    String(Number(settings.shipping_base_fee_centavos ?? '0') / 100)
+  );
+  const [shippingFeePeso, setShippingFeePeso] = useState(() =>
+    String(Number(settings.shipping_flat_fee_centavos ?? '0') / 100)
+  );
+  const [freeThresholdPeso, setFreeThresholdPeso] = useState(() =>
+    String(Number(settings.free_shipping_threshold_centavos ?? '0') / 100)
+  );
+  const [savingShippingFee, setSavingShippingFee] = useState(false);
+
+  const load = () => {
+    apiFetch<Record<string, unknown>[]>('/api/admin/orders')
+      .then((res) => {
+        setOrders(res);
+        setSelectedOrder((prev) =>
+          prev ? res.find((o) => Number(o.id) === Number(prev.id)) ?? null : null
+        );
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    load();
+    apiFetch<{ settings: Record<string, string> }>('/api/admin/settings')
+      .then((res) => {
+        setShippingMode(
+          res.settings.shipping_mode === 'flat'
+            ? 'flat'
+            : res.settings.shipping_mode === 'distance'
+            ? 'distance'
+            : 'free'
+        );
+        setBaseShippingFeePeso(
+          String(Number(res.settings.shipping_base_fee_centavos ?? '0') / 100)
+        );
+        setShippingFeePeso(
+          String(Number(res.settings.shipping_flat_fee_centavos ?? '0') / 100)
+        );
+        setFreeThresholdPeso(
+          String(Number(res.settings.free_shipping_threshold_centavos ?? '0') / 100)
+        );
+      })
+      .catch(() => {});
+  }, []);
+
+  useLiveSync(['orders', 'payments', 'settings'], load);
+
+  const handleSaveShippingRates = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingShippingFee(true);
+    try {
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          shipping_mode: shippingMode,
+          shipping_base_fee_centavos: String(
+            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
+          ),
+          shipping_flat_fee_centavos: String(
+            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(shippingFeePeso) || 0) * 100)
+          ),
+          free_shipping_threshold_centavos: String(
+            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
+          ),
+        }),
+      });
+      await refreshSettings();
+      notify('Delivery shipping settings updated.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to update shipping fee.', 'error');
+    } finally {
+      setSavingShippingFee(false);
+    }
+  };
+
+  const statuses: OrderStatus[] = [
+    'Pending Payment',
+    'Paid',
+    'Processing',
+    'Preparing Order',
+    'Ready for Pickup',
+    'Shipped',
+    'Out for Delivery',
+    'Delivered',
+    'Cancelled',
+  ];
+
+  const filtered = orders.filter(
+    (o) =>
+      String(o.order_number).toLowerCase().includes(searchFilter.toLowerCase()) ||
+      String(o.customer_name).toLowerCase().includes(searchFilter.toLowerCase())
+  );
+
+  return (
+    <div className="space-y-6">
+      <h2 className="font-display text-2xl font-bold text-white">Order Fulfillment Management</h2>
+
+      <form
+        onSubmit={handleSaveShippingRates}
+        className="bg-[#0F131C] border border-white/10 rounded-xl p-5 flex flex-col lg:flex-row lg:items-end justify-between gap-4"
+      >
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold text-white">Delivery Shipping Configuration</h3>
+          <p className="text-xs text-slate-400">
+            {shippingMode === 'free'
+              ? 'No Shipping Fee (₱0.00) — customer checkout total equals the direct product subtotal.'
+              : shippingMode === 'distance'
+              ? 'Automatic distance-based courier fee from Davao City Hub (Shopee/TikTok style). Store Pick Up is always ₱0.00.'
+              : 'Fixed flat rate for Door-to-Door Delivery checkout. Store Pick Up is always ₱0.00.'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Mode</label>
+            <select
+              value={shippingMode}
+              onChange={(e) => {
+                const next =
+                  e.target.value === 'flat'
+                    ? 'flat'
+                    : e.target.value === 'distance'
+                    ? 'distance'
+                    : 'free';
+                setShippingMode(next);
+                if (next === 'distance' && Number(baseShippingFeePeso) === 0) {
+                  setBaseShippingFeePeso('45');
+                }
+                if (next === 'flat' && Number(shippingFeePeso) === 0) {
+                  setShippingFeePeso('150');
+                }
+              }}
+              className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+            >
+              <option value="free">No Shipping Fee (Direct Total — ₱0.00)</option>
+              <option value="distance">Auto Distance</option>
+              <option value="flat">Flat Rate</option>
+            </select>
+          </div>
+          {shippingMode !== 'free' && (
+            <>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  {shippingMode === 'distance' ? 'Davao Base Fee (₱)' : 'Flat Shipping Fee (₱)'}
+                </label>
+                {shippingMode === 'distance' ? (
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    value={baseShippingFeePeso}
+                    onChange={(e) => setBaseShippingFeePeso(e.target.value)}
+                    className="w-32 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
+                  />
+                ) : (
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={shippingFeePeso}
+                    onChange={(e) => setShippingFeePeso(e.target.value)}
+                    className="w-32 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Free Shipping Min. Order (₱)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={freeThresholdPeso}
+                  onChange={(e) => setFreeThresholdPeso(e.target.value)}
+                  className="w-40 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
+                />
+              </div>
+            </>
+          )}
+          <button
+            type="submit"
+            disabled={savingShippingFee}
+            className="px-4 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+          >
+            {savingShippingFee ? 'Saving...' : 'Save Shipping Setting'}
+          </button>
+        </div>
+      </form>
+
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-white/10 text-slate-400">
+            <tr>
+              <th className="py-3 px-4">Order No.</th>
+              <th className="py-3 px-4">Customer</th>
+              <th className="py-3 px-4">Fulfillment</th>
+              <th className="py-3 px-4">Date</th>
+              <th className="py-3 px-4 text-right">Shipping</th>
+              <th className="py-3 px-4 text-right">Total</th>
+              <th className="py-3 px-4">Payment</th>
+              <th className="py-3 px-4">Order Status</th>
+              <th className="py-3 px-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/8">
+            {filtered.map((o) => (
+              <tr key={String(o.id)}>
+                <td className="py-3 px-4 font-mono text-white">
+                  {String(o.order_number)}
+                  {Number(o.is_simulated) === 1 && (
+                    <span className="ml-1.5 text-[11px] text-amber-400">(Sim)</span>
+                  )}
+                </td>
+                <td className="py-3 px-4 text-slate-200">{String(o.customer_name)}</td>
+                <td className="py-3 px-4 text-slate-300">
+                  {String(o.shipping_method || 'Door-to-Door Delivery')}
+                </td>
+                <td className="py-3 px-4 text-slate-400 tabular-nums">
+                  {new Date(String(o.created_at)).toLocaleDateString('en-PH')}
+                </td>
+                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
+                  {Number(o.shipping_fee_centavos) === 0
+                    ? 'Free'
+                    : formatPHP(Number(o.shipping_fee_centavos))}
+                </td>
+                <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
+                  {formatPHP(Number(o.total_centavos))}
+                </td>
+                <td className="py-3 px-4 text-slate-300">{String(o.payment_status)}</td>
+                <td className="py-3 px-4">
+                  <select
+                    value={String(o.order_status)}
+                    onChange={async (e) => {
+                      await apiFetch(`/api/admin/orders/${String(o.id)}/status`, {
+                        method: 'PUT',
+                        body: JSON.stringify({ orderStatus: e.target.value }),
+                      });
+                      notify('Order status updated.', 'success');
+                      load();
+                    }}
+                    className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
+                  >
+                    {statuses.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
+                  <button
+                    onClick={() => {
+                      setSelectedOrder(o);
+                      setCarrier(String(o.carrier || 'LBC Express'));
+                      setTrackingNumber(String(o.tracking_number || ''));
+                    }}
+                    className="text-[#0088FF] hover:underline"
+                  >
+                    View / Track
+                  </button>
+                  <button
+                    onClick={() => downloadOrderInvoicePDF(o as never)}
+                    className="text-slate-300 hover:text-white inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3 h-3" />
+                    Invoice
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {selectedOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <div className="w-full max-w-xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-5">
+            <div className="flex justify-between items-center">
+              <h3 className="font-display text-lg font-bold text-white">
+                Order {String(selectedOrder.order_number)}
+              </h3>
+              <button onClick={() => setSelectedOrder(null)} className="text-xs text-slate-400">
+                Close
+              </button>
+            </div>
+            <div className="text-xs text-slate-300 space-y-1">
+              <p>Customer: {String(selectedOrder.customer_name)} ({String(selectedOrder.customer_email)})</p>
+              <p>
+                Fulfillment: {String(selectedOrder.shipping_method || 'Door-to-Door Delivery')} · Shipping Fee:{' '}
+                {Number(selectedOrder.shipping_fee_centavos) === 0
+                  ? 'Free (₱0.00)'
+                  : formatPHP(Number(selectedOrder.shipping_fee_centavos))}
+              </p>
+              <p>
+                Address: {String(selectedOrder.shipping_address)}, {String(selectedOrder.city)},{' '}
+                {String(selectedOrder.province)} {String(selectedOrder.postal_code)}
+              </p>
+            </div>
+            <div className="border-t border-white/10 pt-3 space-y-1.5 text-xs">
+              {((selectedOrder.items as Record<string, unknown>[]) || []).map((it) => (
+                <div key={String(it.id)} className="flex justify-between text-slate-200">
+                  <span>{String(it.product_name)} × {String(it.quantity)}</span>
+                  <span className="font-mono">{formatPHP(Number(it.line_total_centavos))}</span>
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await apiFetch(`/api/admin/orders/${String(selectedOrder.id)}/shipping`, {
+                  method: 'PUT',
+                  body: JSON.stringify({ carrier, trackingNumber }),
+                });
+                notify('Tracking details updated.', 'success');
+                setSelectedOrder(null);
+                load();
+              }}
+              className="border-t border-white/10 pt-4 space-y-3"
+            >
+              <p className="text-xs font-semibold text-white">Shipping & Tracking Assignment</p>
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  value={carrier}
+                  onChange={(e) => setCarrier(e.target.value)}
+                  placeholder="Courier / Carrier"
+                  className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                />
+                <input
+                  type="text"
+                  value={trackingNumber}
+                  onChange={(e) => setTrackingNumber(e.target.value)}
+                  placeholder="Tracking Number"
+                  className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold">
+                Save Tracking Info
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

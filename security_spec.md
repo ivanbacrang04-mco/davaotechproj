@@ -1,0 +1,26 @@
+# Security Specification (`security_spec.md`)
+
+## 1. Data Invariants
+
+1. **Identity Integrity**: Every user-owned document (`UserPublicProfile`, `UserPrivateInfo`, `WishlistItem`, `SavedAddress`, `SupportInquiry`) must store the authenticated caller's `request.auth.uid` matching both the path variable (when nested under `/users/{userId}`) and the document's `uid` or `authorId` field.
+2. **Email Verification Gate**: All authenticated writes and PII reads require `request.auth != null && request.auth.token.email_verified == true`.
+3. **PII Isolation**: Private contact info (`email`, `phone`, `streetAddress`, `city`, `province`, `postalCode`) lives exclusively in `/users/{userId}/private/info` and `/users/{userId}/addresses/{addressId}`, readable only by the verified owner (`request.auth.uid == userId`) or verified Admin.
+4. **Role Escalation Prevention**: Users cannot write to `/admins/{userId}` unless they are already the bootstrapped verified Admin (`ivanbacrang04@gmail.com`), and cannot inject `role`, `isAdmin`, or ghost fields into any collection (`keys().hasOnly(...)`).
+5. **Terminal State Locking**: Once a `SupportInquiry` document transitions to `status == 'Resolved'`, non-admin users cannot edit it again (`existing().status != 'Resolved'`).
+6. **Temporal Integrity**: `createdAt` must equal `request.time` on creation and remain immutable on update; `updatedAt` must equal `request.time` on creation and update.
+7. **Path & Size Hardening**: All document IDs (`userId`, `productId`, `addressId`, `inquiryId`) must match `^[a-zA-Z0-9_-]+$` and be `<= 128` chars. Every string and numeric field enforces explicit type and range checks matching `firebase-blueprint.json`.
+
+## 2. The "Dirty Dozen" Adversarial Payloads (Must Return `PERMISSION_DENIED`)
+
+1. **Unverified Email Admin Spoof**: `email == 'ivanbacrang04@gmail.com'`, `email_verified == false` attempting `get /inquiries/inq_1` or `write /storeCatalog/prod_1`.
+2. **Self-Promotion to Admin**: Verified customer (`uid: 'cust_1'`) creating `/admins/cust_1` with `{ uid: 'cust_1', email: 'cust@example.com', role: 'Admin', createdAt: serverTimestamp }`.
+3. **Shadow / Ghost Field Injection (Create)**: Verified customer creating `/users/cust_1/profile/public` with extra `{ isAdmin: true }` field.
+4. **Shadow / Ghost Field Injection (Update)**: Verified customer updating `/inquiries/inq_1` with `{ status: 'Resolved' }` or extra `{ priority: 'urgent' }`.
+5. **UID Spoofing**: Verified customer `cust_1` creating `/users/cust_1/wishlist/prod_1` with `uid: 'cust_2'`.
+6. **Cross-Tenant PII Read**: Verified customer `cust_1` attempting `get /users/cust_2/private/info` or `get /users/cust_2/addresses/addr_1`.
+7. **Blanket List Query Scraping**: Verified customer `cust_1` calling `list /inquiries` without `where('authorId', '==', 'cust_1')`.
+8. **ID Poisoning**: Verified customer attempting `set /users/cust_1/wishlist/invalid..$$id` (`!isValidId`).
+9. **Resource Exhaustion (1MB String)**: Verified customer sending 2,500-char `subject` (`maxLength: 160`) in `/inquiries/inq_2`.
+10. **Client-Forged Timestamp**: Verified customer creating `/users/cust_1/addresses/addr_1` with `createdAt: Timestamp(2020-01-01)` instead of `request.time`.
+11. **Immortal Field Mutation**: Verified customer updating `/users/cust_1/private/info` with changed `createdAt` or `uid`.
+12. **Terminal State Bypass**: Verified customer attempting to edit `/inquiries/inq_1` after `existing().status == 'Resolved'`.

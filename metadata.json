@@ -1,0 +1,6 @@
+{
+  "name": "CIRCUIT ENTHUSIAST COMPUTER STORE",
+  "description": "Precision PC components, custom workstations, gaming peripherals, and interactive PC builder with PayMongo online checkout and full inventory management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

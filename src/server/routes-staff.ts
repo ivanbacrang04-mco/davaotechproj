@@ -1,0 +1,498 @@
+import { Router, type Response, type NextFunction } from 'express';
+import { db } from './db.ts';
+import { requireAuth } from './routes-auth.ts';
+import { sanitizeText, type AuthedRequest } from './security.ts';
+import {
+  verifyCheckoutSessionWithProvider,
+  applyVerifiedPaymentOutcome,
+  isPayMongoConfigured,
+} from './paymongo.ts';
+import { sendPushNotification } from './push.ts';
+import { emitLiveSync } from './realtime.ts';
+import type { OrderStatus, RoleName } from '../shared/types.ts';
+
+export const staffRouter = Router();
+
+const STAFF_ROLES: RoleName[] = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'];
+
+function requireStaffRole(allowedRoles: RoleName[] = STAFF_ROLES) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (!STAFF_ROLES.includes(req.authUser.role) || !allowedRoles.includes(req.authUser.role)) {
+      return res.status(403).json({
+        error: 'Staff authorization required.',
+      });
+    }
+    next();
+  };
+}
+
+function logStaffAudit(
+  req: AuthedRequest,
+  action: string,
+  entityType: string,
+  entityId: string,
+  details: Record<string, unknown> = {}
+) {
+  db.prepare(
+    `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    req.authUser!.id,
+    req.authUser!.email,
+    req.authUser!.role,
+    action,
+    entityType,
+    entityId,
+    JSON.stringify(details),
+    req.ip || ''
+  );
+}
+
+staffRouter.use(requireAuth);
+staffRouter.use(requireStaffRole());
+
+// Operational Summary Queue (Non-financial, limited view for Staff)
+staffRouter.get('/overview', (_req, res) => {
+  const pendingOrders = (
+    db
+      .prepare(
+        "SELECT COUNT(*) as c FROM orders WHERE order_status IN ('Pending Payment', 'Paid', 'Processing', 'Preparing Order')"
+      )
+      .get() as { c: number }
+  ).c;
+  const readyForPickupOrders = (
+    db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Ready for Pickup'").get() as {
+      c: number;
+    }
+  ).c;
+  const inTransitOrders = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM orders WHERE order_status IN ('Shipped', 'Out for Delivery')")
+      .get() as { c: number }
+  ).c;
+  const lowStockCount = (
+    db.prepare('SELECT COUNT(*) as c FROM inventory WHERE stock_qty <= low_stock_threshold').get() as {
+      c: number;
+    }
+  ).c;
+  const pendingPayments = (
+    db.prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'Pending'").get() as { c: number }
+  ).c;
+  const openInquiries = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM support_inquiries WHERE status IN ('Open', 'In Progress')")
+      .get() as { c: number }
+  ).c;
+
+  const activeOrders = db
+    .prepare(
+      `SELECT o.id, o.order_number, o.customer_name, o.payment_status, o.order_status, o.created_at, s.shipping_method
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       WHERE o.order_status NOT IN ('Delivered', 'Cancelled', 'Refunded')
+       ORDER BY o.created_at DESC, o.id DESC
+       LIMIT 10`
+    )
+    .all();
+
+  const lowStockAlerts = db
+    .prepare(
+      `SELECT p.id, p.sku, p.name, i.stock_qty, i.low_stock_threshold, p.status
+       FROM inventory i JOIN products p ON p.id = i.product_id
+       WHERE i.stock_qty <= i.low_stock_threshold
+       ORDER BY i.stock_qty ASC
+       LIMIT 10`
+    )
+    .all();
+
+  res.json({
+    queue: {
+      pendingOrders,
+      readyForPickupOrders,
+      inTransitOrders,
+      lowStockCount,
+      pendingPayments,
+      openInquiries,
+    },
+    activeOrders,
+    lowStockAlerts,
+  });
+});
+
+// Orders & Sales Fulfillment (Direct access for all Staff)
+staffRouter.get('/orders', (_req, res) => {
+  const orders = db
+    .prepare(
+      `SELECT o.id, o.order_number, o.customer_name, o.customer_email, o.customer_phone,
+              o.shipping_address, o.city, o.province, o.postal_code, o.order_notes,
+              o.subtotal_centavos, o.discount_centavos, o.shipping_fee_centavos, o.total_centavos,
+              o.payment_status, o.order_status, o.is_simulated, o.created_at,
+              s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+              p.payment_method, p.transaction_ref
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       LEFT JOIN payments p ON p.order_id = o.id
+       ORDER BY o.created_at DESC, o.id DESC`
+    )
+    .all() as Record<string, unknown>[];
+
+  const items = db.prepare('SELECT * FROM order_items').all() as { order_id: number }[];
+  const enriched = orders.map((o) => ({
+    ...o,
+    items: items.filter((i) => i.order_id === Number(o.id)),
+  }));
+  res.json(enriched);
+});
+
+const STAFF_FULFILLMENT_STATUSES: OrderStatus[] = [
+  'Processing',
+  'Preparing Order',
+  'Ready for Pickup',
+  'Shipped',
+  'Out for Delivery',
+  'Delivered',
+];
+
+staffRouter.put('/orders/:id/status', (req: AuthedRequest, res) => {
+  const oid = Number(req.params.id);
+  const nextStatus = req.body?.orderStatus as OrderStatus;
+
+  if (!STAFF_FULFILLMENT_STATUSES.includes(nextStatus)) {
+    return res.status(403).json({
+      error: 'Staff can only update fulfillment stages (Processing through Delivered). Cancellations and refunds require Store Admin.',
+    });
+  }
+
+  const order = db.prepare('SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?').get(oid) as
+    | { id: number; order_number: string; user_id: number | null; order_status: string }
+    | undefined;
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+  if (order.order_status === 'Cancelled' || order.order_status === 'Refunded') {
+    return res.status(400).json({ error: `Order is already ${order.order_status} and locked.` });
+  }
+
+  const now = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, oid);
+    if (nextStatus === 'Shipped') {
+      db.prepare('UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?').run(
+        now,
+        now,
+        oid
+      );
+    } else if (nextStatus === 'Delivered') {
+      db.prepare('UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?').run(
+        now,
+        now,
+        oid
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'Staff Updated Order', ?, 'info', '/admin?tab=orders')`
+    ).run(`${req.authUser!.fullName} (${req.authUser!.role}) set ${order.order_number} to ${nextStatus}.`);
+  })();
+
+  void sendPushNotification({
+    audience: 'admin',
+    title: 'Staff Updated Order',
+    body: `${req.authUser!.fullName} (${req.authUser!.role}) set ${order.order_number} to ${nextStatus}.`,
+    url: '/admin?tab=orders',
+    tag: `dtb-staff-order-${order.order_number}`,
+  });
+
+  void sendPushNotification({
+    audience: 'customer',
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Order ${nextStatus}`,
+    body: `Order ${order.order_number} status updated to ${nextStatus}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-order-${order.order_number}`,
+  });
+
+  logStaffAudit(req, 'STAFF_UPDATE_ORDER_STATUS', 'orders', String(oid), {
+    orderNumber: order.order_number,
+    from: order.order_status,
+    to: nextStatus,
+  });
+  emitLiveSync(['orders'], { source: 'staff', orderId: oid });
+  res.json({ message: `Order ${order.order_number} updated to ${nextStatus}.` });
+});
+
+staffRouter.put('/orders/:id/shipping', (req: AuthedRequest, res) => {
+  const oid = Number(req.params.id);
+  const carrier = sanitizeText(req.body?.carrier, 80);
+  const trackingNumber = sanitizeText(req.body?.trackingNumber, 120);
+  const estimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 80);
+
+  const order = db.prepare('SELECT id, order_number, user_id FROM orders WHERE id = ?').get(oid) as
+    | { id: number; order_number: string; user_id: number | null }
+    | undefined;
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+  db.prepare(
+    `INSERT INTO shipping (order_id, carrier, tracking_number, estimated_delivery, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(order_id) DO UPDATE SET
+       carrier = excluded.carrier,
+       tracking_number = excluded.tracking_number,
+       estimated_delivery = excluded.estimated_delivery,
+       updated_at = datetime('now')`
+  ).run(oid, carrier, trackingNumber, estimatedDelivery);
+
+  void sendPushNotification({
+    audience: 'customer',
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Shipping Update (${order.order_number})`,
+    body: trackingNumber
+      ? `Courier: ${carrier || 'Assigned'} · Tracking #${trackingNumber}`
+      : `Delivery tracking details updated for order ${order.order_number}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-ship-${order.order_number}`,
+  });
+
+  logStaffAudit(req, 'STAFF_UPDATE_SHIPPING', 'shipping', String(oid), {
+    orderNumber: order.order_number,
+    carrier,
+    trackingNumber,
+  });
+  emitLiveSync(['orders'], { source: 'staff', orderId: oid });
+  res.json({ message: 'Courier tracking details updated.' });
+});
+
+// Inventory Stock Control (Direct access for all Staff)
+staffRouter.get('/inventory', (_req, res) => {
+  const stockList = db
+    .prepare(
+      `SELECT p.id, p.sku, p.name, p.status, p.price_centavos, p.sale_price_centavos, p.updated_at as product_updated_at,
+              c.name as category_name, b.name as brand_name,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
+       FROM inventory i
+       JOIN products p ON p.id = i.product_id
+       JOIN categories c ON c.id = p.category_id
+       JOIN brands b ON b.id = p.brand_id
+       ORDER BY i.stock_qty ASC, p.name ASC`
+    )
+    .all();
+
+  const logs = db
+    .prepare(
+      `SELECT l.*, p.name as product_name, p.sku, u.full_name as staff_name
+       FROM inventory_logs l
+       JOIN products p ON p.id = l.product_id
+       LEFT JOIN users u ON u.id = l.staff_user_id
+       ORDER BY l.created_at DESC, l.id DESC LIMIT 50`
+    )
+    .all();
+
+  res.json({ stockList, logs });
+});
+
+staffRouter.post('/inventory/adjust', (req: AuthedRequest, res) => {
+  const productId = Number(req.body?.productId);
+  const actionType = req.body?.actionType as 'in' | 'out' | 'set';
+  const rawQty = Number(req.body?.quantity);
+  const qty = Number.isFinite(rawQty) ? Math.floor(rawQty) : NaN;
+  const reason =
+    sanitizeText(req.body?.reason, 200) ||
+    (actionType === 'in' ? 'Stock In' : actionType === 'out' ? 'Stock Out' : 'Direct Stock Update');
+
+  if (
+    !productId ||
+    !['in', 'out', 'set'].includes(actionType) ||
+    !Number.isFinite(qty) ||
+    qty < 0 ||
+    ((actionType === 'in' || actionType === 'out') && qty <= 0)
+  ) {
+    return res.status(400).json({
+      error:
+        actionType === 'set'
+          ? 'Enter a valid stock count (0 or higher).'
+          : 'Select Stock In or Stock Out with a quantity greater than 0.',
+    });
+  }
+
+  try {
+    const result = db.transaction(() => {
+      const inv = db
+        .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
+        .get(productId) as { stock_qty: number; low_stock_threshold: number } | undefined;
+      const prod = db.prepare('SELECT name, status FROM products WHERE id = ?').get(productId) as
+        | { name: string; status: string }
+        | undefined;
+      if (!inv || !prod) throw new Error('Product inventory record not found.');
+
+      const nextStock =
+        actionType === 'in'
+          ? inv.stock_qty + qty
+          : actionType === 'out'
+          ? inv.stock_qty - qty
+          : qty;
+      if (nextStock < 0) {
+        throw new Error(`Cannot reduce stock below 0 (current stock: ${inv.stock_qty}).`);
+      }
+
+      db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+        nextStock,
+        productId
+      );
+
+      if (nextStock === 0 && prod.status === 'Active') {
+        db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = datetime('now') WHERE id = ?").run(
+          productId
+        );
+      } else if (nextStock > 0 && prod.status === 'Out of Stock') {
+        db.prepare("UPDATE products SET status = 'Active', updated_at = datetime('now') WHERE id = ?").run(productId);
+      }
+
+      db.prepare(
+        `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(productId, inv.stock_qty, nextStock, nextStock - inv.stock_qty, reason, req.authUser!.id);
+
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', ?, ?, ?, '/admin?tab=inventory')`
+      ).run(
+        nextStock <= inv.low_stock_threshold ? 'Low Stock Alert (Staff Update)' : 'Staff Stock Adjustment',
+        `${req.authUser!.fullName} adjusted ${prod.name}: ${inv.stock_qty} → ${nextStock} units (${reason}).`,
+        nextStock <= inv.low_stock_threshold ? 'warning' : 'info'
+      );
+
+      return {
+        previousStock: inv.stock_qty,
+        newStock: nextStock,
+        productName: prod.name,
+        isLow: nextStock <= inv.low_stock_threshold,
+      };
+    })();
+
+    if (result.isLow) {
+      void sendPushNotification({
+        audience: 'admin',
+        title: 'Low Stock Alert (Staff Update)',
+        body: `${req.authUser!.fullName} adjusted ${result.productName}: ${result.previousStock} → ${result.newStock} units (${reason}).`,
+        url: '/admin?tab=inventory',
+        tag: `dtb-stock-${productId}`,
+      });
+    }
+
+    logStaffAudit(req, 'STAFF_ADJUST_INVENTORY', 'inventory', String(productId), {
+      actionType,
+      qty,
+      reason,
+      previousStock: result.previousStock,
+      newStock: result.newStock,
+    });
+    emitLiveSync(['inventory', 'products'], { source: 'staff', productId });
+    res.json({ previousStock: result.previousStock, newStock: result.newStock });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Inventory adjustment failed.' });
+  }
+});
+
+// Payment Verification (Direct access for all Staff)
+staffRouter.get('/payments', (_req, res) => {
+  const transactions = db
+    .prepare(
+      `SELECT p.id, p.transaction_ref, p.checkout_session_id, p.payment_method, p.amount_centavos,
+              p.status, p.is_simulated, p.created_at, o.order_number, o.customer_name, o.order_status
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       ORDER BY p.created_at DESC, p.id DESC`
+    )
+    .all();
+
+  res.json({ transactions, paymongoConfigured: isPayMongoConfigured() });
+});
+
+staffRouter.post('/payments/:id/verify', async (req: AuthedRequest, res) => {
+  const pid = Number(req.params.id);
+  const payment = db
+    .prepare(
+      `SELECT p.*, o.order_number
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE p.id = ?`
+    )
+    .get(pid) as
+    | {
+        id: number;
+        order_number: string;
+        checkout_session_id: string | null;
+        status: string;
+      }
+    | undefined;
+
+  if (!payment) return res.status(404).json({ error: 'Payment record not found.' });
+  if (!payment.checkout_session_id) {
+    return res.status(400).json({ error: 'No PayMongo checkout session attached to this transaction.' });
+  }
+
+  try {
+    const verification = await verifyCheckoutSessionWithProvider(payment.checkout_session_id);
+    if (verification.providerStatus === 'paid' && payment.status !== 'Paid') {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: 'paid',
+        reportedAmountCentavos: verification.amountCentavos,
+        paymentIntentId: verification.paymentIntentId,
+      });
+    } else if (verification.providerStatus === 'failed' && payment.status === 'Pending') {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: 'failed',
+      });
+    }
+    logStaffAudit(req, 'STAFF_VERIFY_PAYMENT', 'payments', String(pid), {
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated,
+    });
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'Staff Verified Payment', ?, 'info', '/admin?tab=payments')`
+    ).run(`${req.authUser!.fullName} verified ${payment.order_number} (${verification.providerStatus}).`);
+
+    void sendPushNotification({
+      audience: 'admin',
+      title: 'Staff Verified Payment',
+      body: `${req.authUser!.fullName} verified ${payment.order_number} (${verification.providerStatus}).`,
+      url: '/admin?tab=payments',
+      tag: `dtb-staff-pay-${payment.order_number}`,
+    });
+
+    emitLiveSync(['payments', 'orders', 'inventory', 'products'], { source: 'staff' });
+    res.json({
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated,
+      message: `Verified via ${verification.isSimulated ? 'Sandbox Gateway' : 'PayMongo API'}: ${verification.providerStatus}`,
+    });
+  } catch (err: unknown) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'PayMongo verification failed.' });
+  }
+});
+
+// Customer Inquiries (Direct access for all Staff)
+staffRouter.get('/inquiries', (_req, res) => {
+  const inquiries = db
+    .prepare('SELECT id, name, email, inquiry_type, reference_code, subject, message, status, created_at FROM support_inquiries ORDER BY created_at DESC LIMIT 60')
+    .all();
+  res.json(inquiries);
+});
+
+staffRouter.put('/inquiries/:id', (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const status = ['Open', 'In Progress', 'Resolved'].includes(req.body?.status) ? req.body.status : 'Resolved';
+  const info = db.prepare('UPDATE support_inquiries SET status = ? WHERE id = ?').run(status, id);
+  if (info.changes === 0) return res.status(404).json({ error: 'Inquiry not found.' });
+  logStaffAudit(req, 'STAFF_UPDATE_INQUIRY_STATUS', 'support_inquiries', String(id), { status });
+  emitLiveSync(['inquiries'], { source: 'staff' });
+  res.json({ ok: true });
+});
