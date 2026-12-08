@@ -25,9 +25,71 @@ import {
   sendPushTestToEndpoint,
   type PushAudience,
 } from './push.ts';
-import { calculateShippingQuote } from '../shared/shipping.ts';
+import {
+  calculateShippingQuote,
+  resolveFallbackLocationPoint,
+  STORE_ORIGIN,
+} from '../shared/shipping.ts';
 import { emitLiveSync } from './realtime.ts';
 import type { PaymentMethod, Product } from '../shared/types.ts';
+
+function parseOptionalCoord(rawLat: unknown, rawLng: unknown): { lat: number; lng: number } | null {
+  if (rawLat === undefined || rawLat === null || rawLat === '' || rawLng === undefined || rawLng === null || rawLng === '') {
+    return null;
+  }
+  const lat = Number(rawLat);
+  const lng = Number(rawLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+function getMapsRestApiKey(): string {
+  return (
+    process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ||
+    process.env.GOOGLE_MAPS_API_KEY?.trim() ||
+    ''
+  );
+}
+
+interface GoogleAddressComponent {
+  long_name: string;
+  short_name: string;
+  types: string[];
+}
+
+function parseGeocodeResult(result: {
+  formatted_address?: string;
+  geometry?: { location?: { lat?: number; lng?: number } };
+  address_components?: GoogleAddressComponent[];
+}) {
+  const comps = result.address_components || [];
+  const pick = (...types: string[]) =>
+    comps.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
+
+  const streetNumber = pick('street_number');
+  const route = pick('route');
+  const sublocality = pick('sublocality_level_1', 'sublocality', 'neighborhood');
+  const city = pick('locality') || pick('administrative_area_level_2');
+  const province = pick('administrative_area_level_1') || pick('administrative_area_level_2');
+  const postalCode = pick('postal_code');
+
+  const streetParts = [[streetNumber, route].filter(Boolean).join(' '), sublocality].filter(Boolean);
+  const formatted = result.formatted_address || '';
+  const streetAddress =
+    streetParts.join(', ') ||
+    formatted.split(',').slice(0, 2).join(',').trim();
+
+  return {
+    formattedAddress: formatted,
+    streetAddress,
+    city: city || (formatted.includes('Davao') ? 'Davao City' : ''),
+    province: province || (formatted.includes('Davao') ? 'Davao del Sur' : ''),
+    postalCode: postalCode || '',
+    lat: Number(result.geometry?.location?.lat),
+    lng: Number(result.geometry?.location?.lng),
+  };
+}
 
 export const storeRouter = Router();
 
@@ -49,6 +111,21 @@ function hydrateProducts(rows: Record<string, unknown>[]): Product[] {
   const variants = db
     .prepare(`SELECT id, product_id, variant_name, sku_suffix, price_delta_centavos FROM product_variants WHERE product_id IN (${placeholders})`)
     .all(...ids) as { id: number; product_id: number; variant_name: string; sku_suffix: string; price_delta_centavos: number }[];
+  const catLinks = db
+    .prepare(
+      `SELECT pc.product_id, c.id, c.name, c.slug, c.parent_group
+       FROM product_categories pc
+       JOIN categories c ON c.id = pc.category_id
+       WHERE pc.product_id IN (${placeholders})
+       ORDER BY c.display_order ASC, c.id ASC`
+    )
+    .all(...ids) as {
+    product_id: number;
+    id: number;
+    name: string;
+    slug: string;
+    parent_group: string;
+  }[];
 
   return rows.map((r) => {
     let specs: Record<string, string> = {};
@@ -64,6 +141,13 @@ function hydrateProducts(rows: Record<string, unknown>[]): Product[] {
       compatibility = {};
     }
     const pid = Number(r.id);
+    const prodCats = catLinks
+      .filter((cl) => cl.product_id === pid)
+      .map(({ id, name, slug, parent_group }) => ({ id, name, slug, parent_group }));
+    const categoryIds = prodCats.length > 0 ? prodCats.map((c) => c.id) : [Number(r.category_id)];
+    const categoryName =
+      prodCats.length > 0 ? prodCats.map((c) => c.name).join(', ') : String(r.category_name);
+
     return {
       id: pid,
       sku: String(r.sku),
@@ -72,9 +156,11 @@ function hydrateProducts(rows: Record<string, unknown>[]): Product[] {
       brand_id: Number(r.brand_id),
       brand_name: String(r.brand_name),
       category_id: Number(r.category_id),
-      category_name: String(r.category_name),
+      category_ids: categoryIds,
+      category_name: categoryName,
       category_slug: String(r.category_slug),
       parent_group: String(r.parent_group),
+      categories: prodCats,
       model: String(r.model || ''),
       description: String(r.description || ''),
       specs,
@@ -114,9 +200,10 @@ storeRouter.get('/store/settings', (_req, res) => {
 storeRouter.get('/categories', (_req, res) => {
   const rows = db
     .prepare(
-      `SELECT c.*, COUNT(p.id) as product_count
+      `SELECT c.*, COUNT(DISTINCT p.id) as product_count
        FROM categories c
-       LEFT JOIN products p ON p.category_id = c.id AND p.status != 'Inactive'
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       LEFT JOIN products p ON p.id = pc.product_id AND p.status != 'Inactive'
        GROUP BY c.id
        ORDER BY c.display_order ASC`
     )
@@ -157,16 +244,22 @@ storeRouter.get('/products', (req, res) => {
   const params: (string | number)[] = [];
 
   if (q) {
-    clauses.push('(p.name LIKE ? OR p.sku LIKE ? OR b.name LIKE ? OR c.name LIKE ?)');
+    clauses.push(
+      '(p.name LIKE ? OR p.sku LIKE ? OR b.name LIKE ? OR c.name LIKE ? OR EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.name LIKE ?))'
+    );
     const like = `%${q}%`;
-    params.push(like, like, like, like);
+    params.push(like, like, like, like, like);
   }
   if (category) {
-    clauses.push('c.slug = ?');
+    clauses.push(
+      'EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.slug = ?)'
+    );
     params.push(category);
   }
   if (parentGroup) {
-    clauses.push('c.parent_group = ?');
+    clauses.push(
+      'EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.parent_group = ?)'
+    );
     params.push(parentGroup);
   }
   if (brand) {
@@ -238,10 +331,18 @@ storeRouter.get('/products/:slug', (req, res) => {
        JOIN brands b ON b.id = p.brand_id
        JOIN categories c ON c.id = p.category_id
        LEFT JOIN inventory i ON i.product_id = p.id
-       WHERE p.id != ? AND p.status != 'Inactive' AND (p.category_id = ? OR c.parent_group = ?)
+       WHERE p.id != ? AND p.status != 'Inactive' AND (
+         p.category_id = ?
+         OR c.parent_group = ?
+         OR EXISTS (
+           SELECT 1 FROM product_categories pc1
+           JOIN product_categories pc2 ON pc2.category_id = pc1.category_id
+           WHERE pc1.product_id = ? AND pc2.product_id = p.id
+         )
+       )
        ORDER BY p.is_featured DESC LIMIT 4`
     )
-    .all(product.id, product.category_id, product.parent_group) as Record<string, unknown>[];
+    .all(product.id, product.category_id, product.parent_group, product.id) as Record<string, unknown>[];
 
   res.json({ product, reviews, related: hydrateProducts(relatedRows) });
 });
@@ -345,6 +446,141 @@ storeRouter.post('/coupons/validate', (req, res) => {
   });
 });
 
+// Google Geocoding REST API server proxies (keeps REST calls off browser CORS & shields API key usage)
+storeRouter.post('/maps/reverse-geocode', async (req, res) => {
+  const coords = parseOptionalCoord(req.body?.lat, req.body?.lng);
+  if (!coords) {
+    return res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
+  }
+  const apiKey = getMapsRestApiKey();
+  if (!apiKey) {
+    return res.status(503).json({ error: 'Google Maps API key is not configured on the server.' });
+  }
+
+  try {
+    const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url);
+    const data = (await response.json()) as {
+      status?: string;
+      error_message?: string;
+      results?: {
+        formatted_address?: string;
+        geometry?: { location?: { lat?: number; lng?: number } };
+        address_components?: GoogleAddressComponent[];
+      }[];
+    };
+
+    if (
+      response.status === 429 ||
+      data.status === 'OVER_QUERY_LIMIT' ||
+      data.status === 'OVER_DAILY_LIMIT'
+    ) {
+      return res.status(429).json({
+        error: data.error_message || 'Google Maps Geocoding quota exceeded.',
+        quotaExceeded: true,
+      });
+    }
+
+    if (data.status === 'OK' && data.results && data.results.length > 0) {
+      const parsed = parseGeocodeResult(data.results[0]);
+      return res.json({
+        ...parsed,
+        lat: coords.lat,
+        lng: coords.lng,
+      });
+    }
+
+    // Fallback when address lookup yields ZERO_RESULTS or server REST key is referrer-restricted
+    return res.json({
+      lat: coords.lat,
+      lng: coords.lng,
+      formattedAddress: `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`,
+      streetAddress: '',
+      city: '',
+      province: '',
+      postalCode: '',
+      fallbackNotice: data.error_message || data.status || 'ZERO_RESULTS',
+    });
+  } catch (err: unknown) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to reverse-geocode location.',
+    });
+  }
+});
+
+storeRouter.post('/maps/geocode', async (req, res) => {
+  const address = sanitizeText(req.body?.address, 300);
+  if (!address) {
+    return res.status(400).json({ error: 'Delivery address query is required.' });
+  }
+  const apiKey = getMapsRestApiKey();
+  if (!apiKey) {
+    return res.status(503).json({ error: 'Google Maps API key is not configured on the server.' });
+  }
+
+  try {
+    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url);
+    const data = (await response.json()) as {
+      status?: string;
+      error_message?: string;
+      results?: {
+        formatted_address?: string;
+        geometry?: { location?: { lat?: number; lng?: number } };
+        address_components?: GoogleAddressComponent[];
+      }[];
+    };
+
+    if (
+      response.status === 429 ||
+      data.status === 'OVER_QUERY_LIMIT' ||
+      data.status === 'OVER_DAILY_LIMIT'
+    ) {
+      return res.status(429).json({
+        error: data.error_message || 'Google Maps Geocoding quota exceeded.',
+        quotaExceeded: true,
+      });
+    }
+
+    if (data.status === 'OK' && data.results && data.results.length > 0) {
+      const parsed = parseGeocodeResult(data.results[0]);
+      return res.json(parsed);
+    }
+
+    // Fallback to known Philippine city/province hub coordinates if Google REST fails or returns ZERO_RESULTS
+    const fallback = resolveFallbackLocationPoint({
+      shippingAddress: address,
+      city: address,
+      province: address,
+      postalCode: '',
+    });
+    if (!fallback.isEstimated || address.toLowerCase().includes('davao')) {
+      return res.json({
+        formattedAddress: `${fallback.label}, Philippines`,
+        streetAddress: address,
+        city: fallback.label,
+        province: '',
+        postalCode: '',
+        lat: fallback.lat,
+        lng: fallback.lng,
+        isApproximate: fallback.isEstimated,
+      });
+    }
+
+    if (data.status && data.status !== 'ZERO_RESULTS' && data.status !== 'OK') {
+      return res.status(502).json({
+        error: data.error_message || `Geocoding failed (${data.status}).`,
+      });
+    }
+
+    return res.status(404).json({ error: 'No matching map coordinates found for this address.' });
+  } catch (err: unknown) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to geocode address.',
+    });
+  }
+});
+
 storeRouter.post('/shipping/quote', (req, res) => {
   const fulfillmentMethod = req.body?.fulfillmentMethod === 'pickup' ? 'pickup' : 'delivery';
   const subtotalCentavos = Math.max(0, Math.round(Number(req.body?.subtotalCentavos) || 0));
@@ -352,6 +588,7 @@ storeRouter.post('/shipping/quote', (req, res) => {
   const city = sanitizeText(req.body?.city, 80);
   const province = sanitizeText(req.body?.province, 80);
   const postalCode = sanitizeText(req.body?.postalCode, 20);
+  const customerCoords = parseOptionalCoord(req.body?.customerLat, req.body?.customerLng);
 
   const settingsRows = db.prepare('SELECT setting_key, setting_value FROM store_settings').all() as {
     setting_key: string;
@@ -367,6 +604,8 @@ storeRouter.post('/shipping/quote', (req, res) => {
     city,
     province,
     postalCode,
+    customerLat: customerCoords?.lat ?? null,
+    customerLng: customerCoords?.lng ?? null,
     config: {
       mode: settingsMap.shipping_mode || 'free',
       baseFeeCentavos: Number(settingsMap.shipping_base_fee_centavos ?? '0'),
@@ -397,11 +636,30 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
   const orderNotes = sanitizeText(req.body?.orderNotes, 500);
   const couponCode = sanitizeText(req.body?.couponCode, 40).toUpperCase();
   const paymentMethod = (req.body?.paymentMethod || 'GCash') as PaymentMethod;
+  const paymentReference = sanitizeText(req.body?.paymentReference, 120);
+  const customerCoords =
+    fulfillmentMethod === 'delivery'
+      ? parseOptionalCoord(req.body?.customerLat, req.body?.customerLng)
+      : null;
   const itemsInput = Array.isArray(req.body?.items) ? req.body.items : [];
 
-  const validMethods: PaymentMethod[] = ['GCash', 'Maya', 'Credit Card', 'Debit Card', 'QR Ph'];
+  const validMethods: PaymentMethod[] = [
+    'GCash',
+    'BPI',
+    'Cash on Delivery',
+    'Cash Payment',
+    'Maya',
+    'Credit Card',
+    'Debit Card',
+    'QR Ph',
+  ];
   if (!validMethods.includes(paymentMethod)) {
     return res.status(400).json({ error: 'Unsupported payment method.' });
+  }
+  if (paymentMethod === 'Cash on Delivery' && fulfillmentMethod === 'pickup') {
+    return res.status(400).json({
+      error: 'Cash on Delivery is only for Door-to-Door Delivery. Please choose Cash Payment for Store Pick Up.',
+    });
   }
   if (!customerName || !customerEmail.includes('@') || !customerPhone) {
     return res.status(400).json({ error: 'Full name, valid email/Gmail, and contact number are required.' });
@@ -419,6 +677,25 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
   }[];
   const settingsMap: Record<string, string> = {};
   for (const s of settingsRows) settingsMap[s.setting_key] = s.setting_value;
+
+  if (paymentMethod === 'GCash' && settingsMap.gcash_enabled === '0') {
+    return res.status(400).json({ error: 'GCash payment method is currently disabled.' });
+  }
+  if (paymentMethod === 'BPI' && settingsMap.bpi_enabled === '0') {
+    return res.status(400).json({ error: 'BPI payment method is currently disabled.' });
+  }
+  if (paymentMethod === 'Cash on Delivery' && settingsMap.cod_enabled === '0') {
+    return res.status(400).json({ error: 'Cash on Delivery is currently disabled.' });
+  }
+  if (paymentMethod === 'Cash Payment' && settingsMap.cash_payment_enabled === '0') {
+    return res.status(400).json({ error: 'Cash Payment is currently disabled.' });
+  }
+
+  const usePayMongoForGcash =
+    paymentMethod === 'GCash' && settingsMap.gcash_mode === 'paymongo' && isPayMongoConfigured();
+  const isPayMongoMethod =
+    ['Maya', 'Credit Card', 'Debit Card', 'QR Ph'].includes(paymentMethod) || usePayMongoForGcash;
+  const isCashMethod = paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment';
 
   const shippingConfig = {
     mode: settingsMap.shipping_mode || 'free',
@@ -547,6 +824,8 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
         city,
         province,
         postalCode,
+        customerLat: customerCoords?.lat ?? null,
+        customerLng: customerCoords?.lng ?? null,
         config: shippingConfig,
       });
       const shippingFeeCentavos = shippingQuote.shippingFeeCentavos;
@@ -554,7 +833,8 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
       const totalCentavos = afterDiscount + shippingFeeCentavos;
 
       const orderNumber = `DTB-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const isSim = isPayMongoConfigured() ? 0 : 1;
+      const isSim = isPayMongoMethod && !isPayMongoConfigured() ? 1 : 0;
+      const initialOrderStatus = isCashMethod ? 'Processing' : 'Pending Payment';
 
       const orderInfo = db
         .prepare(
@@ -563,7 +843,7 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
              shipping_address, city, province, postal_code, order_notes,
              subtotal_centavos, discount_centavos, shipping_fee_centavos, tax_centavos, total_centavos,
              coupon_code, payment_status, order_status, is_simulated
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Pending', 'Pending Payment', ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Pending', ?, ?)`
         )
         .run(
           orderNumber,
@@ -581,6 +861,7 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
           shippingFeeCentavos,
           totalCentavos,
           appliedCoupon,
+          initialOrderStatus,
           isSim
         );
 
@@ -593,7 +874,43 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
         insItem.run(orderId, li.productId, li.variantId, li.name, li.sku, li.unitPriceCentavos, li.quantity, li.lineTotalCentavos);
       }
 
-      db.prepare('INSERT INTO shipping (order_id, carrier, shipping_method, estimated_delivery) VALUES (?, ?, ?, ?)').run(
+      if (isCashMethod) {
+        const now = new Date().toISOString();
+        for (const li of lineItems) {
+          const inv = db
+            .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
+            .get(li.productId) as { stock_qty: number; low_stock_threshold: number };
+          const nextStock = inv.stock_qty - li.quantity;
+          db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
+            nextStock,
+            now,
+            li.productId
+          );
+          if (nextStock === 0) {
+            db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = ? WHERE id = ?").run(
+              now,
+              li.productId
+            );
+          }
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            li.productId,
+            inv.stock_qty,
+            nextStock,
+            -li.quantity,
+            `Order Placed (${paymentMethod} - ${orderNumber})`,
+            orderId
+          );
+        }
+      }
+
+      db.prepare(
+        `INSERT INTO shipping (
+           order_id, carrier, shipping_method, estimated_delivery, customer_lat, customer_lng
+         ) VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
         orderId,
         fulfillmentMethod === 'pickup' ? 'Store Counter' : shippingQuote.courierName,
         fulfillmentMethod === 'pickup'
@@ -605,20 +922,30 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
           ? shippingQuote.etaText
           : shippingConfig.mode === 'free'
           ? shippingQuote.etaText
-          : `${shippingQuote.etaText} (~${shippingQuote.distanceKm} km from Davao Hub)`
+          : `${shippingQuote.etaText} (~${shippingQuote.distanceKm} km from Davao Hub)`,
+        customerCoords?.lat ?? null,
+        customerCoords?.lng ?? null
       );
 
       if (authUser?.id) {
         db.prepare(
           `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
            VALUES (?, 'customer', 'Order Created', ?, 'info', ?)`
-        ).run(authUser.id, `Order ${orderNumber} created. Complete payment via ${paymentMethod}.`, `/track/${orderNumber}`);
+        ).run(
+          authUser.id,
+          isCashMethod
+            ? `Order ${orderNumber} confirmed via ${paymentMethod}.`
+            : `Order ${orderNumber} created. Payment via ${paymentMethod}.`,
+          `/track/${orderNumber}`
+        );
       }
 
       db.prepare(
         `INSERT INTO notifications (target_audience, title, message, type, link_url)
          VALUES ('admin', 'New Order Placed', ?, 'info', '/admin?tab=orders')`
-      ).run(`Order ${orderNumber} by ${customerName} (₱${(totalCentavos / 100).toLocaleString('en-PH', { minimumFractionDigits: 2 })}).`);
+      ).run(
+        `Order ${orderNumber} by ${customerName} (${paymentMethod} · ₱${(totalCentavos / 100).toLocaleString('en-PH', { minimumFractionDigits: 2 })}).`
+      );
 
       const paymongoItems = lineItems.map((l) => ({
         name: l.name,
@@ -642,6 +969,59 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
     })();
   } catch (err: unknown) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Checkout validation failed.' });
+  }
+
+  if (!isPayMongoMethod) {
+    const txnRef = `TXN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const providerLabel = isCashMethod ? paymentMethod : 'Store Direct QR';
+    const metaPayload = isCashMethod
+      ? { mode: 'cash', fulfillmentMethod }
+      : {
+          mode: 'direct_qr',
+          paymentReference: paymentReference || '',
+          accountName:
+            paymentMethod === 'GCash'
+              ? settingsMap.gcash_account_name || ''
+              : settingsMap.bpi_account_name || '',
+          accountNumber:
+            paymentMethod === 'GCash'
+              ? settingsMap.gcash_account_number || ''
+              : settingsMap.bpi_account_number || '',
+        };
+
+    db.prepare(
+      `INSERT INTO payments (
+         order_id, transaction_ref, provider, checkout_session_id,
+         payment_method, amount_centavos, currency, status, is_simulated, raw_metadata_json
+       ) VALUES (?, ?, ?, NULL, ?, ?, 'PHP', 'Pending', 0, ?)`
+    ).run(
+      preparedOrder.orderId,
+      txnRef,
+      providerLabel,
+      paymentMethod,
+      preparedOrder.totalCentavos,
+      JSON.stringify(metaPayload)
+    );
+
+    void sendPushNotification({
+      audience: ['admin', 'staff'],
+      title: 'New Order Placed',
+      body: `Order ${preparedOrder.orderNumber} (${paymentMethod}) by ${customerName} — ₱${(preparedOrder.totalCentavos / 100).toLocaleString('en-PH', { minimumFractionDigits: 2 })}.`,
+      url: '/admin?tab=orders',
+      tag: `dtb-new-order-${preparedOrder.orderNumber}`,
+    });
+
+    emitLiveSync(['orders', 'payments', 'inventory', 'products'], { source: 'store' });
+
+    return res.status(201).json({
+      orderNumber: preparedOrder.orderNumber,
+      transactionRef: txnRef,
+      checkoutSessionId: '',
+      checkoutUrl: `/order-confirmation/${encodeURIComponent(preparedOrder.orderNumber)}`,
+      isSimulated: false,
+      directPayment: true,
+      paymentMethod,
+    });
   }
 
   try {
@@ -861,7 +1241,10 @@ storeRouter.post('/payments/verify-order/:orderNumber', async (req, res) => {
 
   if (!payment) return res.status(404).json({ error: 'Order payment not found.' });
   if (!payment.checkout_session_id) {
-    return res.json({ status: payment.status });
+    const currentOrder = db
+      .prepare('SELECT payment_status, order_status FROM orders WHERE order_number = ?')
+      .get(orderNumber);
+    return res.json(currentOrder || { status: payment.status });
   }
 
   try {
@@ -896,7 +1279,9 @@ storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
   const orderNumber = sanitizeText(req.params.orderNumber, 60).toUpperCase();
   const order = db
     .prepare(
-      `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at
+      `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at
        FROM orders o
        LEFT JOIN shipping s ON s.order_id = o.id
        WHERE UPPER(o.order_number) = ?`
@@ -908,10 +1293,25 @@ storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
   }
   const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(Number(order.id));
   const payment = db
-    .prepare('SELECT transaction_ref, payment_method, amount_centavos, status, is_simulated, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1')
+    .prepare(
+      'SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1'
+    )
     .get(Number(order.id));
 
-  res.json({ order, items, payment });
+  const fallbackCustomerLocation = resolveFallbackLocationPoint({
+    shippingAddress: String(order.shipping_address || ''),
+    city: String(order.city || ''),
+    province: String(order.province || ''),
+    postalCode: String(order.postal_code || ''),
+  });
+
+  res.json({
+    order,
+    items,
+    payment,
+    storeOrigin: STORE_ORIGIN,
+    fallbackCustomerLocation,
+  });
 });
 
 // Customer Support / Product / Order Inquiry

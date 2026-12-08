@@ -1,17 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Banknote,
   BellRing,
   CheckCircle2,
   Download,
+  Edit3,
   Eye,
   EyeOff,
+  Landmark,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
+  Smartphone,
   Trash2,
+  Truck,
+  Upload,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import {
   BarChart,
@@ -30,10 +38,11 @@ import {
   exportReportToPDF,
   formatPHP,
 } from '../../lib/api.ts';
+import { ProductImage } from '../BrandMark.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boolean; canRefund: boolean }) {
-  const { notify } = useApp();
+  const { notify, settings, refreshSettings } = useApp();
   const [data, setData] = useState<{
     transactions: Record<string, unknown>[];
     refunds: Record<string, unknown>[];
@@ -46,6 +55,28 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
   const [refundAmountPeso, setRefundAmountPeso] = useState('');
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
 
+  // Online Payment & QR Code Editor Modal State
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editTab, setEditTab] = useState<'gcash' | 'bpi' | 'cash'>('gcash');
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [uploadingQrFor, setUploadingQrFor] = useState<'gcash' | 'bpi' | null>(null);
+
+  const [gcashEnabled, setGcashEnabled] = useState(true);
+  const [gcashMode, setGcashMode] = useState<'direct_qr' | 'paymongo'>('direct_qr');
+  const [gcashAccountName, setGcashAccountName] = useState('');
+  const [gcashAccountNumber, setGcashAccountNumber] = useState('');
+  const [gcashQrUrl, setGcashQrUrl] = useState('');
+  const [gcashInstructions, setGcashInstructions] = useState('');
+
+  const [bpiEnabled, setBpiEnabled] = useState(true);
+  const [bpiAccountName, setBpiAccountName] = useState('');
+  const [bpiAccountNumber, setBpiAccountNumber] = useState('');
+  const [bpiQrUrl, setBpiQrUrl] = useState('');
+  const [bpiInstructions, setBpiInstructions] = useState('');
+
+  const [codEnabled, setCodEnabled] = useState(true);
+  const [cashPaymentEnabled, setCashPaymentEnabled] = useState(true);
+
   const load = () => {
     apiFetch<typeof data>('/api/admin/payments').then(setData).catch(() => {});
   };
@@ -54,9 +85,135 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     load();
   }, []);
 
-  useLiveSync(['payments', 'orders'], load);
+  useLiveSync(['payments', 'orders', 'settings'], () => {
+    load();
+    void refreshSettings();
+  });
 
-  if (!data) return <div className="text-sm text-slate-400">Loading PayMongo payment ledger...</div>;
+  const openPaymentEditor = (initialTab: 'gcash' | 'bpi' | 'cash' = 'gcash') => {
+    setGcashEnabled(settings.gcash_enabled !== '0');
+    setGcashMode(settings.gcash_mode === 'paymongo' ? 'paymongo' : 'direct_qr');
+    setGcashAccountName(settings.gcash_account_name || '');
+    setGcashAccountNumber(settings.gcash_account_number || '');
+    setGcashQrUrl(settings.gcash_qr_url || '');
+    setGcashInstructions(
+      settings.gcash_instructions ||
+        'Scan the GCash QR code or send exact amount, then enter your GCash Reference No. below.'
+    );
+
+    setBpiEnabled(settings.bpi_enabled !== '0');
+    setBpiAccountName(settings.bpi_account_name || '');
+    setBpiAccountNumber(settings.bpi_account_number || '');
+    setBpiQrUrl(settings.bpi_qr_url || '');
+    setBpiInstructions(
+      settings.bpi_instructions ||
+        'Scan the BPI QR code or transfer to our BPI account, then enter your BPI Reference No. below.'
+    );
+
+    setCodEnabled(settings.cod_enabled !== '0');
+    setCashPaymentEnabled(settings.cash_payment_enabled !== '0');
+    setEditTab(initialTab);
+    setEditModalOpen(true);
+  };
+
+  const handleQrUpload = (target: 'gcash' | 'bpi', e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+    const lowerName = file.name.toLowerCase();
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/pjpeg', 'image/webp', 'image/gif'];
+    const allowedExt = /\.(png|jpe?g|jfif|webp|gif)$/.test(lowerName);
+    if (!allowedTypes.includes(file.type) && !allowedExt) {
+      notify('Please select a PNG, JPG, WEBP, or GIF QR code image.', 'error');
+      inputEl.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      notify('Selected QR image must be smaller than 5 MB.', 'error');
+      inputEl.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => {
+      notify('Unable to read the selected QR image file.', 'error');
+      inputEl.value = '';
+    };
+    reader.onload = async () => {
+      let dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        inputEl.value = '';
+        return;
+      }
+      if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)) {
+        const extMatch = lowerName.match(/\.(png|jpe?g|jfif|webp|gif)$/);
+        const mime =
+          extMatch?.[1] === 'png'
+            ? 'image/png'
+            : extMatch?.[1] === 'webp'
+            ? 'image/webp'
+            : extMatch?.[1] === 'gif'
+            ? 'image/gif'
+            : 'image/jpeg';
+        const base64Part = dataUrl.split(',')[1] || '';
+        if (base64Part) dataUrl = `data:${mime};base64,${base64Part}`;
+      }
+      setUploadingQrFor(target);
+      try {
+        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, filename: file.name }),
+        });
+        if (target === 'gcash') {
+          setGcashQrUrl(payload.imageUrl);
+          setGcashMode('direct_qr');
+        } else {
+          setBpiQrUrl(payload.imageUrl);
+        }
+        notify(`${target === 'gcash' ? 'GCash' : 'BPI'} QR code image uploaded.`, 'success');
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Unable to upload QR code image.', 'error');
+      } finally {
+        setUploadingQrFor(null);
+        inputEl.value = '';
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSavePaymentConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (uploadingQrFor || savingConfig) return;
+    setSavingConfig(true);
+    try {
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          gcash_enabled: gcashEnabled ? '1' : '0',
+          gcash_mode: gcashMode,
+          gcash_account_name: gcashAccountName.trim(),
+          gcash_account_number: gcashAccountNumber.trim(),
+          gcash_qr_url: gcashQrUrl.trim(),
+          gcash_instructions: gcashInstructions.trim(),
+          bpi_enabled: bpiEnabled ? '1' : '0',
+          bpi_account_name: bpiAccountName.trim(),
+          bpi_account_number: bpiAccountNumber.trim(),
+          bpi_qr_url: bpiQrUrl.trim(),
+          bpi_instructions: bpiInstructions.trim(),
+          cod_enabled: codEnabled ? '1' : '0',
+          cash_payment_enabled: cashPaymentEnabled ? '1' : '0',
+        }),
+      });
+      await refreshSettings();
+      notify('Online payment accounts & QR codes saved and synced to Customer Checkout.', 'success');
+      setEditModalOpen(false);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to save payment settings.', 'error');
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  if (!data) return <div className="text-sm text-slate-400">Loading payment ledger...</div>;
 
   const totalReceived = data.transactions
     .filter((t) => t.status === 'Paid')
@@ -74,7 +231,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
       const res = await apiFetch<{ message: string }>(`/api/admin/payments/${pid}/verify`, {
         method: 'POST',
       });
-      notify(res.message, 'info');
+      notify(res.message, 'success');
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Verification failed.', 'error');
@@ -114,7 +271,12 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     Method: t.payment_method,
     Amount_PHP: (Number(t.amount_centavos) / 100).toFixed(2),
     Status: t.status,
-    Mode: Number(t.is_simulated) === 1 ? 'Simulated' : 'PayMongo Live',
+    Mode:
+      String(t.provider || '') === 'PayMongo'
+        ? Number(t.is_simulated) === 1
+          ? 'PayMongo Simulated'
+          : 'PayMongo Live'
+        : String(t.provider || 'Direct / Cash'),
     Date: t.created_at,
   }));
 
@@ -123,26 +285,173 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-2xl font-bold text-white">
-            PayMongo Payment Management
+            Payment & Store Accounts Management
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Gateway Status: {data.paymongoConfigured ? 'PayMongo Secret Key Active' : 'Sandbox Mode (Awaiting Live/Test Key)'}
+            Direct GCash & BPI QR Accounts, Cash on Delivery, Cash Payment{data.paymongoConfigured ? ' + PayMongo Active' : ''}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
-            onClick={() => exportReportToExcel('PayMongo_Transactions', exportRows, 'csv')}
+            type="button"
+            onClick={() => openPaymentEditor('gcash')}
+            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <QrCode className="w-3 h-3" />
+            Edit GCash Payment (QR)
+          </button>
+          <button
+            type="button"
+            onClick={() => openPaymentEditor('bpi')}
+            className="px-3.5 py-2 rounded-lg border border-[#0088FF]/50 text-[#0088FF] hover:bg-[#0088FF]/10 text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <Edit3 className="w-3 h-3" />
+            Edit Online Payments & QR
+          </button>
+          <button
+            onClick={() => exportReportToExcel('Store_Transactions', exportRows, 'csv')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3 h-3" />
             Export CSV
           </button>
           <button
-            onClick={() => exportReportToPDF('PayMongo Transactions Ledger', exportRows)}
+            onClick={() => exportReportToPDF('Store Transactions Ledger', exportRows)}
             className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3 h-3" />
             Export PDF
+          </button>
+        </div>
+      </div>
+
+      {/* Store Payment Accounts & QR Quick Overview */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-3.5 h-3.5 text-[#0088FF]" />
+                <span className="text-sm font-semibold text-white">GCash (Admin Direct)</span>
+              </div>
+              <p className={`text-[11px] font-medium ${settings.gcash_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
+                {settings.gcash_enabled !== '0'
+                  ? settings.gcash_mode === 'paymongo'
+                    ? 'Active · PayMongo Mode'
+                    : 'Active · Direct Admin QR'
+                  : 'Disabled'}
+              </p>
+              <p className="text-xs text-slate-300 truncate">
+                {settings.gcash_account_name || 'No account name set'}
+              </p>
+              <p className="text-xs font-mono text-slate-400">
+                {settings.gcash_account_number || 'No GCash number set'}
+              </p>
+            </div>
+            <div className="w-16 h-16 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
+              {settings.gcash_qr_url ? (
+                <ProductImage
+                  src={settings.gcash_qr_url}
+                  alt="GCash QR Code"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <QrCode className="w-5 h-5 text-slate-400" />
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => openPaymentEditor('gcash')}
+            className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10 inline-flex items-center justify-center gap-1.5"
+          >
+            <Edit3 className="w-3 h-3" />
+            Edit GCash QR & Account
+          </button>
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2">
+                <Landmark className="w-3.5 h-3.5 text-rose-400" />
+                <span className="text-sm font-semibold text-white">BPI Online / QR</span>
+              </div>
+              <p className={`text-[11px] font-medium ${settings.bpi_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
+                {settings.bpi_enabled !== '0' ? 'Active · Store BPI Account' : 'Disabled'}
+              </p>
+              <p className="text-xs text-slate-300 truncate">
+                {settings.bpi_account_name || 'No account name set'}
+              </p>
+              <p className="text-xs font-mono text-slate-400">
+                {settings.bpi_account_number || 'No BPI account # set'}
+              </p>
+            </div>
+            <div className="w-16 h-16 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
+              {settings.bpi_qr_url ? (
+                <ProductImage
+                  src={settings.bpi_qr_url}
+                  alt="BPI QR Code"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <QrCode className="w-5 h-5 text-slate-400" />
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => openPaymentEditor('bpi')}
+            className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10 inline-flex items-center justify-center gap-1.5"
+          >
+            <Edit3 className="w-3 h-3" />
+            Edit BPI QR & Account
+          </button>
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Truck className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="text-sm font-semibold text-white">Cash on Delivery</span>
+            </div>
+            <p className={`text-[11px] font-medium ${settings.cod_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
+              {settings.cod_enabled !== '0' ? 'Active · Delivery Orders' : 'Disabled'}
+            </p>
+            <p className="text-xs text-slate-400">
+              Customer pays cash to the courier upon Door-to-Door Delivery.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openPaymentEditor('cash')}
+            className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-1.5"
+          >
+            <Edit3 className="w-3 h-3" />
+            Configure COD
+          </button>
+        </div>
+
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Banknote className="w-3.5 h-3.5 text-amber-400" />
+              <span className="text-sm font-semibold text-white">Cash Payment</span>
+            </div>
+            <p className={`text-[11px] font-medium ${settings.cash_payment_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
+              {settings.cash_payment_enabled !== '0' ? 'Active · Store Counter / Cash' : 'Disabled'}
+            </p>
+            <p className="text-xs text-slate-400">
+              Customer pays cash directly at Store Pick Up counter or upon handover.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openPaymentEditor('cash')}
+            className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-1.5"
+          >
+            <Edit3 className="w-3 h-3" />
+            Configure Cash Payment
           </button>
         </div>
       </div>
@@ -204,15 +513,94 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         </div>
       </div>
 
+      {/* Mobile Stacked Transactions Cards */}
+      <div className="md:hidden space-y-2.5">
+        {data.transactions.map((t) => {
+          let meta: { paymentReference?: string } = {};
+          try {
+            meta = JSON.parse(String(t.raw_metadata_json || '{}'));
+          } catch {
+            meta = {};
+          }
+          return (
+            <div
+              key={String(t.id)}
+              className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="font-mono text-white font-semibold truncate">
+                    {String(t.transaction_ref)}
+                    {Number(t.is_simulated) === 1 && (
+                      <span className="ml-1.5 text-[11px] text-amber-400">(Sim)</span>
+                    )}
+                  </p>
+                  <p className="font-mono text-[11px] text-slate-300">{String(t.order_number)}</p>
+                  <p className="text-slate-300 truncate">{String(t.customer_name)}</p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="font-mono font-bold text-white tabular-nums">
+                    {formatPHP(Number(t.amount_centavos))}
+                  </p>
+                  <p className="text-[11px] text-slate-200">{String(t.status)}</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>
+                  {String(t.payment_method)}
+                  {meta.paymentReference ? ` · Ref: ${meta.paymentReference}` : ''}
+                </span>
+                <span className="tabular-nums">
+                  {new Date(String(t.created_at)).toLocaleDateString('en-PH')}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-white/8">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTx(t)}
+                  className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                >
+                  Details
+                </button>
+                {canVerify && t.status === 'Pending' && (
+                  <button
+                    type="button"
+                    onClick={() => handleVerify(Number(t.id))}
+                    disabled={verifyingId === Number(t.id)}
+                    className="px-3 py-1.5 rounded border border-emerald-500/45 text-emerald-400 hover:bg-emerald-500/10 inline-flex items-center gap-1 font-medium"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    {t.checkout_session_id ? 'Verify' : 'Confirm Paid'}
+                  </button>
+                )}
+                {canRefund && (t.status === 'Paid' || t.status === 'Partially Refunded') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRefundTarget(t);
+                      setRefundAmountPeso(String(Number(t.amount_centavos) / 100));
+                    }}
+                    className="px-3 py-1.5 rounded border border-amber-500/45 text-amber-400 hover:bg-amber-500/10 inline-flex items-center gap-1 font-medium"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Refund
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
       {/* Transactions Table */}
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
               <th className="py-3 px-4">Transaction ID</th>
               <th className="py-3 px-4">Order ID</th>
               <th className="py-3 px-4">Customer</th>
-              <th className="py-3 px-4">Method</th>
+              <th className="py-3 px-4">Method & Ref #</th>
               <th className="py-3 px-4 text-right">Amount</th>
               <th className="py-3 px-4">Date</th>
               <th className="py-3 px-4">Status</th>
@@ -220,59 +608,417 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             </tr>
           </thead>
           <tbody className="divide-y divide-white/8">
-            {data.transactions.map((t) => (
-              <tr key={String(t.id)} className="hover:bg-white/[0.02]">
-                <td className="py-3 px-4 font-mono text-white">
-                  {String(t.transaction_ref)}
-                  {Number(t.is_simulated) === 1 && (
-                    <span className="ml-1.5 text-[11px] text-amber-400">(Simulated)</span>
-                  )}
-                </td>
-                <td className="py-3 px-4 font-mono text-slate-300">{String(t.order_number)}</td>
-                <td className="py-3 px-4 text-slate-200">{String(t.customer_name)}</td>
-                <td className="py-3 px-4 text-slate-300">{String(t.payment_method)}</td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
-                  {formatPHP(Number(t.amount_centavos))}
-                </td>
-                <td className="py-3 px-4 text-slate-400 tabular-nums">
-                  {new Date(String(t.created_at)).toLocaleDateString('en-PH')}
-                </td>
-                <td className="py-3 px-4 text-slate-200">{String(t.status)}</td>
-                <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                  <button
-                    onClick={() => setSelectedTx(t)}
-                    className="text-[#0088FF] hover:underline"
-                  >
-                    Details
-                  </button>
-                  {canVerify && (
+            {data.transactions.map((t) => {
+              let meta: { paymentReference?: string } = {};
+              try {
+                meta = JSON.parse(String(t.raw_metadata_json || '{}'));
+              } catch {
+                meta = {};
+              }
+              return (
+                <tr key={String(t.id)} className="hover:bg-white/[0.02]">
+                  <td className="py-3 px-4 font-mono text-white">
+                    {String(t.transaction_ref)}
+                    {Number(t.is_simulated) === 1 && (
+                      <span className="ml-1.5 text-[11px] text-amber-400">(Simulated)</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 font-mono text-slate-300">{String(t.order_number)}</td>
+                  <td className="py-3 px-4 text-slate-200">{String(t.customer_name)}</td>
+                  <td className="py-3 px-4 text-slate-300">
+                    <span>{String(t.payment_method)}</span>
+                    {meta.paymentReference && (
+                      <span className="block text-[11px] font-mono text-emerald-400">
+                        Ref: {meta.paymentReference}
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
+                    {formatPHP(Number(t.amount_centavos))}
+                  </td>
+                  <td className="py-3 px-4 text-slate-400 tabular-nums">
+                    {new Date(String(t.created_at)).toLocaleDateString('en-PH')}
+                  </td>
+                  <td className="py-3 px-4 text-slate-200">{String(t.status)}</td>
+                  <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
                     <button
-                      onClick={() => handleVerify(Number(t.id))}
-                      disabled={verifyingId === Number(t.id)}
-                      className="text-slate-200 hover:text-white inline-flex items-center gap-1"
+                      onClick={() => setSelectedTx(t)}
+                      className="text-[#0088FF] hover:underline"
                     >
-                      <RefreshCw className="w-3 h-3" />
-                      Verify
+                      Details
                     </button>
-                  )}
-                  {canRefund && (t.status === 'Paid' || t.status === 'Partially Refunded') && (
-                    <button
-                      onClick={() => {
-                        setRefundTarget(t);
-                        setRefundAmountPeso(String(Number(t.amount_centavos) / 100));
-                      }}
-                      className="text-amber-400 hover:underline inline-flex items-center gap-1"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      Refund
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
+                    {canVerify && t.status === 'Pending' && (
+                      <button
+                        onClick={() => handleVerify(Number(t.id))}
+                        disabled={verifyingId === Number(t.id)}
+                        className="text-emerald-400 hover:underline inline-flex items-center gap-1 font-medium"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        {t.checkout_session_id ? 'Verify' : 'Confirm Paid'}
+                      </button>
+                    )}
+                    {canRefund && (t.status === 'Paid' || t.status === 'Partially Refunded') && (
+                      <button
+                        onClick={() => {
+                          setRefundTarget(t);
+                          setRefundAmountPeso(String(Number(t.amount_centavos) / 100));
+                        }}
+                        className="text-amber-400 hover:underline inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Refund
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
+
+      {/* Edit Online Payments & QR Code Modal */}
+      {editModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <form
+            onSubmit={handleSavePaymentConfig}
+            className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-5 max-h-[92vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-white">
+                  Edit Online Payment Accounts & QR Codes
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Connect Admin GCash QR, Store BPI QR, Cash on Delivery, and Cash Payment directly to Customer Checkout.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditModalOpen(false)}
+                className="p-2 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setEditTab('gcash')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold border ${
+                  editTab === 'gcash'
+                    ? 'bg-[#0088FF] border-[#0088FF] text-white'
+                    : 'bg-[#07090E] border-white/15 text-slate-300 hover:text-white'
+                }`}
+              >
+                GCash (Admin Direct QR)
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditTab('bpi')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold border ${
+                  editTab === 'bpi'
+                    ? 'bg-[#0088FF] border-[#0088FF] text-white'
+                    : 'bg-[#07090E] border-white/15 text-slate-300 hover:text-white'
+                }`}
+              >
+                BPI (Store Bank & QR)
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditTab('cash')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold border ${
+                  editTab === 'cash'
+                    ? 'bg-[#0088FF] border-[#0088FF] text-white'
+                    : 'bg-[#07090E] border-white/15 text-slate-300 hover:text-white'
+                }`}
+              >
+                Cash on Delivery & Cash Payment
+              </button>
+            </div>
+
+            {editTab === 'gcash' && (
+              <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-[#07090E] border border-white/10">
+                  <label className="inline-flex items-center gap-2 text-sm font-medium text-white cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={gcashEnabled}
+                      onChange={(e) => setGcashEnabled(e.target.checked)}
+                      className="rounded border-white/20"
+                    />
+                    Enable GCash Payment on Checkout
+                  </label>
+                  <select
+                    value={gcashMode}
+                    onChange={(e) =>
+                      setGcashMode(e.target.value === 'paymongo' ? 'paymongo' : 'direct_qr')
+                    }
+                    className="bg-[#0F131C] border border-white/15 rounded-lg px-3 py-1.5 text-xs text-white"
+                  >
+                    <option value="direct_qr">Direct Admin GCash (QR Code & Number)</option>
+                    <option value="paymongo">PayMongo Gateway</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Admin GCash Account Name</label>
+                    <input
+                      type="text"
+                      value={gcashAccountName}
+                      onChange={(e) => setGcashAccountName(e.target.value)}
+                      placeholder="e.g. DAVE M. / DAVAO TECH BARGAIN"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Admin GCash Mobile Number</label>
+                    <input
+                      type="text"
+                      value={gcashAccountNumber}
+                      onChange={(e) => setGcashAccountNumber(e.target.value)}
+                      placeholder="e.g. 09XX XXX XXXX"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#07090E] border border-white/10 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-semibold text-white">Admin GCash QR Code Image</p>
+                      <p className="text-[11px] text-slate-400">
+                        Upload your GCash QR screenshot or insert an image link so customers can scan directly.
+                      </p>
+                    </div>
+                    <label className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                      <Upload className="w-3 h-3" />
+                      {uploadingQrFor === 'gcash' ? 'Uploading QR...' : 'Insert GCash QR Image'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        onChange={(e) => handleQrUpload('gcash', e)}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+                    <div className="w-32 h-32 rounded-xl bg-white p-2 border border-white/20 shrink-0 flex items-center justify-center overflow-hidden">
+                      {gcashQrUrl ? (
+                        <ProductImage
+                          src={gcashQrUrl}
+                          alt="GCash QR Preview"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <div className="text-center text-slate-500">
+                          <QrCode className="w-6 h-6 mx-auto mb-1" />
+                          <span className="text-[10px] block">No QR Code</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 w-full space-y-2">
+                      <label className="block text-slate-400">QR Image Path / URL</label>
+                      <input
+                        type="text"
+                        value={gcashQrUrl}
+                        onChange={(e) => setGcashQrUrl(e.target.value)}
+                        placeholder="/uploads/products/... or https://..."
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                      />
+                      {gcashQrUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setGcashQrUrl('')}
+                          className="text-xs text-red-400 hover:underline"
+                        >
+                          Remove GCash QR Image
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">Customer GCash Instructions</label>
+                  <textarea
+                    rows={2}
+                    value={gcashInstructions}
+                    onChange={(e) => setGcashInstructions(e.target.value)}
+                    placeholder="Instructions displayed to customers when paying via GCash..."
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            {editTab === 'bpi' && (
+              <div className="space-y-4 text-xs">
+                <div className="p-3.5 rounded-lg bg-[#07090E] border border-white/10">
+                  <label className="inline-flex items-center gap-2 text-sm font-medium text-white cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={bpiEnabled}
+                      onChange={(e) => setBpiEnabled(e.target.checked)}
+                      className="rounded border-white/20"
+                    />
+                    Enable BPI Online / QR Bank Transfer on Checkout
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Store BPI Account Name</label>
+                    <input
+                      type="text"
+                      value={bpiAccountName}
+                      onChange={(e) => setBpiAccountName(e.target.value)}
+                      placeholder="e.g. DAVAO TECH BARGAIN"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Store BPI Account Number</label>
+                    <input
+                      type="text"
+                      value={bpiAccountNumber}
+                      onChange={(e) => setBpiAccountNumber(e.target.value)}
+                      placeholder="e.g. XXXX-XXXX-XX"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#07090E] border border-white/10 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-semibold text-white">Store BPI QR Code Image</p>
+                      <p className="text-[11px] text-slate-400">
+                        Upload your BPI QR code or insert an image URL connected to the store BPI account.
+                      </p>
+                    </div>
+                    <label className="px-3.5 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                      <Upload className="w-3 h-3" />
+                      {uploadingQrFor === 'bpi' ? 'Uploading QR...' : 'Insert BPI QR Image'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        onChange={(e) => handleQrUpload('bpi', e)}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+                    <div className="w-32 h-32 rounded-xl bg-white p-2 border border-white/20 shrink-0 flex items-center justify-center overflow-hidden">
+                      {bpiQrUrl ? (
+                        <ProductImage
+                          src={bpiQrUrl}
+                          alt="BPI QR Preview"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <div className="text-center text-slate-500">
+                          <QrCode className="w-6 h-6 mx-auto mb-1" />
+                          <span className="text-[10px] block">No QR Code</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 w-full space-y-2">
+                      <label className="block text-slate-400">QR Image Path / URL</label>
+                      <input
+                        type="text"
+                        value={bpiQrUrl}
+                        onChange={(e) => setBpiQrUrl(e.target.value)}
+                        placeholder="/uploads/products/... or https://..."
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                      />
+                      {bpiQrUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setBpiQrUrl('')}
+                          className="text-xs text-red-400 hover:underline"
+                        >
+                          Remove BPI QR Image
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">Customer BPI Instructions</label>
+                  <textarea
+                    rows={2}
+                    value={bpiInstructions}
+                    onChange={(e) => setBpiInstructions(e.target.value)}
+                    placeholder="Instructions displayed to customers when paying via BPI..."
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            {editTab === 'cash' && (
+              <div className="space-y-3 text-xs">
+                <div className="p-4 rounded-xl bg-[#07090E] border border-white/10">
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={codEnabled}
+                      onChange={(e) => setCodEnabled(e.target.checked)}
+                      className="mt-0.5 rounded border-white/20"
+                    />
+                    <div>
+                      <p className="text-sm font-semibold text-white">Enable Cash on Delivery (COD)</p>
+                      <p className="text-slate-400 mt-0.5">
+                        Allows customers selecting Door-to-Door Delivery to pay cash to the courier upon delivery.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#07090E] border border-white/10">
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={cashPaymentEnabled}
+                      onChange={(e) => setCashPaymentEnabled(e.target.checked)}
+                      className="mt-0.5 rounded border-white/20"
+                    />
+                    <div>
+                      <p className="text-sm font-semibold text-white">Enable Cash Payment</p>
+                      <p className="text-slate-400 mt-0.5">
+                        Allows customers to pay cash directly at the store counter or upon handover.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-white/10 pt-4">
+              <button
+                type="button"
+                onClick={() => setEditModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-white/15 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingConfig || Boolean(uploadingQrFor)}
+                className="px-5 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {savingConfig ? 'Saving...' : 'Save Payment Settings'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Transaction Details Modal */}
       {selectedTx && (
@@ -281,14 +1027,27 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             <h3 className="font-display text-lg font-bold text-white">
               Transaction {String(selectedTx.transaction_ref)}
             </h3>
-            <div className="space-y-2 text-xs text-slate-300">
-              <p>Order Number: <span className="font-mono text-white">{String(selectedTx.order_number)}</span></p>
-              <p>Session ID: <span className="font-mono text-white">{String(selectedTx.checkout_session_id || 'N/A')}</span></p>
-              <p>Payment Intent: <span className="font-mono text-white">{String(selectedTx.payment_intent_id || 'N/A')}</span></p>
-              <p>Amount: <span className="font-mono text-white">{formatPHP(Number(selectedTx.amount_centavos))}</span></p>
-              <p>Status: <span className="text-white">{String(selectedTx.status)}</span></p>
-              <p>Mode: <span className="text-white">{Number(selectedTx.is_simulated) === 1 ? 'Simulated Sandbox' : 'PayMongo API'}</span></p>
-            </div>
+            {(() => {
+              let meta: { paymentReference?: string } = {};
+              try {
+                meta = JSON.parse(String(selectedTx.raw_metadata_json || '{}'));
+              } catch {
+                meta = {};
+              }
+              return (
+                <div className="space-y-2 text-xs text-slate-300">
+                  <p>Order Number: <span className="font-mono text-white">{String(selectedTx.order_number)}</span></p>
+                  <p>Method: <span className="text-white font-medium">{String(selectedTx.payment_method)}</span></p>
+                  {meta.paymentReference && (
+                    <p>Customer Reference #: <span className="font-mono text-emerald-400">{meta.paymentReference}</span></p>
+                  )}
+                  <p>Session ID: <span className="font-mono text-white">{String(selectedTx.checkout_session_id || 'Direct / Cash')}</span></p>
+                  <p>Amount: <span className="font-mono text-white">{formatPHP(Number(selectedTx.amount_centavos))}</span></p>
+                  <p>Status: <span className="text-white">{String(selectedTx.status)}</span></p>
+                  <p>Mode: <span className="text-white">{String(selectedTx.provider || (Number(selectedTx.is_simulated) === 1 ? 'Simulated Sandbox' : 'PayMongo API'))}</span></p>
+                </div>
+              );
+            })()}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 onClick={() =>
@@ -326,7 +1085,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4"
           >
             <h3 className="font-display text-lg font-bold text-white">
-              Process PayMongo Refund
+              Process Refund
             </h3>
             <p className="text-xs text-slate-400">
               Order {String(refundTarget.order_number)} · Max {formatPHP(Number(refundTarget.amount_centavos))}
@@ -410,11 +1169,67 @@ export function AdminCustomersModule() {
           value={q}
           onChange={(e) => setQ(e.target.value)}
           placeholder="Search customer name or email..."
-          className="bg-[#0F131C] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white w-72"
+          className="bg-[#0F131C] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white w-full sm:w-72"
         />
       </div>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      {/* Mobile Stacked Customer Cards */}
+      <div className="md:hidden space-y-2.5">
+        {filtered.map((c) => (
+          <div
+            key={String(c.id)}
+            className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-semibold text-white truncate">{String(c.full_name)}</p>
+                <p className="text-slate-400 truncate">{String(c.email)}</p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="font-mono font-bold text-white tabular-nums">
+                  {formatPHP(Number(c.total_spent_centavos))}
+                </p>
+                <p className="text-[11px] text-slate-400 tabular-nums">{String(c.order_count)} orders</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+              <span className={c.status === 'active' ? 'text-emerald-400 uppercase font-medium' : 'text-red-400 uppercase font-medium'}>
+                {String(c.status)}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    apiFetch<typeof history>(`/api/admin/customers/${String(c.id)}/history`).then(
+                      setHistory
+                    )
+                  }
+                  className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                >
+                  History
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const next = c.status === 'active' ? 'suspended' : 'active';
+                    await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
+                      method: 'PUT',
+                      body: JSON.stringify({ status: next }),
+                    });
+                    notify(`Customer account ${next}.`, 'info');
+                    load();
+                  }}
+                  className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 font-medium"
+                >
+                  {c.status === 'active' ? 'Suspend' : 'Activate'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -546,26 +1361,26 @@ export function AdminReportsModule() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h2 className="font-display text-2xl font-bold text-white">Reports & Analytics Export</h2>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             onClick={() => exportReportToExcel(activeLabel, rows, 'csv')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3 h-3" />
             Export CSV
           </button>
           <button
             onClick={() => exportReportToExcel(activeLabel, rows, 'xlsx')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3 h-3" />
             Export Excel (.xlsx)
           </button>
           <button
             onClick={() => exportReportToPDF(`${activeLabel} Report`, rows)}
             className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3 h-3" />
             Export PDF
           </button>
         </div>
@@ -739,7 +1554,7 @@ export function AdminStaffModule() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
           <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#0088FF]" />
+            <ShieldCheck className="w-3.5 h-3.5 text-[#0088FF]" />
             Active Sole Administrator
           </h3>
           {primaryAdmin ? (
@@ -821,7 +1636,7 @@ export function AdminStaffModule() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-                <UserPlus className="w-4 h-4 text-emerald-400" />
+                <UserPlus className="w-3.5 h-3.5 text-emerald-400" />
                 Create Staff Account (Inventory, Sales & Payments)
               </h3>
             </div>
@@ -927,7 +1742,7 @@ export function AdminStaffModule() {
           {/* Existing Staff Accounts */}
           <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
             <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#0088FF]" />
+              <Users className="w-3.5 h-3.5 text-[#0088FF]" />
               Registered Staff Accounts ({staffMembers.length})
             </h3>
             {staffMembers.length === 0 ? (
@@ -978,7 +1793,7 @@ export function AdminStaffModule() {
                         aria-label="Remove staff account"
                         className="p-1.5 rounded border border-red-500/30 text-red-400 hover:bg-red-500/10"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
@@ -995,7 +1810,7 @@ export function AdminStaffModule() {
                   key={`${p.role}-${p.permission}`}
                   className="flex items-start gap-2 bg-[#07090E] border border-white/10 rounded-lg p-3"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-3 h-3 text-[#0088FF] shrink-0 mt-0.5" />
                   <div>
                     <p className="font-mono text-white text-[11px]">
                       {p.role} · {p.permission}
@@ -1323,7 +2138,7 @@ export function AdminSettingsModule() {
       <form onSubmit={handleBroadcast} className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <BellRing className="w-4 h-4 text-[#0088FF]" />
+            <BellRing className="w-3.5 h-3.5 text-[#0088FF]" />
             <h3 className="text-sm font-semibold text-white">Send Push Notification</h3>
           </div>
           <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-400">
@@ -1390,7 +2205,7 @@ export function AdminSettingsModule() {
           disabled={broadcasting}
           className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center gap-1.5"
         >
-          <Send className="w-3.5 h-3.5" />
+          <Send className="w-3 h-3" />
           {broadcasting ? 'Sending...' : 'Send Push Notification'}
         </button>
       </form>
@@ -1434,7 +2249,7 @@ export function AdminSettingsModule() {
                     }}
                     className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3 h-3" />
                     {syncingCloud ? 'Syncing...' : 'Sync Catalog to Firestore'}
                   </button>
                 )}

@@ -3,6 +3,8 @@ import {
   BarChart3,
   Bell,
   Box,
+  Check,
+  ChevronDown,
   CreditCard,
   Download,
   ExternalLink,
@@ -11,11 +13,13 @@ import {
   LogOut,
   Menu,
   PackageCheck,
+  Pencil,
   Plus,
   Search,
   Settings,
   Shield,
   ShoppingBag,
+  Trash2,
   Upload,
   Users,
   X,
@@ -96,13 +100,13 @@ export function AdminDashboard() {
   if (user.role !== 'Super Admin' && user.role !== 'Admin') {
     return (
       <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
-        <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-8 space-y-4 text-center">
-          <Shield className="w-8 h-8 text-emerald-400 mx-auto" />
+        <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-4 text-center">
+          <Shield className="w-5 h-5 text-emerald-400 mx-auto" />
           <h1 className="font-display text-xl font-bold text-white">Admin Console Restricted</h1>
           <p className="text-xs text-slate-400">
             Your account (<strong>{user.role}</strong>) uses the dedicated Staff Operations Portal instead of the Store Admin Console.
           </p>
-          <div className="flex gap-3 pt-2">
+          <div className="flex flex-wrap gap-3 pt-2">
             <button
               onClick={() => navigate('/staff')}
               className="flex-1 py-2.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-500"
@@ -143,7 +147,7 @@ export function AdminDashboard() {
   const unreadCount = notifications.filter((n) => Number(n.is_read) === 0).length;
 
   return (
-    <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex">
+    <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex overflow-x-clip">
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
@@ -160,7 +164,7 @@ export function AdminDashboard() {
       >
         <div className="h-14 px-5 border-b border-white/10 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
-            <BrandLogoMark className="w-6 h-6" />
+            <BrandLogoMark className="w-5 h-5" />
             <span className="font-display text-sm font-bold tracking-tight text-white">
               DTB ADMIN CONSOLE
             </span>
@@ -170,7 +174,7 @@ export function AdminDashboard() {
             aria-label="Close admin menu"
             className="lg:hidden text-slate-400 hover:text-white"
           >
-            <X className="w-5 h-5" />
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -188,7 +192,7 @@ export function AdminDashboard() {
                   : 'text-slate-300 hover:bg-white/5 hover:text-white'
               }`}
             >
-              <item.icon className="w-4 h-4 shrink-0" />
+              <item.icon className="w-3.5 h-3.5 shrink-0" />
               {item.label}
             </button>
           ))}
@@ -202,7 +206,7 @@ export function AdminDashboard() {
             }}
             className="w-full px-3 py-2 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 hover:bg-white/5 inline-flex items-center justify-center gap-2"
           >
-            <ExternalLink className="w-3.5 h-3.5 text-[#0088FF]" />
+            <ExternalLink className="w-3 h-3 text-[#0088FF]" />
             View Storefront
           </button>
           <button
@@ -212,7 +216,7 @@ export function AdminDashboard() {
             }}
             className="w-full px-3 py-2 rounded-lg border border-red-500/25 bg-red-500/5 text-xs font-medium text-red-300 hover:bg-red-500/15 inline-flex items-center justify-center gap-2"
           >
-            <LogOut className="w-3.5 h-3.5" />
+            <LogOut className="w-3 h-3" />
             Log Out
           </button>
         </div>
@@ -220,24 +224,24 @@ export function AdminDashboard() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 px-4 sm:px-8 border-b border-white/10 bg-[#0A0D14] flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3">
+        <header className="min-h-14 py-2 px-3 sm:px-8 border-b border-white/10 bg-[#0A0D14] flex flex-wrap items-center justify-between gap-2 sticky top-0 z-30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               onClick={() => setSidebarOpen(true)}
               aria-label="Open admin menu"
-              className="lg:hidden p-2 rounded-lg text-slate-300 hover:bg-white/5"
+              className="lg:hidden p-1.5 rounded-lg text-slate-300 hover:bg-white/5 shrink-0"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-3.5 h-3.5" />
             </button>
-            <div className="text-xs text-slate-400 whitespace-nowrap">
-              Admin Console /{' '}
+            <div className="text-xs text-slate-400 truncate">
+              Admin /{' '}
               <span className="text-white font-semibold capitalize">{activeTab}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 sm:gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <div className="hidden md:block relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3 h-3 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={globalSearch}
@@ -253,7 +257,7 @@ export function AdminDashboard() {
                 aria-label="Admin notifications"
                 className="p-2 rounded-lg text-slate-300 hover:bg-white/5 relative"
               >
-                <Bell className="w-4 h-4" />
+                <Bell className="w-3.5 h-3.5" />
                 {unreadCount > 0 && (
                   <span className="absolute -top-0.5 -right-0.5 text-[10px] font-mono text-[#0088FF]">
                     {unreadCount}
@@ -261,7 +265,7 @@ export function AdminDashboard() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 bg-[#0F131C] border border-white/15 rounded-xl shadow-xl p-4 z-50 space-y-2 max-h-96 overflow-y-auto">
+                <div className="absolute right-0 mt-2 w-[calc(100vw-2rem)] sm:w-80 max-w-80 bg-[#0F131C] border border-white/15 rounded-xl shadow-xl p-4 z-50 space-y-2 max-h-96 overflow-y-auto">
                   <div className="flex items-center justify-between pb-2 border-b border-white/10">
                     <span className="text-xs font-semibold text-white">Admin Alerts</span>
                     <button
@@ -299,28 +303,23 @@ export function AdminDashboard() {
 
             <PushNotificationControl audience="admin" />
             <PWAInstallButton compact />
-
-            <button
-              onClick={() => navigate('/')}
-              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <ExternalLink className="w-3.5 h-3.5 text-[#0088FF]" />
-              <span className="hidden sm:inline">View Storefront</span>
-            </button>
-            <button
-              onClick={() => {
-                logoutSession();
-                navigate('/admin/login');
-              }}
-              className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Log Out</span>
-            </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto">
+        <div className="md:hidden px-3 py-2 border-b border-white/8 bg-[#0A0D14]">
+          <div className="relative">
+            <Search className="w-3 h-3 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={globalSearch}
+              onChange={(e) => setGlobalSearch(e.target.value)}
+              placeholder="Search products, stock, or orders..."
+              className="w-full bg-[#0F131C] border border-white/12 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white"
+            />
+          </div>
+        </div>
+
+        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto min-w-0">
           {activeTab === 'overview' && <AdminOverviewModule onNavigateTab={setActiveTab} />}
           {activeTab === 'products' && <AdminProductsModule searchFilter={globalSearch} />}
           {activeTab === 'inventory' && <AdminInventoryModule searchFilter={globalSearch} />}
@@ -418,7 +417,7 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
       <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <BarChart3 className="w-4 h-4 text-[#0088FF]" />
+            <BarChart3 className="w-3.5 h-3.5 text-[#0088FF]" />
             <h2 className="font-display text-base font-semibold text-white">
               Revenue Analytics (PHP)
             </h2>
@@ -547,16 +546,33 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
   );
 }
 
+const OFFICIAL_CATEGORY_GROUPS = [
+  'LAPTOPS',
+  'DESKTOP',
+  'PARTS & OTHERS',
+  'MONITORS & ACCESSORIES',
+] as const;
+
 function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
-  const { categories, brands, notify } = useApp();
+  const { categories, refreshCategories, brands, notify } = useApp();
   const [products, setProducts] = useState<Record<string, unknown>[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
 
+  const [catModalOpen, setCatModalOpen] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatGroup, setNewCatGroup] = useState<string>(OFFICIAL_CATEGORY_GROUPS[0]);
+  const [savingCat, setSavingCat] = useState(false);
+  const [editingCatId, setEditingCatId] = useState<number | null>(null);
+  const [editingCatName, setEditingCatName] = useState('');
+  const [editingCatGroup, setEditingCatGroup] = useState<string>(OFFICIAL_CATEGORY_GROUPS[0]);
+  const [deletingCatId, setDeletingCatId] = useState<number | null>(null);
+
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [brandId, setBrandId] = useState(1);
-  const [categoryId, setCategoryId] = useState(1);
+  const [categoryIds, setCategoryIds] = useState<number[]>([]);
+  const [catPickerOpen, setCatPickerOpen] = useState(false);
   const [model, setModel] = useState('');
   const [pricePeso, setPricePeso] = useState('');
   const [salePricePeso, setSalePricePeso] = useState('');
@@ -579,12 +595,19 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   useLiveSync(['products', 'inventory'], load);
 
+  const toggleCategoryId = (cid: number) => {
+    setCategoryIds((prev) =>
+      prev.includes(cid) ? prev.filter((id) => id !== cid) : [...prev, cid]
+    );
+  };
+
   const openCreate = () => {
     setEditingId(null);
     setName('');
     setSku('');
     setBrandId(brands[0]?.id || 1);
-    setCategoryId(categories[0]?.id || 1);
+    setCategoryIds(categories[0] ? [categories[0].id] : []);
+    setCatPickerOpen(false);
     setModel('');
     setPricePeso('');
     setSalePricePeso('');
@@ -603,7 +626,14 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setName(String(p.name));
     setSku(String(p.sku));
     setBrandId(Number(p.brand_id));
-    setCategoryId(Number(p.category_id));
+    const parsedIds =
+      Array.isArray(p.category_ids) && p.category_ids.length > 0
+        ? p.category_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : p.category_id
+        ? [Number(p.category_id)]
+        : [];
+    setCategoryIds(parsedIds);
+    setCatPickerOpen(false);
     setModel(String(p.model || ''));
     setPricePeso(String(Number(p.price_centavos) / 100));
     setSalePricePeso(p.sale_price_centavos ? String(Number(p.sale_price_centavos) / 100) : '');
@@ -680,6 +710,11 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (uploadingImage || savingProduct) return;
+    if (categoryIds.length === 0) {
+      notify('Please select at least one category.', 'error');
+      setCatPickerOpen(true);
+      return;
+    }
     if (!Number(pricePeso) || Number(pricePeso) <= 0) {
       notify('Please enter a valid positive price in PHP.', 'error');
       return;
@@ -693,7 +728,8 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
             name,
             sku,
             brandId,
-            categoryId,
+            categoryId: categoryIds[0],
+            categoryIds,
             model,
             pricePeso: Number(pricePeso),
             salePricePeso: salePricePeso ? Number(salePricePeso) : null,
@@ -713,7 +749,8 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
             name,
             sku,
             brandId,
-            categoryId,
+            categoryId: categoryIds[0],
+            categoryIds,
             model,
             pricePeso: Number(pricePeso),
             salePricePeso: salePricePeso ? Number(salePricePeso) : null,
@@ -727,6 +764,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         });
         notify('Product created.', 'success');
       }
+      setCatPickerOpen(false);
       setModalOpen(false);
       load();
     } catch (err: unknown) {
@@ -736,6 +774,90 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     }
   };
 
+  const openCategoryManager = () => {
+    const selectedCat = categories.find((c) => categoryIds.includes(c.id));
+    setNewCatName('');
+    setNewCatGroup(selectedCat?.parent_group || OFFICIAL_CATEGORY_GROUPS[0]);
+    setEditingCatId(null);
+    setCatModalOpen(true);
+  };
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newCatName.trim();
+    if (!trimmed || savingCat) return;
+    setSavingCat(true);
+    try {
+      const created = await apiFetch<{ id: number; name: string; parent_group: string }>(
+        '/api/admin/categories',
+        {
+          method: 'POST',
+          body: JSON.stringify({ name: trimmed, parentGroup: newCatGroup }),
+        }
+      );
+      await refreshCategories();
+      if (modalOpen) {
+        setCategoryIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      }
+      setNewCatName('');
+      notify(`Added category "${created.name}".`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to add category.', 'error');
+    } finally {
+      setSavingCat(false);
+    }
+  };
+
+  const handleUpdateCategory = async (cid: number) => {
+    const trimmed = editingCatName.trim();
+    if (!trimmed || savingCat) return;
+    setSavingCat(true);
+    try {
+      await apiFetch(`/api/admin/categories/${cid}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: trimmed, parentGroup: editingCatGroup }),
+      });
+      await refreshCategories();
+      load();
+      setEditingCatId(null);
+      notify('Category updated.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to update category.', 'error');
+    } finally {
+      setSavingCat(false);
+    }
+  };
+
+  const handleDeleteCategory = async (cid: number) => {
+    if (deletingCatId) return;
+    setDeletingCatId(cid);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/admin/categories/${cid}`, {
+        method: 'DELETE',
+      });
+      await refreshCategories();
+      setCategoryIds((prev) => {
+        const next = prev.filter((id) => id !== cid);
+        if (next.length > 0) return next;
+        const fallback = categories.find((c) => c.id !== cid);
+        return fallback ? [fallback.id] : [];
+      });
+      notify(res.message, 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete category.', 'error');
+    } finally {
+      setDeletingCatId(null);
+    }
+  };
+
+  const selectedCategories = categories.filter((c) => categoryIds.includes(c.id));
+  const extraCategories = categories.filter(
+    (c) =>
+      !OFFICIAL_CATEGORY_GROUPS.includes(
+        c.parent_group as (typeof OFFICIAL_CATEGORY_GROUPS)[number]
+      )
+  );
+
   const filtered = products.filter(
     (p) =>
       String(p.name).toLowerCase().includes(searchFilter.toLowerCase()) ||
@@ -744,18 +866,100 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-display text-2xl font-bold text-white">Product Catalog Management</h2>
-        <button
-          onClick={openCreate}
-          className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
-        >
-          <Plus className="w-4 h-4" />
-          Add Product
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={openCategoryManager}
+            className="px-3.5 py-2 rounded-lg border border-white/15 text-slate-200 hover:bg-white/5 text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <Pencil className="w-3 h-3 text-[#0088FF]" />
+            Edit Categories
+          </button>
+          <button
+            onClick={openCreate}
+            className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
+          >
+            <Plus className="w-3 h-3" />
+            Add Product
+          </button>
+        </div>
       </div>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      {/* Mobile Stacked Product Cards */}
+      <div className="md:hidden space-y-2.5">
+        {filtered.length === 0 ? (
+          <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
+            {products.length === 0
+              ? 'No products yet. Tap Add Product to create your first listing.'
+              : 'No products match your search.'}
+          </div>
+        ) : (
+          filtered.map((p) => (
+            <div
+              key={String(p.id)}
+              className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-14 h-11 rounded-md overflow-hidden bg-[#07090E] border border-white/10 shrink-0">
+                  <ProductImage
+                    key={`${String(p.id)}-${String(p.primary_image || '')}`}
+                    src={String(p.primary_image || '')}
+                    alt={String(p.name)}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="font-mono text-[11px] text-slate-400">{String(p.sku)}</p>
+                  <p className="font-semibold text-white truncate">
+                    {String(p.name)}
+                    {Number(p.is_featured) === 1 && (
+                      <span className="ml-1.5 text-[10px] text-[#0088FF]">Featured</span>
+                    )}
+                  </p>
+                  <p className="text-[11px] text-slate-400 line-clamp-2">{String(p.category_name)}</p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="font-mono font-bold text-white tabular-nums">
+                    {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
+                  </p>
+                  <p className="text-[11px] text-slate-300 tabular-nums">
+                    Stock: {String(p.stock_qty ?? 0)}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+                <span className="text-[11px] text-slate-300">Status: {String(p.status)}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(p)}
+                    className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await apiFetch<{ message: string }>(`/api/admin/products/${String(p.id)}`, {
+                        method: 'DELETE',
+                      });
+                      notify(res.message, 'info');
+                      load();
+                    }}
+                    className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -798,7 +1002,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     <span className="ml-2 text-[11px] text-[#0088FF]">Featured</span>
                   )}
                 </td>
-                <td className="py-3 px-4 text-slate-400">{String(p.category_name)}</td>
+                <td className="py-3 px-4 text-slate-400 max-w-[220px]">{String(p.category_name)}</td>
                 <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
                   {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
                 </td>
@@ -831,70 +1035,249 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       </div>
 
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
           <form
             onSubmit={handleSave}
-            className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+            className="w-full max-w-3xl bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-5 space-y-2.5 max-h-[94dvh] overflow-y-auto sm:max-h-none sm:overflow-visible"
           >
-            <h3 className="font-display text-lg font-bold text-white">
-              {editingId ? 'Edit Product' : 'Add New Product'}
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <input
-                type="text"
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Product Name"
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-              />
-              <input
-                type="text"
-                required
-                value={sku}
-                onChange={(e) => setSku(e.target.value)}
-                placeholder="SKU (e.g. DTB-GPU-5080)"
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white uppercase font-mono"
-              />
-              <select
-                value={brandId}
-                onChange={(e) => setBrandId(Number(e.target.value))}
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-white">
+                {editingId ? 'Edit Product' : 'Add New Product'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setCatPickerOpen(false);
+                  setModalOpen(false);
+                }}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                aria-label="Close product modal"
               >
-                {brands.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={categoryId}
-                onChange={(e) => setCategoryId(Number(e.target.value))}
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-              >
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.parent_group})
-                  </option>
-                ))}
-              </select>
-              <input
-                type="number"
-                required
-                value={pricePeso}
-                onChange={(e) => setPricePeso(e.target.value)}
-                placeholder="Price in PHP (₱)"
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
-              />
-              <input
-                type="number"
-                value={salePricePeso}
-                onChange={(e) => setSalePricePeso(e.target.value)}
-                placeholder="Sale Price PHP (Optional)"
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
-              />
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-0.5">Product Name</label>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Product Name"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                />
+              </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Stock Quantity</label>
+                <label className="block text-[11px] text-slate-400 mb-0.5">SKU</label>
+                <input
+                  type="text"
+                  required
+                  value={sku}
+                  onChange={(e) => setSku(e.target.value)}
+                  placeholder="e.g. DTB-GPU-5080"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white uppercase font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Brand</label>
+                <select
+                  value={brandId}
+                  onChange={(e) => setBrandId(Number(e.target.value))}
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                >
+                  {brands.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="relative">
+                <label className="block text-[11px] text-slate-400 mb-0.5">
+                  Categories (Multi-Select Only)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setCatPickerOpen((prev) => !prev)}
+                    className={`flex-1 min-w-0 flex items-center justify-between gap-2 bg-[#07090E] border rounded-lg px-2.5 py-1.5 text-xs text-left transition-colors ${
+                      catPickerOpen
+                        ? 'border-[#0088FF] text-white'
+                        : 'border-white/15 text-white hover:border-white/30'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {selectedCategories.length === 0
+                        ? 'Select categories...'
+                        : selectedCategories.length === 1
+                        ? selectedCategories[0].name
+                        : `${selectedCategories.length} selected: ${selectedCategories
+                            .map((c) => c.name)
+                            .join(', ')}`}
+                    </span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform ${
+                        catPickerOpen ? 'rotate-180 text-[#0088FF]' : ''
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCatPickerOpen(false);
+                      openCategoryManager();
+                    }}
+                    title="Edit or add store categories"
+                    className="shrink-0 px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#07090E] text-slate-200 hover:border-[#0088FF]/60 hover:text-white text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Pencil className="w-3 h-3 text-[#0088FF]" />
+                    Edit
+                  </button>
+                </div>
+
+                {selectedCategories.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {selectedCategories.map((cat) => (
+                      <span
+                        key={cat.id}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0088FF]/15 border border-[#0088FF]/35 text-[10px] font-medium text-[#7CC4FF]"
+                      >
+                        <span className="truncate max-w-[140px]">{cat.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleCategoryId(cat.id)}
+                          className="hover:text-white"
+                          aria-label={`Remove ${cat.name}`}
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {catPickerOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setCatPickerOpen(false)}
+                    />
+                    <div className="absolute left-0 right-0 top-[54px] z-30 bg-[#0A0E17] border border-[#0088FF]/50 rounded-xl shadow-2xl overflow-hidden">
+                      <div className="px-3 py-2 bg-[#07090E] border-b border-white/10 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-200">
+                          Select Categories ({categoryIds.length} selected)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setCatPickerOpen(false)}
+                          className="px-2 py-0.5 rounded bg-[#0088FF] text-white text-[10px] font-semibold hover:bg-[#0073DB]"
+                        >
+                          Done
+                        </button>
+                      </div>
+                      <div className="max-h-56 overflow-y-auto p-2 space-y-2.5">
+                        {OFFICIAL_CATEGORY_GROUPS.map((grp) => {
+                          const items = categories.filter((c) => c.parent_group === grp);
+                          if (items.length === 0) return null;
+                          return (
+                            <div key={grp} className="space-y-1">
+                              <p className="px-1.5 text-[10px] font-semibold tracking-wider text-[#0088FF]">
+                                {grp}
+                              </p>
+                              <div className="space-y-0.5">
+                                {items.map((c) => {
+                                  const checked = categoryIds.includes(c.id);
+                                  return (
+                                    <label
+                                      key={c.id}
+                                      className={`flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer text-xs transition-colors ${
+                                        checked
+                                          ? 'bg-[#0088FF]/15 text-white'
+                                          : 'text-slate-300 hover:bg-white/5'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => toggleCategoryId(c.id)}
+                                        className="rounded border-white/30 bg-[#07090E] text-[#0088FF] focus:ring-0"
+                                      />
+                                      <span className="flex-1 truncate">{c.name}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {extraCategories.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="px-1.5 text-[10px] font-semibold tracking-wider text-slate-400">
+                              OTHER CATEGORIES
+                            </p>
+                            <div className="space-y-0.5">
+                              {extraCategories.map((c) => {
+                                const checked = categoryIds.includes(c.id);
+                                return (
+                                  <label
+                                    key={c.id}
+                                    className={`flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer text-xs transition-colors ${
+                                      checked
+                                        ? 'bg-[#0088FF]/15 text-white'
+                                        : 'text-slate-300 hover:bg-white/5'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleCategoryId(c.id)}
+                                      className="rounded border-white/30 bg-[#07090E] text-[#0088FF] focus:ring-0"
+                                    />
+                                    <span className="flex-1 truncate">
+                                      {c.name} ({c.parent_group})
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Price (PHP ₱)</label>
+                <input
+                  type="number"
+                  required
+                  value={pricePeso}
+                  onChange={(e) => setPricePeso(e.target.value)}
+                  placeholder="Price in PHP"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Sale Price (Opt.)</label>
+                <input
+                  type="number"
+                  value={salePricePeso}
+                  onChange={(e) => setSalePricePeso(e.target.value)}
+                  placeholder="Sale Price"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Stock Qty</label>
                 <input
                   type="number"
                   min={0}
@@ -902,29 +1285,49 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   value={stockQty}
                   onChange={(e) => setStockQty(e.target.value)}
                   placeholder="Stock Qty"
-                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
                 />
               </div>
-              <select
-                value={status}
-                onChange={(e) => setStatus(e.target.value)}
-                className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-              >
-                <option value="Active">Active</option>
-                <option value="Inactive">Inactive</option>
-                <option value="Out of Stock">Out of Stock</option>
-              </select>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Status</label>
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value)}
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                  <option value="Out of Stock">Out of Stock</option>
+                </select>
+              </div>
             </div>
-            <input
-              type="text"
-              value={warrantyInfo}
-              onChange={(e) => setWarrantyInfo(e.target.value)}
-              placeholder="Warranty Details"
-              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-            />
-            <div className="bg-[#07090E] border border-white/10 rounded-lg p-3.5 space-y-3">
-              <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
-                <div className="w-32 aspect-[4/3] rounded-lg overflow-hidden bg-[#0F131C] border border-white/10 shrink-0">
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Warranty Details</label>
+                <input
+                  type="text"
+                  value={warrantyInfo}
+                  onChange={(e) => setWarrantyInfo(e.target.value)}
+                  placeholder="Warranty Details"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-0.5">Description</label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Product Description"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div className="bg-[#07090E] border border-white/10 rounded-lg p-2.5">
+              <div className="flex flex-col sm:flex-row gap-2.5 items-start sm:items-center">
+                <div className="w-20 h-14 rounded-md overflow-hidden bg-[#0F131C] border border-white/10 shrink-0">
                   <ProductImage
                     key={imageUrl}
                     src={imageUrl}
@@ -932,11 +1335,11 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     className="w-full h-full object-cover"
                   />
                 </div>
-                <div className="flex-1 space-y-2 w-full">
+                <div className="flex-1 space-y-1.5 w-full min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <label className="cursor-pointer px-3.5 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap">
-                      <Upload className="w-3.5 h-3.5" />
-                      {uploadingImage ? 'Uploading Photo...' : 'Upload Photo from Files'}
+                    <label className="cursor-pointer px-2.5 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap">
+                      <Upload className="w-3 h-3" />
+                      {uploadingImage ? 'Uploading...' : 'Upload Photo'}
                       <input
                         type="file"
                         accept="image/png,image/jpeg,image/webp,image/gif"
@@ -945,80 +1348,276 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                         className="sr-only"
                       />
                     </label>
-                    <span className="text-[11px] text-slate-400">
-                      PNG, JPG, WEBP, GIF (max 5 MB)
-                    </span>
+                    <select
+                      value={
+                        [
+                          '/src/assets/images/gpu_flagship_card_1796350820485.jpg',
+                          '/src/assets/images/cpu_processor_chip_1796350820748.jpg',
+                          '/src/assets/images/motherboard_flagship_1796350821853.jpg',
+                          '/src/assets/images/pc_chassis_airflow_1796350821547.jpg',
+                          '/src/assets/images/gaming_peripheral_desk_1796350821776.jpg',
+                          '/src/assets/images/hero_custom_workstation_1796350819942.jpg',
+                        ].includes(imageUrl)
+                          ? imageUrl
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) setImageUrl(e.target.value);
+                      }}
+                      className="flex-1 min-w-[160px] bg-[#0F131C] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
+                    >
+                      <option value="">
+                        {imageUrl.startsWith('/uploads/') ? 'Using Uploaded Local Photo' : 'Studio Preset (Optional)'}
+                      </option>
+                      <option value="/src/assets/images/gpu_flagship_card_1796350820485.jpg">Studio Image: Graphics Card</option>
+                      <option value="/src/assets/images/cpu_processor_chip_1796350820748.jpg">Studio Image: CPU Processor</option>
+                      <option value="/src/assets/images/motherboard_flagship_1796350821853.jpg">Studio Image: Motherboard</option>
+                      <option value="/src/assets/images/pc_chassis_airflow_1796350821547.jpg">Studio Image: Airflow Chassis</option>
+                      <option value="/src/assets/images/gaming_peripheral_desk_1796350821776.jpg">Studio Image: Peripherals</option>
+                      <option value="/src/assets/images/hero_custom_workstation_1796350819942.jpg">Studio Image: Custom Workstation</option>
+                    </select>
                   </div>
-                  <select
-                    value={
-                      [
-                        '/src/assets/images/gpu_flagship_card_1796350820485.jpg',
-                        '/src/assets/images/cpu_processor_chip_1796350820748.jpg',
-                        '/src/assets/images/motherboard_flagship_1796350821853.jpg',
-                        '/src/assets/images/pc_chassis_airflow_1796350821547.jpg',
-                        '/src/assets/images/gaming_peripheral_desk_1796350821776.jpg',
-                        '/src/assets/images/hero_custom_workstation_1796350819942.jpg',
-                      ].includes(imageUrl)
-                        ? imageUrl
-                        : ''
-                    }
-                    onChange={(e) => {
-                      if (e.target.value) setImageUrl(e.target.value);
-                    }}
-                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
-                  >
-                    <option value="">
-                      {imageUrl.startsWith('/uploads/') ? 'Using Uploaded Local Photo' : 'Select Studio Preset (Optional)'}
-                    </option>
-                    <option value="/src/assets/images/gpu_flagship_card_1796350820485.jpg">Studio Image: Graphics Card</option>
-                    <option value="/src/assets/images/cpu_processor_chip_1796350820748.jpg">Studio Image: CPU Processor</option>
-                    <option value="/src/assets/images/motherboard_flagship_1796350821853.jpg">Studio Image: Motherboard</option>
-                    <option value="/src/assets/images/pc_chassis_airflow_1796350821547.jpg">Studio Image: Airflow Chassis</option>
-                    <option value="/src/assets/images/gaming_peripheral_desk_1796350821776.jpg">Studio Image: Peripherals</option>
-                    <option value="/src/assets/images/hero_custom_workstation_1796350819942.jpg">Studio Image: Custom Workstation</option>
-                  </select>
                   <input
                     type="text"
                     value={imageUrl}
                     onChange={(e) => setImageUrl(e.target.value)}
                     placeholder="Image URL or /uploads/products/... path"
-                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-1.5 text-xs text-slate-300 font-mono"
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-300 font-mono"
                   />
                 </div>
               </div>
             </div>
-            <textarea
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Product Description"
-              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-            />
-            <label className="flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={isFeatured}
-                onChange={(e) => setIsFeatured(e.target.checked)}
-              />
-              Feature on Storefront Homepage
-            </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="px-4 py-2 rounded-lg border border-white/15 text-xs text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={uploadingImage || savingProduct}
-                className="px-5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold disabled:opacity-50"
-              >
-                {uploadingImage ? 'Uploading Photo...' : savingProduct ? 'Saving...' : 'Save Product'}
-              </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={isFeatured}
+                  onChange={(e) => setIsFeatured(e.target.checked)}
+                />
+                Feature on Storefront Homepage
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCatPickerOpen(false);
+                    setModalOpen(false);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg border border-white/15 text-xs text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={uploadingImage || savingProduct}
+                  className="px-4 py-1.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {uploadingImage ? 'Uploading Photo...' : savingProduct ? 'Saving...' : 'Save Product'}
+                </button>
+              </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {catModalOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80">
+          <div className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-5 sm:p-6 space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-white">
+                  Edit Store Categories
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Add or rename categories available in the Product Category dropdown.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCatModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                aria-label="Close categories manager"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleCreateCategory}
+              className="bg-[#07090E] border border-white/10 rounded-lg p-3.5 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+            >
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] text-slate-400 mb-1">Group</label>
+                <select
+                  value={newCatGroup}
+                  onChange={(e) => setNewCatGroup(e.target.value)}
+                  className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                >
+                  {OFFICIAL_CATEGORY_GROUPS.map((grp) => (
+                    <option key={grp} value={grp}>
+                      {grp}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] text-slate-400 mb-1">New Category Name</label>
+                <input
+                  type="text"
+                  required
+                  value={newCatName}
+                  onChange={(e) => setNewCatName(e.target.value)}
+                  placeholder="e.g. Gaming Ultrabooks"
+                  className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={savingCat || !newCatName.trim()}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-1"
+                >
+                  <Plus className="w-3 h-3" />
+                  Add
+                </button>
+              </div>
+            </form>
+
+            <div className="space-y-4">
+              {OFFICIAL_CATEGORY_GROUPS.map((grp) => {
+                const items = categories.filter((c) => c.parent_group === grp);
+                return (
+                  <div key={grp} className="border border-white/10 rounded-lg overflow-hidden">
+                    <div className="bg-[#07090E] px-3.5 py-2 border-b border-white/10 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#0088FF] tracking-wide">
+                        {grp}
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        {items.length} {items.length === 1 ? 'category' : 'categories'}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-white/8">
+                      {items.length === 0 ? (
+                        <p className="px-3.5 py-3 text-xs text-slate-500">
+                          No categories in this group yet.
+                        </p>
+                      ) : (
+                        items.map((cat) => {
+                          const isEditing = editingCatId === cat.id;
+                          return (
+                            <div
+                              key={cat.id}
+                              className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              {isEditing ? (
+                                <div className="flex-1 flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={editingCatName}
+                                    onChange={(e) => setEditingCatName(e.target.value)}
+                                    className="flex-1 min-w-[140px] bg-[#07090E] border border-[#0088FF]/60 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                  />
+                                  <select
+                                    value={editingCatGroup}
+                                    onChange={(e) => setEditingCatGroup(e.target.value)}
+                                    className="bg-[#07090E] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                  >
+                                    {OFFICIAL_CATEGORY_GROUPS.map((g) => (
+                                      <option key={g} value={g}>
+                                        {g}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={savingCat || !editingCatName.trim()}
+                                    onClick={() => handleUpdateCategory(cat.id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingCatId(null)}
+                                    className="px-2.5 py-1.5 rounded-lg border border-white/15 text-slate-300 text-xs"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-medium text-white truncate">
+                                      {cat.name}
+                                    </span>
+                                    <span className="text-[11px] text-slate-400 tabular-nums">
+                                      ({cat.product_count} {cat.product_count === 1 ? 'product' : 'products'})
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {modalOpen && (
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleCategoryId(cat.id)}
+                                        className={`px-2 py-1 rounded border text-[11px] font-medium ${
+                                          categoryIds.includes(cat.id)
+                                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                                            : 'border-[#0088FF]/40 text-[#0088FF] hover:bg-[#0088FF]/10'
+                                        }`}
+                                      >
+                                        {categoryIds.includes(cat.id) ? 'Selected ✓' : 'Select'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingCatId(cat.id);
+                                        setEditingCatName(cat.name);
+                                        setEditingCatGroup(cat.parent_group);
+                                      }}
+                                      className="p-1.5 rounded border border-white/10 text-slate-300 hover:text-white hover:border-white/25"
+                                      title="Edit category"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingCatId === cat.id || cat.product_count > 0}
+                                      onClick={() => handleDeleteCategory(cat.id)}
+                                      className="p-1.5 rounded border border-white/10 text-red-400 hover:bg-red-500/10 disabled:opacity-35 disabled:cursor-not-allowed"
+                                      title={
+                                        cat.product_count > 0
+                                          ? 'In use by existing products'
+                                          : 'Delete unused category'
+                                      }
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setCatModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-white/15 text-xs text-slate-200 hover:bg-white/5"
+              >
+                Done
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -1075,7 +1674,56 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     <div className="space-y-8">
       <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      {/* Mobile Stacked Inventory Cards */}
+      <div className="md:hidden space-y-2.5">
+        {filtered.length === 0 ? (
+          <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
+            No inventory records yet.
+          </div>
+        ) : (
+          filtered.map((item) => {
+            const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
+            return (
+              <div
+                key={String(item.id)}
+                className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-mono text-[11px] text-slate-400">{String(item.sku)}</p>
+                    <p className="text-white font-semibold truncate">{String(item.name)}</p>
+                    <p className="text-[11px] text-slate-400">{String(item.category_name)}</p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <p className={`font-mono font-bold tabular-nums ${low ? 'text-amber-400' : 'text-white'}`}>
+                      {String(item.stock_qty)} units
+                    </p>
+                    <p className="text-[11px] text-slate-400 tabular-nums">
+                      Min: {String(item.low_stock_threshold)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+                  <span className="text-[11px] text-slate-300">Status: {String(item.status)}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjustTarget(item);
+                      setActionType('set');
+                      setQuantity(String(item.stock_qty ?? 0));
+                    }}
+                    className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                  >
+                    Edit Stock
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -1428,7 +2076,91 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
         </div>
       </form>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      {/* Mobile Stacked Order Cards */}
+      <div className="md:hidden space-y-3">
+        {filtered.map((o) => (
+          <div
+            key={String(o.id)}
+            className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-mono text-white font-semibold">
+                  {String(o.order_number)}
+                  {Number(o.is_simulated) === 1 && (
+                    <span className="ml-1.5 text-[11px] text-amber-400">(Sim)</span>
+                  )}
+                </p>
+                <p className="text-slate-200 mt-0.5 truncate">{String(o.customer_name)}</p>
+                <p className="text-[11px] text-slate-400">
+                  {String(o.shipping_method || 'Door-to-Door Delivery')} ·{' '}
+                  {new Date(String(o.created_at)).toLocaleDateString('en-PH')}
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="font-mono font-bold text-white tabular-nums">
+                  {formatPHP(Number(o.total_centavos))}
+                </p>
+                <p className="text-[11px] text-slate-400 tabular-nums">
+                  Ship:{' '}
+                  {Number(o.shipping_fee_centavos) === 0
+                    ? 'Free'
+                    : formatPHP(Number(o.shipping_fee_centavos))}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+              <div className="text-[11px] text-slate-300">
+                Pay: {String(o.payment_status)}
+                {Boolean(o.payment_method) ? ` (${String(o.payment_method)})` : ''}
+              </div>
+              <select
+                value={String(o.order_status)}
+                onChange={async (e) => {
+                  await apiFetch(`/api/admin/orders/${String(o.id)}/status`, {
+                    method: 'PUT',
+                    body: JSON.stringify({ orderStatus: e.target.value }),
+                  });
+                  notify('Order status updated.', 'success');
+                  load();
+                }}
+                className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
+              >
+                {statuses.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedOrder(o);
+                  setCarrier(String(o.carrier || 'LBC Express'));
+                  setTrackingNumber(String(o.tracking_number || ''));
+                }}
+                className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+              >
+                View / Track
+              </button>
+              <button
+                type="button"
+                onClick={() => downloadOrderInvoicePDF(o as never)}
+                className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" />
+                Invoice
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -1467,7 +2199,12 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
                 <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
                   {formatPHP(Number(o.total_centavos))}
                 </td>
-                <td className="py-3 px-4 text-slate-300">{String(o.payment_status)}</td>
+                <td className="py-3 px-4 text-slate-300">
+                  <span>{String(o.payment_status)}</span>
+                  {Boolean(o.payment_method) && (
+                    <span className="block text-[11px] text-slate-400">{String(o.payment_method)}</span>
+                  )}
+                </td>
                 <td className="py-3 px-4">
                   <select
                     value={String(o.order_status)}
@@ -1559,7 +2296,7 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
               className="border-t border-white/10 pt-4 space-y-3"
             >
               <p className="text-xs font-semibold text-white">Shipping & Tracking Assignment</p>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="text"
                   value={carrier}

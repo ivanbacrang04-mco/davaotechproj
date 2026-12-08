@@ -52,6 +52,14 @@ export function initializeDatabase(): void {
       data BLOB NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS product_categories (
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+      PRIMARY KEY (product_id, category_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_product_categories_cat ON product_categories(category_id);
   `);
 
   // Migrate users table cleanly to support sign-in by username
@@ -114,9 +122,84 @@ export function initializeDatabase(): void {
     }
   }
 
+  // Migrate payments CHECK constraint on existing databases to allow BPI, Cash on Delivery, and Cash Payment
+  const paymentsMeta = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'")
+    .get() as { sql?: string } | undefined;
+  if (
+    paymentsMeta?.sql &&
+    (!paymentsMeta.sql.includes("'BPI'") ||
+      !paymentsMeta.sql.includes("'Cash on Delivery'") ||
+      !paymentsMeta.sql.includes("'Cash Payment'"))
+  ) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE payments_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            transaction_ref TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL DEFAULT 'PayMongo',
+            checkout_session_id TEXT,
+            payment_intent_id TEXT,
+            payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'BPI', 'Cash on Delivery', 'Cash Payment', 'Maya', 'Credit Card', 'Debit Card', 'QR Ph')),
+            amount_centavos INTEGER NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'PHP',
+            status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded')),
+            is_simulated INTEGER NOT NULL DEFAULT 0,
+            raw_metadata_json TEXT DEFAULT '{}',
+            verified_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+          INSERT INTO payments_new (
+            id, order_id, transaction_ref, provider, checkout_session_id, payment_intent_id,
+            payment_method, amount_centavos, currency, status, is_simulated,
+            raw_metadata_json, verified_at, created_at, updated_at
+          )
+          SELECT
+            id, order_id, transaction_ref, provider, checkout_session_id, payment_intent_id,
+            payment_method, amount_centavos, currency, status, is_simulated,
+            raw_metadata_json, verified_at, created_at, updated_at
+          FROM payments;
+          DROP TABLE payments;
+          ALTER TABLE payments_new RENAME TO payments;
+          CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+        `);
+      })();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  // Migrate shipping table cleanly to support customer & live rider GPS tracking
+  const shippingCols = db.prepare('PRAGMA table_info(shipping)').all() as { name: string }[];
+  const shippingColAdds: [string, string][] = [
+    ['customer_lat', 'REAL'],
+    ['customer_lng', 'REAL'],
+    ['rider_lat', 'REAL'],
+    ['rider_lng', 'REAL'],
+    ['rider_heading', 'REAL'],
+    ['rider_name', "TEXT DEFAULT ''"],
+    ['rider_phone', "TEXT DEFAULT ''"],
+    ['rider_status', "TEXT DEFAULT ''"],
+    ['rider_updated_at', 'TEXT'],
+  ];
+  for (const [colName, colDef] of shippingColAdds) {
+    if (!shippingCols.some((c) => c.name === colName)) {
+      db.exec(`ALTER TABLE shipping ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
   seedRolePermissions();
   seedStoreSettings();
   seedCatalogAndDemoData();
+
+  db.exec(`
+    INSERT OR IGNORE INTO product_categories (product_id, category_id)
+    SELECT id, category_id FROM products WHERE category_id IS NOT NULL;
+  `);
 }
 
 function seedRolePermissions(): void {
@@ -203,6 +286,19 @@ function seedStoreSettings(): void {
     ['tax_rate_percent', '12'],
     ['paymongo_mode', process.env.PAYMONGO_MODE || 'test'],
     ['notify_email_enabled', '1'],
+    ['gcash_enabled', '1'],
+    ['gcash_mode', 'direct_qr'],
+    ['gcash_account_name', ''],
+    ['gcash_account_number', ''],
+    ['gcash_qr_url', ''],
+    ['gcash_instructions', 'Scan the GCash QR code or send exact amount, then enter your GCash Reference No. below.'],
+    ['bpi_enabled', '1'],
+    ['bpi_account_name', ''],
+    ['bpi_account_number', ''],
+    ['bpi_qr_url', ''],
+    ['bpi_instructions', 'Scan the BPI QR code or transfer to our BPI account, then enter your BPI Reference No. below.'],
+    ['cod_enabled', '1'],
+    ['cash_payment_enabled', '1'],
   ];
 
   const stmt = db.prepare(
@@ -240,29 +336,30 @@ function seedStoreSettings(): void {
 
 function seedCatalogAndDemoData(): void {
   const categoriesSeed: [string, string, string, number][] = [
-    // GAMING & OFFICE LAPTOPS (Primary Focus)
-    ['GAMING & OFFICE LAPTOPS', 'Gaming Laptops', 'gaming-laptops', 1],
-    ['GAMING & OFFICE LAPTOPS', 'Office & Business Laptops', 'office-laptops', 2],
-    ['GAMING & OFFICE LAPTOPS', 'MacBooks & Ultrabooks', 'macbooks-ultrabooks', 3],
-    ['GAMING & OFFICE LAPTOPS', 'Student & Budget Laptops', 'budget-laptops', 4],
-    ['GAMING & OFFICE LAPTOPS', 'Brand New Laptops', 'brand-new-laptops', 5],
-    ['GAMING & OFFICE LAPTOPS', 'Pre-Owned / Surplus Laptops', 'pre-owned-laptops', 6],
-    ['GAMING & OFFICE LAPTOPS', 'Trade-In & Clearance Units', 'trade-in-units', 7],
-    // DESKTOP PCS & SYSTEMS
-    ['DESKTOP PCS & SYSTEMS', 'Gaming Desktop PC', 'gaming-pc', 8],
-    ['DESKTOP PCS & SYSTEMS', 'Office & Work Desktop PC', 'office-pc', 9],
-    ['DESKTOP PCS & SYSTEMS', 'Mini PC & Compact Systems', 'mini-pc', 10],
-    ['DESKTOP PCS & SYSTEMS', 'All-in-One PC', 'all-in-one-pc', 11],
-    // PARTS & UPGRADES
-    ['PARTS & UPGRADES', 'Processor / CPU', 'cpu', 12],
-    ['PARTS & UPGRADES', 'Graphics Card / GPU', 'gpu', 13],
-    ['PARTS & UPGRADES', 'Motherboard', 'motherboard', 14],
-    ['PARTS & UPGRADES', 'Laptop & Desktop RAM', 'ram', 15],
-    ['PARTS & UPGRADES', 'NVMe & SATA SSD', 'ssd', 16],
-    ['PARTS & UPGRADES', 'HDD Storage', 'hdd', 17],
-    ['PARTS & UPGRADES', 'Power Supply (PSU)', 'psu', 18],
-    ['PARTS & UPGRADES', 'CPU Cooler & Fans', 'cpu-cooler', 19],
-    ['PARTS & UPGRADES', 'Computer Case', 'computer-case', 20],
+    // LAPTOPS (Primary Focus)
+    ['LAPTOPS', 'Gaming Laptops', 'gaming-laptops', 1],
+    ['LAPTOPS', 'Office Laptops', 'office-laptops', 2],
+    ['LAPTOPS', 'Mall Pull-Out Units', 'mall-pull-out-units', 3],
+    ['LAPTOPS', 'MacBooks & Ultrabooks', 'macbooks-ultrabooks', 4],
+    ['LAPTOPS', 'Budget Laptops', 'budget-laptops', 5],
+    ['LAPTOPS', 'Brand New Laptops', 'brand-new-laptops', 6],
+    ['LAPTOPS', 'Pre-Owned / Surplus Laptops', 'pre-owned-laptops', 7],
+    ['LAPTOPS', 'Trade-In & Clearance Units', 'trade-in-units', 8],
+    // DESKTOP
+    ['DESKTOP', 'Gaming Desktop PC', 'gaming-pc', 9],
+    ['DESKTOP', 'Office & Work Desktop PC', 'office-pc', 10],
+    ['DESKTOP', 'Mini PC & Compact Systems', 'mini-pc', 11],
+    ['DESKTOP', 'All-in-One PC', 'all-in-one-pc', 12],
+    // PARTS & OTHERS
+    ['PARTS & OTHERS', 'Processor / CPU', 'cpu', 12],
+    ['PARTS & OTHERS', 'Graphics Card / GPU', 'gpu', 13],
+    ['PARTS & OTHERS', 'Motherboard', 'motherboard', 14],
+    ['PARTS & OTHERS', 'Laptop & Desktop RAM', 'ram', 15],
+    ['PARTS & OTHERS', 'NVMe & SATA SSD', 'ssd', 16],
+    ['PARTS & OTHERS', 'HDD Storage', 'hdd', 17],
+    ['PARTS & OTHERS', 'Power Supply (PSU)', 'psu', 18],
+    ['PARTS & OTHERS', 'CPU Cooler & Fans', 'cpu-cooler', 19],
+    ['PARTS & OTHERS', 'Computer Case', 'computer-case', 20],
     // MONITORS & ACCESSORIES
     ['MONITORS & ACCESSORIES', 'Monitors', 'gaming-monitor', 21],
     ['MONITORS & ACCESSORIES', 'Keyboards & Mice', 'gaming-keyboard', 22],
@@ -335,12 +432,104 @@ function seedCatalogAndDemoData(): void {
       for (const [name, slug, country] of brandsSeed) {
         insertBrandIgnore.run(name, slug, country);
       }
+      db.prepare(
+        "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+      ).run();
     });
     migrateTx();
     return;
   }
 
-  if (existingCats > 0) return;
+  if (existingCats > 0) {
+    const v2Done = db
+      .prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'cat_v2_migrated'")
+      .get() as { setting_value: string } | undefined;
+
+    if (!v2Done) {
+      db.transaction(() => {
+        db.prepare(
+          "UPDATE categories SET parent_group = 'GAMING LAPTOPS' WHERE parent_group = 'GAMING & OFFICE LAPTOPS'"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'DESKTOP PCS' WHERE parent_group = 'DESKTOP PCS & SYSTEMS'"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'PARTS & OTHERS' WHERE parent_group = 'PARTS & UPGRADES'"
+        ).run();
+
+        const officeCat = db
+          .prepare("SELECT id FROM categories WHERE slug = 'office-laptops'")
+          .get() as { id: number } | undefined;
+        if (officeCat) {
+          const gamingCat = db
+            .prepare("SELECT id FROM categories WHERE slug = 'gaming-laptops' LIMIT 1")
+            .get() as { id: number } | undefined;
+          if (gamingCat) {
+            db.prepare('UPDATE products SET category_id = ? WHERE category_id = ?').run(
+              gamingCat.id,
+              officeCat.id
+            );
+          }
+          db.prepare('DELETE FROM categories WHERE id = ?').run(officeCat.id);
+        }
+
+        const mallPullOut = db
+          .prepare("SELECT id FROM categories WHERE slug = 'mall-pull-out-units'")
+          .get() as { id: number } | undefined;
+        if (!mallPullOut) {
+          db.prepare(
+            "INSERT INTO categories (parent_group, name, slug, display_order) VALUES ('GAMING LAPTOPS', 'Mall Pull-Out Units', 'mall-pull-out-units', 2)"
+          ).run();
+        } else {
+          db.prepare(
+            "UPDATE categories SET parent_group = 'GAMING LAPTOPS', display_order = 2 WHERE id = ?"
+          ).run(mallPullOut.id);
+        }
+
+        db.prepare(
+          "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+        ).run();
+      })();
+    }
+
+    const v3Done = db
+      .prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'cat_v3_migrated'")
+      .get() as { setting_value: string } | undefined;
+
+    if (!v3Done) {
+      db.transaction(() => {
+        db.prepare(
+          "UPDATE categories SET parent_group = 'LAPTOPS' WHERE parent_group IN ('GAMING LAPTOPS', 'GAMING & OFFICE LAPTOPS')"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'DESKTOP' WHERE parent_group IN ('DESKTOP PCS', 'DESKTOP PCS & SYSTEMS')"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET name = 'Budget Laptops' WHERE slug = 'budget-laptops' OR name = 'Student & Budget Laptops'"
+        ).run();
+
+        const officeCat = db
+          .prepare(
+            "SELECT id FROM categories WHERE slug = 'office-laptops' OR (parent_group = 'LAPTOPS' AND LOWER(name) = 'office laptops')"
+          )
+          .get() as { id: number } | undefined;
+        if (!officeCat) {
+          db.prepare(
+            "INSERT INTO categories (parent_group, name, slug, display_order) VALUES ('LAPTOPS', 'Office Laptops', 'office-laptops', 2)"
+          ).run();
+        } else {
+          db.prepare(
+            "UPDATE categories SET parent_group = 'LAPTOPS', name = 'Office Laptops', display_order = 2 WHERE id = ?"
+          ).run(officeCat.id);
+        }
+
+        db.prepare(
+          "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v3_migrated', '1')"
+        ).run();
+      })();
+    }
+    return;
+  }
 
   const tx = db.transaction(() => {
     const insertCat = db.prepare(
@@ -352,6 +541,12 @@ function seedCatalogAndDemoData(): void {
     for (const [name, slug, country] of brandsSeed) {
       insertBrandIgnore.run(name, slug, country);
     }
+    db.prepare(
+      "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+    ).run();
+    db.prepare(
+      "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v3_migrated', '1')"
+    ).run();
   });
 
   tx();

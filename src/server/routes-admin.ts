@@ -209,6 +209,22 @@ adminRouter.get('/overview', requirePermission('dashboard.view'), (_req, res) =>
   });
 });
 
+function parseCategoryIds(body: Record<string, unknown> | undefined): number[] {
+  const rawList = Array.isArray(body?.categoryIds)
+    ? body.categoryIds
+    : body?.categoryId !== undefined && body?.categoryId !== null
+    ? [body.categoryId]
+    : [];
+  const unique: number[] = [];
+  for (const item of rawList) {
+    const id = Number(item);
+    if (Number.isInteger(id) && id > 0 && !unique.includes(id)) {
+      unique.push(id);
+    }
+  }
+  return unique;
+}
+
 // B. Product Management
 adminRouter.get('/products', requirePermission('products.manage'), (_req, res) => {
   const rows = db
@@ -222,15 +238,51 @@ adminRouter.get('/products', requirePermission('products.manage'), (_req, res) =
        LEFT JOIN inventory i ON i.product_id = p.id
        ORDER BY p.id DESC`
     )
-    .all();
-  res.json(rows);
+    .all() as Record<string, unknown>[];
+
+  if (rows.length === 0) {
+    return res.json([]);
+  }
+
+  const ids = rows.map((r) => Number(r.id));
+  const placeholders = ids.map(() => '?').join(',');
+  const catLinks = db
+    .prepare(
+      `SELECT pc.product_id, c.id, c.name, c.slug, c.parent_group
+       FROM product_categories pc
+       JOIN categories c ON c.id = pc.category_id
+       WHERE pc.product_id IN (${placeholders})
+       ORDER BY c.display_order ASC, c.id ASC`
+    )
+    .all(...ids) as {
+    product_id: number;
+    id: number;
+    name: string;
+    slug: string;
+    parent_group: string;
+  }[];
+
+  const enriched = rows.map((r) => {
+    const pid = Number(r.id);
+    const cats = catLinks
+      .filter((cl) => cl.product_id === pid)
+      .map(({ id, name, slug, parent_group }) => ({ id, name, slug, parent_group }));
+    return {
+      ...r,
+      category_ids: cats.length > 0 ? cats.map((c) => c.id) : [Number(r.category_id)],
+      category_name: cats.length > 0 ? cats.map((c) => c.name).join(', ') : String(r.category_name),
+      categories: cats,
+    };
+  });
+
+  res.json(enriched);
 });
 
 adminRouter.post('/products', requirePermission('products.manage'), (req: AuthedRequest, res) => {
   const name = sanitizeText(req.body?.name, 160);
   const sku = sanitizeText(req.body?.sku, 60).toUpperCase();
   const brandId = Number(req.body?.brandId);
-  const categoryId = Number(req.body?.categoryId);
+  const categoryIds = parseCategoryIds(req.body);
   const model = sanitizeText(req.body?.model, 100);
   const description = sanitizeText(req.body?.description, 2000);
   const priceCentavos = Math.round(Number(req.body?.pricePeso || 0) * 100);
@@ -245,9 +297,17 @@ adminRouter.post('/products', requirePermission('products.manage'), (req: Authed
   );
   const specsObj = typeof req.body?.specs === 'object' && req.body.specs ? req.body.specs : {};
 
-  if (!name || !sku || !brandId || !categoryId || priceCentavos <= 0) {
-    return res.status(400).json({ error: 'Name, SKU, brand, category, and positive price are required.' });
+  if (!name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
+    return res.status(400).json({ error: 'Name, SKU, brand, at least one category, and positive price are required.' });
   }
+  const catPlaceholders = categoryIds.map(() => '?').join(',');
+  const validCats = db
+    .prepare(`SELECT id FROM categories WHERE id IN (${catPlaceholders})`)
+    .all(...categoryIds) as { id: number }[];
+  if (validCats.length !== categoryIds.length) {
+    return res.status(400).json({ error: 'Please select valid store categories.' });
+  }
+  const categoryId = categoryIds[0];
 
   const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${crypto.randomBytes(2).toString('hex')}`;
 
@@ -277,6 +337,12 @@ adminRouter.post('/products', requirePermission('products.manage'), (req: Authed
           isFeatured
         );
       const newId = Number(info.lastInsertRowid);
+      const insertProdCat = db.prepare(
+        'INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)'
+      );
+      for (const cid of categoryIds) {
+        insertProdCat.run(newId, cid);
+      }
       db.prepare('INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)').run(
         newId,
         imageUrl,
@@ -293,7 +359,7 @@ adminRouter.post('/products', requirePermission('products.manage'), (req: Authed
       return newId;
     })();
 
-    logAudit(req, 'CREATE_PRODUCT', 'products', String(pid), { sku, name });
+    logAudit(req, 'CREATE_PRODUCT', 'products', String(pid), { sku, name, categoryIds });
     emitLiveSync(['products', 'inventory'], { source: 'admin', productId: pid });
     res.status(201).json({ id: pid, message: 'Product created.' });
   } catch (err: unknown) {
@@ -306,7 +372,7 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
   const name = sanitizeText(req.body?.name, 160);
   const sku = sanitizeText(req.body?.sku, 60).toUpperCase();
   const brandId = Number(req.body?.brandId);
-  const categoryId = Number(req.body?.categoryId);
+  const categoryIds = parseCategoryIds(req.body);
   const model = sanitizeText(req.body?.model, 100);
   const description = sanitizeText(req.body?.description, 2000);
   const priceCentavos = Math.round(Number(req.body?.pricePeso || 0) * 100);
@@ -318,9 +384,17 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
   const hasStockQty = req.body?.stockQty !== undefined && req.body?.stockQty !== null && req.body?.stockQty !== '';
   const parsedStockQty = hasStockQty ? Math.floor(Number(req.body.stockQty)) : null;
 
-  if (!Number.isInteger(pid) || pid <= 0 || !name || !sku || !brandId || !categoryId || priceCentavos <= 0) {
-    return res.status(400).json({ error: 'Valid product ID, name, SKU, brand, category, and positive price are required.' });
+  if (!Number.isInteger(pid) || pid <= 0 || !name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
+    return res.status(400).json({ error: 'Valid product ID, name, SKU, brand, at least one category, and positive price are required.' });
   }
+  const catPlaceholders = categoryIds.map(() => '?').join(',');
+  const validCats = db
+    .prepare(`SELECT id FROM categories WHERE id IN (${catPlaceholders})`)
+    .all(...categoryIds) as { id: number }[];
+  if (validCats.length !== categoryIds.length) {
+    return res.status(400).json({ error: 'Please select valid store categories.' });
+  }
+  const categoryId = categoryIds[0];
   if (hasStockQty && (parsedStockQty === null || !Number.isFinite(parsedStockQty) || parsedStockQty < 0)) {
     return res.status(400).json({ error: 'Stock quantity must be 0 or higher.' });
   }
@@ -359,6 +433,14 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
         isFeatured,
         pid
       );
+
+      db.prepare('DELETE FROM product_categories WHERE product_id = ?').run(pid);
+      const insertProdCat = db.prepare(
+        'INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)'
+      );
+      for (const cid of categoryIds) {
+        insertProdCat.run(pid, cid);
+      }
 
       if (hasStockQty && parsedStockQty !== null) {
         const inv = db
@@ -493,11 +575,152 @@ adminRouter.post('/brands', requirePermission('products.manage'), (req: AuthedRe
   }
 });
 
+const OFFICIAL_CATEGORY_GROUPS = [
+  'LAPTOPS',
+  'DESKTOP',
+  'PARTS & OTHERS',
+  'MONITORS & ACCESSORIES',
+] as const;
+
+adminRouter.get('/categories', requirePermission('products.manage'), (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT c.*, COUNT(DISTINCT pc.product_id) as product_count
+       FROM categories c
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       GROUP BY c.id
+       ORDER BY c.display_order ASC, c.id ASC`
+    )
+    .all();
+  res.json(rows);
+});
+
+adminRouter.post('/categories', requirePermission('products.manage'), (req: AuthedRequest, res) => {
+  const name = sanitizeText(req.body?.name, 80);
+  const parentGroup = sanitizeText(req.body?.parentGroup, 60).toUpperCase();
+  if (!name) {
+    return res.status(400).json({ error: 'Category name is required.' });
+  }
+  if (!OFFICIAL_CATEGORY_GROUPS.includes(parentGroup as (typeof OFFICIAL_CATEGORY_GROUPS)[number])) {
+    return res.status(400).json({ error: 'Please select a valid category group.' });
+  }
+
+  const dup = db
+    .prepare('SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND parent_group = ?')
+    .get(name, parentGroup);
+  if (dup) {
+    return res.status(409).json({ error: 'Category already exists in this group.' });
+  }
+
+  const baseSlug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'category';
+  let slug = baseSlug;
+  let suffix = 1;
+  while (db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug)) {
+    slug = `${baseSlug}-${suffix++}`;
+  }
+
+  const maxOrderRow = db
+    .prepare('SELECT COALESCE(MAX(display_order), 0) as maxOrder FROM categories WHERE parent_group = ?')
+    .get(parentGroup) as { maxOrder: number };
+  const nextOrder = Number(maxOrderRow?.maxOrder || 0) + 1;
+
+  const info = db
+    .prepare('INSERT INTO categories (parent_group, name, slug, display_order) VALUES (?, ?, ?, ?)')
+    .run(parentGroup, name, slug, nextOrder);
+  const newId = Number(info.lastInsertRowid);
+
+  logAudit(req, 'CREATE_CATEGORY', 'categories', String(newId), { name, parentGroup });
+  emitLiveSync(['products'], { source: 'admin' });
+  res.status(201).json({
+    id: newId,
+    parent_group: parentGroup,
+    name,
+    slug,
+    display_order: nextOrder,
+    product_count: 0,
+  });
+});
+
+adminRouter.put('/categories/:id', requirePermission('products.manage'), (req: AuthedRequest, res) => {
+  const cid = Number(req.params.id);
+  const name = sanitizeText(req.body?.name, 80);
+  const parentGroup = sanitizeText(req.body?.parentGroup, 60).toUpperCase();
+  if (!Number.isInteger(cid) || cid <= 0 || !name) {
+    return res.status(400).json({ error: 'Valid category ID and name are required.' });
+  }
+  if (!OFFICIAL_CATEGORY_GROUPS.includes(parentGroup as (typeof OFFICIAL_CATEGORY_GROUPS)[number])) {
+    return res.status(400).json({ error: 'Please select a valid category group.' });
+  }
+
+  const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(cid);
+  if (!existing) {
+    return res.status(404).json({ error: 'Category not found.' });
+  }
+
+  const dup = db
+    .prepare('SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND parent_group = ? AND id != ?')
+    .get(name, parentGroup, cid);
+  if (dup) {
+    return res.status(409).json({ error: 'Another category with this name already exists in this group.' });
+  }
+
+  db.prepare('UPDATE categories SET parent_group = ?, name = ? WHERE id = ?').run(parentGroup, name, cid);
+  logAudit(req, 'UPDATE_CATEGORY', 'categories', String(cid), { name, parentGroup });
+  emitLiveSync(['products'], { source: 'admin' });
+
+  const updated = db
+    .prepare(
+      `SELECT c.*, COUNT(DISTINCT pc.product_id) as product_count
+       FROM categories c
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       WHERE c.id = ?
+       GROUP BY c.id`
+    )
+    .get(cid);
+  res.json(updated);
+});
+
+adminRouter.delete('/categories/:id', requirePermission('products.manage'), (req: AuthedRequest, res) => {
+  const cid = Number(req.params.id);
+  if (!Number.isInteger(cid) || cid <= 0) {
+    return res.status(400).json({ error: 'Invalid category ID.' });
+  }
+  const existing = db.prepare('SELECT id, name FROM categories WHERE id = ?').get(cid) as
+    | { id: number; name: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Category not found.' });
+  }
+  const used = db
+    .prepare(
+      `SELECT COUNT(DISTINCT p_id) as cnt FROM (
+         SELECT id as p_id FROM products WHERE category_id = ?
+         UNION
+         SELECT product_id as p_id FROM product_categories WHERE category_id = ?
+       )`
+    )
+    .get(cid, cid) as { cnt: number };
+  if (used.cnt > 0) {
+    return res.status(400).json({
+      error: `Cannot delete "${existing.name}" because ${used.cnt} product(s) still use it. Change their categories first.`,
+    });
+  }
+  db.prepare('DELETE FROM categories WHERE id = ?').run(cid);
+  logAudit(req, 'DELETE_CATEGORY', 'categories', String(cid), { name: existing.name });
+  emitLiveSync(['products'], { source: 'admin' });
+  res.json({ message: 'Category deleted.' });
+});
+
 // C. Inventory Management
 adminRouter.get('/inventory', requirePermission('inventory.manage'), (_req, res) => {
   const stockList = db
     .prepare(
-      `SELECT p.id, p.sku, p.name, p.status, c.name as category_name, b.name as brand_name,
+      `SELECT p.id, p.sku, p.name, p.status,
+              COALESCE(NULLIF((SELECT GROUP_CONCAT(c2.name, ', ') FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id), ''), c.name) as category_name,
+              b.name as brand_name,
               i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
        FROM inventory i
        JOIN products p ON p.id = i.product_id
@@ -602,6 +825,8 @@ adminRouter.get('/orders', requirePermission('orders.manage'), (_req, res) => {
   const orders = db
     .prepare(
       `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at,
               p.payment_method, p.transaction_ref, p.id as payment_id
        FROM orders o
        LEFT JOIN shipping s ON s.order_id = o.id
@@ -645,8 +870,17 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
   const now = new Date().toISOString();
 
   db.transaction(() => {
-    // If cancelling an already-paid order that wasn't cancelled/refunded yet, restore inventory safely
-    if (nextStatus === 'Cancelled' && order.payment_status === 'Paid' && order.order_status !== 'Cancelled') {
+    // If cancelling an order whose stock was already deducted (Paid or COD/Cash), restore inventory safely once
+    const hadStockDeduction = Boolean(
+      db
+        .prepare('SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1')
+        .get(oid)
+    );
+    if (
+      nextStatus === 'Cancelled' &&
+      (order.payment_status === 'Paid' || hadStockDeduction) &&
+      order.order_status !== 'Cancelled'
+    ) {
       const items = db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(oid) as {
         product_id: number;
         quantity: number;
@@ -816,13 +1050,44 @@ adminRouter.post('/payments/:id/verify', requirePermission('payments.verify'), a
         id: number;
         order_number: string;
         checkout_session_id: string | null;
+        payment_method: string;
         status: string;
       }
     | undefined;
 
   if (!payment) return res.status(404).json({ error: 'Payment record not found.' });
   if (!payment.checkout_session_id) {
-    return res.status(400).json({ error: 'No PayMongo checkout session attached to this transaction.' });
+    if (payment.status === 'Paid') {
+      return res.json({
+        providerStatus: 'paid',
+        isSimulated: false,
+        message: 'Payment is already marked as Paid.',
+      });
+    }
+    try {
+      const outcome = applyVerifiedPaymentOutcome({
+        orderNumber: payment.order_number,
+        outcome: 'paid',
+        rawMetadata: { verifiedByAdmin: req.authUser!.email },
+      });
+      if (!outcome.ok) {
+        return res.status(400).json({ error: outcome.message });
+      }
+      logAudit(req, 'VERIFY_DIRECT_PAYMENT', 'payments', String(pid), {
+        paymentMethod: payment.payment_method,
+        orderNumber: payment.order_number,
+      });
+      emitLiveSync(['payments', 'orders', 'inventory', 'products'], { source: 'admin' });
+      return res.json({
+        providerStatus: 'paid',
+        isSimulated: false,
+        message: `${payment.payment_method} payment confirmed & marked Paid.`,
+      });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to confirm direct payment.',
+      });
+    }
   }
 
   try {
@@ -1373,6 +1638,19 @@ adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedR
     'tax_rate_percent',
     'paymongo_mode',
     'notify_email_enabled',
+    'gcash_enabled',
+    'gcash_mode',
+    'gcash_account_name',
+    'gcash_account_number',
+    'gcash_qr_url',
+    'gcash_instructions',
+    'bpi_enabled',
+    'bpi_account_name',
+    'bpi_account_number',
+    'bpi_qr_url',
+    'bpi_instructions',
+    'cod_enabled',
+    'cash_payment_enabled',
   ];
 
   const payload = req.body || {};
@@ -1384,9 +1662,27 @@ adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedR
         ? 'distance'
         : 'free';
   }
+  if (payload.gcash_mode !== undefined) {
+    payload.gcash_mode = payload.gcash_mode === 'paymongo' ? 'paymongo' : 'direct_qr';
+  }
+  for (const boolKey of ['gcash_enabled', 'bpi_enabled', 'cod_enabled', 'cash_payment_enabled']) {
+    if (payload[boolKey] !== undefined) {
+      payload[boolKey] =
+        payload[boolKey] === '0' || payload[boolKey] === false || payload[boolKey] === 0 ? '0' : '1';
+    }
+  }
   for (const urlField of ['facebook_url', 'messenger_url']) {
     if (payload[urlField] && !isValidHttpUrl(String(payload[urlField]))) {
       return res.status(400).json({ error: `Invalid URL format for ${urlField}.` });
+    }
+  }
+  for (const qrField of ['gcash_qr_url', 'bpi_qr_url']) {
+    if (payload[qrField] !== undefined && String(payload[qrField]).trim() !== '') {
+      const checked = resolveSafeImageUrl(payload[qrField], '__INVALID__');
+      if (checked === '__INVALID__') {
+        return res.status(400).json({ error: `Invalid QR code image path or URL for ${qrField}.` });
+      }
+      payload[qrField] = checked;
     }
   }
   for (const numField of ['shipping_base_fee_centavos', 'shipping_flat_fee_centavos', 'free_shipping_threshold_centavos']) {
@@ -1411,13 +1707,13 @@ adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedR
   db.transaction(() => {
     for (const k of allowedKeys) {
       if (payload[k] !== undefined) {
-        stmt.run(k, sanitizeText(String(payload[k]), 300), req.authUser!.id);
+        stmt.run(k, sanitizeText(String(payload[k]), 500), req.authUser!.id);
       }
     }
   })();
 
   logAudit(req, 'UPDATE_STORE_SETTINGS', 'store_settings', 'global');
-  emitLiveSync(['settings'], { source: 'admin' });
+  emitLiveSync(['settings', 'payments'], { source: 'admin' });
   res.json({ message: 'Store settings saved.' });
 });
 

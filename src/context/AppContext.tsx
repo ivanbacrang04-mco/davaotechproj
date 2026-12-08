@@ -51,6 +51,7 @@ interface AppContextValue {
   settings: Partial<StoreSettings>;
   refreshSettings: () => Promise<void>;
   categories: CategoryItem[];
+  refreshCategories: () => Promise<void>;
   brands: BrandItem[];
   cart: CartItemView[];
   cartOpen: boolean;
@@ -175,11 +176,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const refreshCategories = useCallback(async () => {
+    try {
+      const cats = await apiFetch<CategoryItem[]>('/api/categories');
+      setCategories(cats);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   const refreshStorefrontMetadata = useCallback(() => {
     refreshSettings();
-    apiFetch<CategoryItem[]>('/api/categories').then(setCategories).catch(() => {});
+    void refreshCategories();
     apiFetch<BrandItem[]>('/api/brands').then(setBrands).catch(() => {});
-  }, [refreshSettings]);
+  }, [refreshSettings, refreshCategories]);
 
   const syncLiveCartAndQuickView = useCallback(async () => {
     if (cartLenRef.current === 0 && !quickViewIdRef.current) return;
@@ -507,6 +517,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settings,
         refreshSettings,
         categories,
+        refreshCategories,
         brands,
         cart,
         cartOpen,

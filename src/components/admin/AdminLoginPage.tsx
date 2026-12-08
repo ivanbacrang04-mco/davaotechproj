@@ -128,27 +128,27 @@ export function AdminLoginPage() {
     <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex flex-col justify-center items-center px-4 py-12">
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <BrandLogoMark className="w-7 h-7" />
-            <span className="font-display text-base font-bold tracking-tight">
+          <div className="flex items-center gap-2">
+            <BrandLogoMark className="w-5 h-5" />
+            <span className="font-display text-sm sm:text-base font-bold tracking-tight">
               DAVAO TECH BARGAIN
             </span>
           </div>
           <button
             onClick={() => navigate('/')}
-            className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1.5"
+            className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1"
           >
-            <ArrowLeft className="w-3.5 h-3.5" />
+            <ArrowLeft className="w-3 h-3" />
             Storefront
           </button>
         </div>
 
-        <div className="bg-[#0F131C] border border-white/12 rounded-xl p-8 space-y-6">
+        <div className="bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-6">
           {bootstrapStatus?.needsFirstRunSetup ? (
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <ShieldCheck className="w-4 h-4" />
+                  <ShieldCheck className="w-3.5 h-3.5" />
                   First-Run Owner Setup
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -219,7 +219,7 @@ export function AdminLoginPage() {
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
                   </div>
                 </div>
@@ -236,7 +236,7 @@ export function AdminLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <KeyRound className="w-4 h-4" />
+                  <KeyRound className="w-3.5 h-3.5" />
                   Admin Password Recovery
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -314,7 +314,7 @@ export function AdminLoginPage() {
                         aria-label={showResetPw ? 'Hide password' : 'Show password'}
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                       >
-                        {showResetPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        {showResetPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -345,7 +345,7 @@ export function AdminLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <Lock className="w-4 h-4" />
+                  <Lock className="w-3.5 h-3.5" />
                   Single Store Admin Only
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -404,7 +404,7 @@ export function AdminLoginPage() {
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
                   </div>
                 </div>
@@ -417,7 +417,7 @@ export function AdminLoginPage() {
                 </button>
               </form>
 
-              <div className="pt-4 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
+              <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>Store Staff Member?</span>
                 <button
                   type="button"

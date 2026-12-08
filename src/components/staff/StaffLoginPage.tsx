@@ -132,13 +132,13 @@ export function StaffLoginPage() {
   if (user && (user.role === 'Super Admin' || user.role === 'Admin')) {
     return (
       <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
-        <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-8 space-y-4 text-center">
-          <ShieldAlert className="w-8 h-8 text-[#0088FF] mx-auto" />
+        <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-4 text-center">
+          <ShieldAlert className="w-6 h-6 text-[#0088FF] mx-auto" />
           <h1 className="font-display text-xl font-bold text-white">Signed In as Store Admin</h1>
           <p className="text-xs text-slate-400">
             You are currently authenticated as <strong>{user.fullName}</strong> ({user.role}). Use the full Admin Console or sign out to log into a Staff account.
           </p>
-          <div className="flex gap-3 pt-2">
+          <div className="flex flex-wrap gap-3 pt-2">
             <button
               onClick={() => navigate('/admin')}
               className="flex-1 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB]"
@@ -161,27 +161,27 @@ export function StaffLoginPage() {
     <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex flex-col justify-center items-center px-4 py-12">
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <BrandLogoMark className="w-7 h-7" />
-            <span className="font-display text-base font-bold tracking-tight">
+          <div className="flex items-center gap-2">
+            <BrandLogoMark className="w-5 h-5" />
+            <span className="font-display text-sm sm:text-base font-bold tracking-tight">
               DAVAO TECH BARGAIN
             </span>
           </div>
           <button
             onClick={() => navigate('/')}
-            className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1.5"
+            className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1"
           >
-            <ArrowLeft className="w-3.5 h-3.5" />
+            <ArrowLeft className="w-3 h-3" />
             Storefront
           </button>
         </div>
 
-        <div className="bg-[#0F131C] border border-emerald-500/25 rounded-xl p-8 space-y-6">
+        <div className="bg-[#0F131C] border border-emerald-500/25 rounded-xl p-6 sm:p-8 space-y-6">
           {viewMode === 'forgot' ? (
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <KeyRound className="w-4 h-4" />
+                  <KeyRound className="w-3.5 h-3.5" />
                   Staff Password Recovery
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -259,7 +259,7 @@ export function StaffLoginPage() {
                         aria-label={showResetPw ? 'Hide password' : 'Show password'}
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                       >
-                        {showResetPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        {showResetPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -290,7 +290,7 @@ export function StaffLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <UserPlus className="w-4 h-4" />
+                  <UserPlus className="w-3.5 h-3.5" />
                   New Staff Registration
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -362,7 +362,7 @@ export function StaffLoginPage() {
                         title={showRegPw ? 'Hide password' : 'View password'}
                         className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                       >
-                        {showRegPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        {showRegPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -384,7 +384,7 @@ export function StaffLoginPage() {
                         title={showRegConfirmPw ? 'Hide password' : 'View password'}
                         className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                       >
-                        {showRegConfirmPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        {showRegConfirmPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -409,7 +409,7 @@ export function StaffLoginPage() {
                 </button>
               </form>
 
-              <div className="pt-3 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
+              <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <button
                   type="button"
                   onClick={() => {
@@ -433,7 +433,7 @@ export function StaffLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <UserCheck className="w-4 h-4" />
+                  <UserCheck className="w-3.5 h-3.5" />
                   Staff Operations Portal · Inventory, Sales & Payments
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -492,7 +492,7 @@ export function StaffLoginPage() {
                       aria-label={showLoginPw ? 'Hide password' : 'Show password'}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
-                      {showLoginPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showLoginPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
                   </div>
                 </div>
@@ -513,11 +513,11 @@ export function StaffLoginPage() {
                 }}
                 className="w-full py-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-sm font-semibold hover:bg-emerald-500/20 inline-flex items-center justify-center gap-2"
               >
-                <UserPlus className="w-4 h-4" />
+                <UserPlus className="w-3.5 h-3.5" />
                 Create Account
               </button>
 
-              <div className="pt-4 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
+              <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>Monitored by Store Admin</span>
                 <button
                   type="button"

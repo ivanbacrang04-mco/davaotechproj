@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS payments (
   provider TEXT NOT NULL DEFAULT 'PayMongo',
   checkout_session_id TEXT,
   payment_intent_id TEXT,
-  payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'Maya', 'Credit Card', 'Debit Card', 'QR Ph')),
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'BPI', 'Cash on Delivery', 'Cash Payment', 'Maya', 'Credit Card', 'Debit Card', 'QR Ph')),
   amount_centavos INTEGER NOT NULL,
   currency TEXT NOT NULL DEFAULT 'PHP',
   status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded')),
@@ -263,6 +263,15 @@ CREATE TABLE IF NOT EXISTS shipping (
   estimated_delivery TEXT DEFAULT '',
   shipped_at TEXT,
   delivered_at TEXT,
+  customer_lat REAL,
+  customer_lng REAL,
+  rider_lat REAL,
+  rider_lng REAL,
+  rider_heading REAL,
+  rider_name TEXT DEFAULT '',
+  rider_phone TEXT DEFAULT '',
+  rider_status TEXT DEFAULT '',
+  rider_updated_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

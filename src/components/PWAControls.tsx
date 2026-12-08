@@ -27,7 +27,7 @@ export function OfflineIndicator() {
       aria-live="polite"
       className="fixed bottom-4 left-4 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs font-medium backdrop-blur-md shadow-lg"
     >
-      <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+      <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
       <span>Offline mode — viewing cached store data</span>
     </div>
   );
@@ -45,16 +45,23 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
         onClick={() => void promptInstall()}
         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-xs font-semibold text-white hover:bg-[#0088FF]/20 transition-colors whitespace-nowrap shrink-0"
       >
-        <Download className="w-3.5 h-3.5 text-[#0088FF]" />
-        <span className={compact ? 'hidden sm:inline' : ''}>Install App</span>
+        <Download className="w-3 h-3 text-[#0088FF]" />
+        {compact ? (
+          <>
+            <span className="sm:hidden text-[11px]">Install</span>
+            <span className="hidden sm:inline">Install App</span>
+          </>
+        ) : (
+          <span>Install App</span>
+        )}
       </button>
 
       {showIOSGuide && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-[#12161E] border border-white/15 rounded-xl p-6 space-y-4 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Smartphone className="w-5 h-5 text-[#0088FF]" />
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-3.5 h-3.5 text-[#0088FF]" />
                 <h3 className="font-display text-base font-bold text-white">
                   Install DAVAO TECH BARGAIN
                 </h3>
@@ -65,7 +72,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
                 aria-label="Close install instructions"
                 className="p-1 text-slate-400 hover:text-white"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
@@ -75,7 +82,7 @@ export function PWAInstallButton({ compact = false }: { compact?: boolean }) {
               <li className="flex items-center gap-2">
                 <span className="font-mono text-[#0088FF] font-bold">1.</span>
                 <span>
-                  Tap the <Share className="w-3.5 h-3.5 inline text-[#0088FF] mx-0.5" />{' '}
+                  Tap the <Share className="w-3 h-3 inline text-[#0088FF] mx-0.5" />{' '}
                   <strong>Share</strong> button in Safari.
                 </span>
               </li>
@@ -137,9 +144,9 @@ export function PushNotificationControl({
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             {subscribed ? (
-              <BellRing className="w-4 h-4 text-emerald-400 shrink-0" />
+              <BellRing className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             ) : (
-              <Bell className="w-4 h-4 text-[#0088FF] shrink-0" />
+              <Bell className="w-3.5 h-3.5 text-[#0088FF] shrink-0" />
             )}
             <span>
               {subscribed
@@ -157,7 +164,7 @@ export function PushNotificationControl({
           {error && <p className="text-xs text-red-400 pt-0.5">{error}</p>}
           {statusMessage && !error && (
             <p className="text-xs text-emerald-400 pt-0.5 inline-flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" />
+              <CheckCircle2 className="w-3 h-3" />
               {statusMessage}
             </p>
           )}
@@ -180,7 +187,7 @@ export function PushNotificationControl({
                 onClick={() => void unsubscribe()}
                 className="px-3 py-2 rounded-lg border border-red-500/30 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50 inline-flex items-center gap-1.5"
               >
-                <BellOff className="w-3.5 h-3.5" />
+                <BellOff className="w-3 h-3" />
                 Turn Off
               </button>
             </>
@@ -191,7 +198,7 @@ export function PushNotificationControl({
               onClick={() => void subscribe()}
               className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center gap-1.5"
             >
-              <Bell className="w-3.5 h-3.5" />
+              <Bell className="w-3 h-3" />
               {loading ? 'Enabling...' : 'Enable Push Alerts'}
             </button>
           )}
@@ -210,9 +217,9 @@ export function PushNotificationControl({
       >
         <span className="inline-flex items-center gap-2">
           {subscribed ? (
-            <BellRing className="w-4 h-4 text-emerald-400" />
+            <BellRing className="w-3.5 h-3.5 text-emerald-400" />
           ) : (
-            <Bell className="w-4 h-4 text-[#0088FF]" />
+            <Bell className="w-3.5 h-3.5 text-[#0088FF]" />
           )}
           {subscribed ? 'Push Alerts: On' : 'Enable Push Alerts'}
         </span>
@@ -244,9 +251,9 @@ export function PushNotificationControl({
         }`}
       >
         {subscribed ? (
-          <BellRing className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <BellRing className="w-3 h-3 text-emerald-400 shrink-0" />
         ) : (
-          <Bell className="w-3.5 h-3.5 text-[#0088FF] shrink-0" />
+          <Bell className="w-3 h-3 text-[#0088FF] shrink-0" />
         )}
         <span className="hidden xl:inline">
           {loading ? 'Updating...' : subscribed ? 'Alerts On' : 'Enable Alerts'}
@@ -262,7 +269,7 @@ export function PushNotificationControl({
               onClick={() => setMenuOpen(false)}
               className="text-slate-400 hover:text-white"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-3 h-3" />
             </button>
           </div>
           {error && <p className="text-[11px] text-red-400 leading-snug">{error}</p>}

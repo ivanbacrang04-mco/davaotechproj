@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext.tsx';
 import { FirebaseErrorBoundary, FirebaseProvider } from './context/FirebaseContext.tsx';
 import {
@@ -78,9 +79,9 @@ function AppRouter() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#090B0F] text-[#F4F6FA]">
+    <div className="min-h-screen flex flex-col bg-[#090B0F] text-[#F4F6FA] overflow-x-clip">
       <StoreHeader />
-      <main className="flex-1">{page}</main>
+      <main className="flex-1 min-w-0">{page}</main>
       <StoreFooter />
       <CartDrawer />
       <CompareModal />
@@ -90,10 +91,43 @@ function AppRouter() {
 }
 
 export default function App() {
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
   return (
     <FirebaseErrorBoundary>
       <FirebaseProvider>
         <AppProvider>
+          {quotaExceeded && (
+            <div
+              role="alert"
+              className="sticky top-0 z-50 w-full bg-amber-950/95 border-b border-amber-500/50 text-amber-100 px-4 py-2.5 text-xs flex flex-wrap items-center justify-center gap-2 text-center"
+            >
+              <span>
+                Google Maps daily quota limit reached for this demo key. Live map tiles or routes may be temporarily limited.
+              </span>
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-300 hover:text-white"
+              >
+                Quota limits details
+              </a>
+              <button
+                type="button"
+                onClick={() => setQuotaExceeded(false)}
+                className="px-2 py-0.5 rounded border border-amber-400/40 text-[11px] hover:bg-amber-900/70"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <AppRouter />
           <OfflineIndicator />
         </AppProvider>

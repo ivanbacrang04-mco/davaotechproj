@@ -137,7 +137,7 @@ export function CustomerAccountPage() {
             className="flex gap-2 w-full lg:w-auto"
           >
             <div className="relative flex-1 lg:w-64">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={quickTrackOrder}
@@ -156,13 +156,13 @@ export function CustomerAccountPage() {
         </div>
 
         <div className="flex items-center gap-2 text-xs font-medium text-white">
-          <Heart className="w-4 h-4 text-[#0088FF]" />
+          <Heart className="w-3.5 h-3.5 text-[#0088FF]" />
           <span>Saved Wishlist ({guestWishlistProducts.length})</span>
         </div>
 
         {guestWishlistProducts.length === 0 ? (
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-10 text-center space-y-4">
-            <Heart className="w-9 h-9 text-slate-500 mx-auto" />
+            <Heart className="w-7 h-7 text-slate-500 mx-auto" />
             <p className="text-sm text-slate-300">Your wishlist is currently empty.</p>
             <button
               onClick={() => navigate('/shop')}
@@ -184,7 +184,7 @@ export function CustomerAccountPage() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
-                <User className="w-4 h-4 text-[#0088FF]" />
+                <User className="w-3.5 h-3.5 text-[#0088FF]" />
                 <h2 className="font-display text-lg font-bold text-white">
                   {firebaseUser ? 'Google Cloud Sync Active' : 'Customer Cloud Account (Google Sign-In)'}
                 </h2>
@@ -206,7 +206,7 @@ export function CustomerAccountPage() {
                   }}
                   className="px-4 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2 shrink-0 self-start"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
+                  <LogOut className="w-3 h-3" />
                   Sign Out Google
                 </button>
               ) : (
@@ -236,7 +236,7 @@ export function CustomerAccountPage() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-4 border-t border-white/10">
               <div className="space-y-3">
                 <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
-                  <MapPin className="w-3.5 h-3.5 text-[#0088FF]" />
+                  <MapPin className="w-3 h-3 text-[#0088FF]" />
                   Cloud Saved Delivery Addresses ({cloudAddresses.length})
                 </h3>
                 {cloudAddresses.map((addr) => (
@@ -259,7 +259,7 @@ export function CustomerAccountPage() {
                       aria-label="Remove address"
                       className="p-1.5 text-slate-400 hover:text-red-400"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
                 ))}
@@ -369,7 +369,7 @@ export function CustomerAccountPage() {
               <div className="space-y-4">
                 <div className="space-y-2">
                   <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    <Heart className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Heart className="w-3 h-3 text-[#0088FF]" />
                     Cloud Synced Wishlist ({cloudWishlist.length})
                   </h3>
                   {cloudWishlist.length === 0 ? (
@@ -395,7 +395,7 @@ export function CustomerAccountPage() {
 
                 <div className="space-y-2 pt-2 border-t border-white/10">
                   <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    <Bell className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Bell className="w-3 h-3 text-[#0088FF]" />
                     My Cloud Support Inquiries ({cloudInquiries.length})
                   </h3>
                   {cloudInquiries.length === 0 ? (
@@ -484,7 +484,7 @@ export function CustomerAccountPage() {
           }}
           className="px-4 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-300 hover:text-white inline-flex items-center gap-2 self-start"
         >
-          <LogOut className="w-4 h-4" />
+          <LogOut className="w-3.5 h-3.5" />
           Sign Out
         </button>
       </div>
@@ -529,7 +529,7 @@ export function CustomerAccountPage() {
                 : 'bg-[#12161E] text-slate-300 hover:text-white border border-white/10'
             }`}
           >
-            <tab.icon className="w-3.5 h-3.5" />
+            <tab.icon className="w-3 h-3" />
             {tab.label}
           </button>
         ))}
@@ -647,7 +647,7 @@ export function CustomerAccountPage() {
                     {String(o.payment_status)} · Order: {String(o.order_status)}
                   </p>
                 </div>
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 sm:gap-4">
                   <span className="font-mono text-base font-bold tabular-nums text-[#0088FF]">
                     {formatPHP(Number(o.total_centavos))}
                   </span>
@@ -665,40 +665,74 @@ export function CustomerAccountPage() {
       )}
 
       {activeTab === 'payments' && (
-        <div className="bg-[#12161E] border border-white/10 rounded-xl overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-white/10 text-xs text-slate-400">
-              <tr>
-                <th className="py-3 px-4">Transaction Ref</th>
-                <th className="py-3 px-4">Order</th>
-                <th className="py-3 px-4">Method</th>
-                <th className="py-3 px-4">Amount</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4">Date</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/8">
-              {payments.map((p) => (
-                <tr key={String(p.id)}>
-                  <td className="py-3 px-4 font-mono text-xs text-white">
-                    {String(p.transaction_ref)}
-                    {Number(p.is_simulated) === 1 ? ' (Simulated)' : ''}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-xs text-slate-300">
-                    {String(p.order_number)}
-                  </td>
-                  <td className="py-3 px-4 text-slate-300">{String(p.payment_method)}</td>
-                  <td className="py-3 px-4 font-mono tabular-nums text-white">
+        <div className="space-y-3">
+          <div className="md:hidden space-y-2.5">
+            {payments.map((p) => (
+              <div
+                key={String(p.id)}
+                className="bg-[#12161E] border border-white/10 rounded-xl p-4 space-y-1.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-mono text-white font-semibold truncate">
+                      {String(p.order_number)}
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-400 truncate">
+                      {String(p.transaction_ref)}
+                      {Number(p.is_simulated) === 1 ? ' (Simulated)' : ''}
+                    </p>
+                  </div>
+                  <span className="font-mono font-bold text-[#0088FF] shrink-0">
                     {formatPHP(Number(p.amount_centavos))}
-                  </td>
-                  <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
-                  <td className="py-3 px-4 text-xs text-slate-400">
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-white/8 text-slate-300">
+                  <span>
+                    {String(p.payment_method)} · {String(p.status)}
+                  </span>
+                  <span className="text-slate-400">
                     {new Date(String(p.created_at)).toLocaleDateString('en-PH')}
-                  </td>
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="hidden md:block bg-[#12161E] border border-white/10 rounded-xl overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-white/10 text-xs text-slate-400">
+                <tr>
+                  <th className="py-3 px-4">Transaction Ref</th>
+                  <th className="py-3 px-4">Order</th>
+                  <th className="py-3 px-4">Method</th>
+                  <th className="py-3 px-4">Amount</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4">Date</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-white/8">
+                {payments.map((p) => (
+                  <tr key={String(p.id)}>
+                    <td className="py-3 px-4 font-mono text-xs text-white">
+                      {String(p.transaction_ref)}
+                      {Number(p.is_simulated) === 1 ? ' (Simulated)' : ''}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-xs text-slate-300">
+                      {String(p.order_number)}
+                    </td>
+                    <td className="py-3 px-4 text-slate-300">{String(p.payment_method)}</td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-white">
+                      {formatPHP(Number(p.amount_centavos))}
+                    </td>
+                    <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
+                    <td className="py-3 px-4 text-xs text-slate-400">
+                      {new Date(String(p.created_at)).toLocaleDateString('en-PH')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -727,7 +761,7 @@ export function CustomerAccountPage() {
                   }}
                   className="text-slate-400 hover:text-red-400 p-1.5"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
             ))}
@@ -788,7 +822,7 @@ export function CustomerAccountPage() {
               placeholder="Street / Unit / Barangay"
               className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
                 type="text"
                 required
@@ -943,7 +977,7 @@ export function SupportAndAboutPage({ mode }: { mode: 'support' | 'about' }) {
           <h2 className="font-display text-xl font-bold text-white mb-4">Send an Inquiry</h2>
           {sent ? (
             <div className="p-5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-sm text-emerald-200 flex items-center gap-3">
-              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>Your message has been logged in our centralized support queue.</span>
             </div>
           ) : (

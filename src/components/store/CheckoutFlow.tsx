@@ -1,28 +1,39 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Banknote,
   CheckCircle2,
   Clock,
   CreditCard,
   Download,
-  Lock,
+  Landmark,
+  LocateFixed,
   MapPin,
   Minus,
   Package,
   Plus,
+  QrCode,
   Search,
   ShieldAlert,
+  Smartphone,
   Store,
   Trash2,
   Truck,
   XCircle,
 } from 'lucide-react';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
-import { apiFetch, downloadOrderInvoicePDF, formatPHP } from '../../lib/api.ts';
+import { apiFetch, downloadOrderInvoicePDF, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
+import { ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
+import {
+  CheckoutLocationPickerMap,
+  dispatchGmpQuotaExceeded,
+  GrabStyleTrackingMap,
+} from '../maps/DeliveryTrackingMap.tsx';
 import {
   calculateShippingQuote,
   POPULAR_CITY_SUGGESTIONS,
   POPULAR_PROVINCE_SUGGESTIONS,
+  resolveFallbackLocationPoint,
   STORE_ORIGIN,
 } from '../../shared/shipping.ts';
 import type { OrderStatus, PaymentMethod } from '../../shared/types.ts';
@@ -53,6 +64,11 @@ export function CheckoutPage() {
   const [postalCode, setPostalCode] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('GCash');
+  const [paymentReference, setPaymentReference] = useState('');
+  const [customerLat, setCustomerLat] = useState<number | null>(null);
+  const [customerLng, setCustomerLng] = useState<number | null>(null);
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [gpsMatchedLabel, setGpsMatchedLabel] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -96,6 +112,8 @@ export function CheckoutPage() {
     city,
     province,
     postalCode,
+    customerLat,
+    customerLng,
     config: {
       mode: shippingMode,
       baseFeeCentavos: Number(settings.shipping_base_fee_centavos ?? '0'),
@@ -112,6 +130,152 @@ export function CheckoutPage() {
       : deliveryQuote;
   const shippingFeeCentavos = cart.length === 0 ? 0 : shippingQuote.shippingFeeCentavos;
   const totalCentavos = subtotalCentavos + shippingFeeCentavos;
+
+  const methods: { id: PaymentMethod; label: string; detail: string; kind: 'online' | 'cash' }[] = [
+    ...(settings.gcash_enabled !== '0'
+      ? [
+          {
+            id: 'GCash' as PaymentMethod,
+            label: 'GCash',
+            detail:
+              settings.gcash_mode === 'paymongo' && settings.paymongo_configured === '1'
+                ? 'Instant e-wallet confirmation via PayMongo'
+                : 'Scan Store / Admin GCash QR or send to GCash number',
+            kind: 'online' as const,
+          },
+        ]
+      : []),
+    ...(settings.bpi_enabled !== '0'
+      ? [
+          {
+            id: 'BPI' as PaymentMethod,
+            label: 'BPI',
+            detail: 'Transfer via BPI Online / BPI QR Code',
+            kind: 'online' as const,
+          },
+        ]
+      : []),
+    ...(settings.cod_enabled !== '0' && fulfillmentMethod === 'delivery'
+      ? [
+          {
+            id: 'Cash on Delivery' as PaymentMethod,
+            label: 'Cash on Delivery',
+            detail: 'Pay cash directly to the rider upon delivery',
+            kind: 'cash' as const,
+          },
+        ]
+      : []),
+    ...(settings.cash_payment_enabled !== '0'
+      ? [
+          {
+            id: 'Cash Payment' as PaymentMethod,
+            label: 'Cash Payment',
+            detail:
+              fulfillmentMethod === 'pickup'
+                ? 'Pay cash at Davao Store Pick-Up counter'
+                : 'Pay cash upon order handover',
+            kind: 'cash' as const,
+          },
+        ]
+      : []),
+  ];
+
+  useEffect(() => {
+    if (methods.length > 0 && !methods.some((m) => m.id === paymentMethod)) {
+      if (fulfillmentMethod === 'pickup' && paymentMethod === 'Cash on Delivery') {
+        const cashOpt = methods.find((m) => m.id === 'Cash Payment');
+        if (cashOpt) {
+          setPaymentMethod(cashOpt.id);
+          return;
+        }
+      }
+      setPaymentMethod(methods[0].id);
+    }
+  }, [fulfillmentMethod, settings.gcash_enabled, settings.bpi_enabled, settings.cod_enabled, settings.cash_payment_enabled]);
+
+  const usePayMongoGcash =
+    paymentMethod === 'GCash' &&
+    settings.gcash_mode === 'paymongo' &&
+    settings.paymongo_configured === '1';
+
+  const reverseGeocodeCoords = async (lat: number, lng: number, announce = true) => {
+    try {
+      const geo = await apiFetch<{
+        formattedAddress: string;
+        streetAddress: string;
+        city: string;
+        province: string;
+        postalCode: string;
+      }>('/api/maps/reverse-geocode', {
+        method: 'POST',
+        body: JSON.stringify({ lat, lng }),
+      });
+      if (geo.streetAddress) setShippingAddress(geo.streetAddress);
+      if (geo.city) setCity(geo.city);
+      if (geo.province) setProvince(geo.province);
+      if (geo.postalCode) setPostalCode(geo.postalCode);
+      setGpsMatchedLabel(
+        geo.formattedAddress || [geo.city, geo.province].filter(Boolean).join(', ')
+      );
+      if (announce) {
+        notify('Current GPS location pinned and delivery address filled.', 'success');
+      }
+    } catch (err: unknown) {
+      if (isQuotaExceededError(err)) {
+        dispatchGmpQuotaExceeded();
+      }
+      if (announce) {
+        notify(
+          'GPS coordinates pinned! Please review or complete your street address below.',
+          'info'
+        );
+      }
+    }
+  };
+
+  const handlePickMapLocation = async (
+    coords: { lat: number; lng: number },
+    shouldReverseGeocode = true
+  ) => {
+    setCustomerLat(coords.lat);
+    setCustomerLng(coords.lng);
+    if (shouldReverseGeocode) {
+      await reverseGeocodeCoords(coords.lat, coords.lng, false);
+    }
+  };
+
+  const handleUseCurrentLocation = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      notify('Geolocation is not supported in this browser.', 'error');
+      return;
+    }
+    setLocatingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        const lat = Number(position.coords.latitude.toFixed(6));
+        const lng = Number(position.coords.longitude.toFixed(6));
+        setCustomerLat(lat);
+        setCustomerLng(lng);
+        await reverseGeocodeCoords(lat, lng, true);
+        setLocatingGps(false);
+      },
+      (geoError) => {
+        setLocatingGps(false);
+        if (geoError.code === geoError.PERMISSION_DENIED) {
+          notify(
+            'Location permission denied. Allow GPS access or tap on the map to pin your drop-off.',
+            'error'
+          );
+        } else {
+          notify(
+            'Unable to get current GPS fix. You can tap on the map below to pin your location.',
+            'error'
+          );
+        }
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+    );
+  };
 
   const handleConfirmOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -134,8 +298,14 @@ export function CheckoutPage() {
           city: fulfillmentMethod === 'delivery' ? city : '',
           province: fulfillmentMethod === 'delivery' ? province : '',
           postalCode: fulfillmentMethod === 'delivery' ? postalCode : '',
+          customerLat: fulfillmentMethod === 'delivery' ? customerLat : null,
+          customerLng: fulfillmentMethod === 'delivery' ? customerLng : null,
           orderNotes,
           paymentMethod,
+          paymentReference:
+            (paymentMethod === 'GCash' && !usePayMongoGcash) || paymentMethod === 'BPI'
+              ? paymentReference.trim()
+              : '',
           items: cart.map((i) => ({
             productId: i.product_id,
             variantId: i.variant_id,
@@ -172,19 +342,11 @@ export function CheckoutPage() {
     );
   }
 
-  const methods: { id: PaymentMethod; label: string; detail: string }[] = [
-    { id: 'GCash', label: 'GCash', detail: 'Instant e-wallet confirmation via PayMongo' },
-    { id: 'Maya', label: 'Maya', detail: 'Pay via Maya Wallet or QR' },
-    { id: 'Credit Card', label: 'Credit Card', detail: 'Visa / Mastercard secured by PayMongo' },
-    { id: 'Debit Card', label: 'Debit Card', detail: '3DS-verified local & international debit' },
-    { id: 'QR Ph', label: 'QR Ph', detail: 'National QR standard across PH banks' },
-  ];
-
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10">
       <h1 className="font-display text-3xl font-bold text-white mb-2">Secure Checkout</h1>
       <p className="text-sm text-slate-400 mb-8">
-        Payments are processed via PayMongo Checkout Sessions. No card details are stored on our servers.
+        Choose Store Pick Up or Door-to-Door Delivery and pay via GCash, BPI, Cash on Delivery, or Cash Payment.
       </p>
 
       <form onSubmit={handleConfirmOrder} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -212,7 +374,7 @@ export function CheckoutPage() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Store className="w-4 h-4 text-[#0088FF]" />
+                    <Store className="w-3.5 h-3.5 text-[#0088FF]" />
                     Store Pick Up
                   </span>
                   <span className="text-xs font-mono text-emerald-400">Free (₱0.00)</span>
@@ -233,7 +395,7 @@ export function CheckoutPage() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Truck className="w-4 h-4 text-[#0088FF]" />
+                    <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
                     Door-to-Door Delivery
                   </span>
                   <span className="text-xs font-mono tabular-nums text-slate-300">
@@ -283,6 +445,9 @@ export function CheckoutPage() {
                       setCity(addr.city);
                       setProvince(addr.province);
                       setPostalCode(addr.postal_code);
+                      setCustomerLat(null);
+                      setCustomerLng(null);
+                      setGpsMatchedLabel('');
                     }}
                     className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-white/15 text-xs text-slate-200 hover:border-[#0088FF]"
                   >
@@ -294,16 +459,29 @@ export function CheckoutPage() {
           )}
 
           {/* Step 2: Customer & Fulfillment Details */}
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4">
-            <h2 className="font-display text-lg font-semibold text-white">
-              {fulfillmentMethod === 'pickup'
-                ? '2. Customer Pick-Up Contact Details'
-                : '2. Complete Delivery & Contact Details'}
-            </h2>
+          <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <h2 className="font-display text-lg font-semibold text-white">
+                {fulfillmentMethod === 'pickup'
+                  ? '2. Customer Pick-Up Contact Details'
+                  : '2. Complete Delivery & Contact Details'}
+              </h2>
+              {fulfillmentMethod === 'delivery' && (
+                <button
+                  type="button"
+                  onClick={handleUseCurrentLocation}
+                  disabled={locatingGps}
+                  className="px-3.5 py-2 rounded-lg bg-[#00B14F] text-white text-xs font-semibold hover:bg-[#009A44] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 shrink-0 self-start sm:self-auto"
+                >
+                  <LocateFixed className={`w-3 h-3 ${locatingGps ? 'animate-spin' : ''}`} />
+                  {locatingGps ? 'Locating GPS...' : 'Use Current Location'}
+                </button>
+              )}
+            </div>
 
             {fulfillmentMethod === 'pickup' && (
               <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex items-start gap-2.5 text-xs text-slate-300">
-                <MapPin className="w-4 h-4 text-[#0088FF] shrink-0 mt-0.5" />
+                <MapPin className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
                 <div>
                   <p className="font-semibold text-white">DAVAO TECH BARGAIN Pick-Up Counter</p>
                   <p className="text-slate-400 mt-0.5">
@@ -415,11 +593,20 @@ export function CheckoutPage() {
                   </div>
                 </div>
 
+                <CheckoutLocationPickerMap
+                  lat={customerLat}
+                  lng={customerLng}
+                  onPickLocation={handlePickMapLocation}
+                  locating={locatingGps}
+                  onUseCurrentLocation={handleUseCurrentLocation}
+                  matchedLabel={gpsMatchedLabel}
+                />
+
                 {shippingMode === 'distance' && (
                   <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                     <div className="space-y-1">
                       <p className="font-semibold text-white inline-flex items-center gap-1.5">
-                        <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
+                        <Truck className="w-3 h-3 text-[#0088FF]" />
                         {deliveryQuote.isEstimated
                           ? 'Auto Distance Shipping Calculator'
                           : `${deliveryQuote.zoneLabel} · ~${deliveryQuote.distanceKm} km from Davao Hub`}
@@ -473,13 +660,12 @@ export function CheckoutPage() {
           </div>
 
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-lg font-semibold text-white">
-                3. PayMongo Payment Method
+                3. Choose Payment Method
               </h2>
-              <span className="text-xs text-slate-400 inline-flex items-center gap-1">
-                <Lock className="w-3.5 h-3.5 text-[#0088FF]" />
-                {settings.paymongo_configured === '1' ? 'PayMongo Live/Test API' : 'PayMongo Sandbox Mode'}
+              <span className="text-xs text-slate-400">
+                GCash · BPI · Cash on Delivery · Cash Payment
               </span>
             </div>
 
@@ -495,11 +681,157 @@ export function CheckoutPage() {
                       : 'border-white/12 bg-[#0B0E14] hover:border-white/25'
                   }`}
                 >
-                  <p className="text-sm font-semibold text-white">{m.label}</p>
-                  <p className="text-xs text-slate-400 mt-0.5">{m.detail}</p>
+                  <div className="flex items-center gap-2">
+                    {m.id === 'GCash' && <Smartphone className="w-3.5 h-3.5 text-[#0088FF]" />}
+                    {m.id === 'BPI' && <Landmark className="w-3.5 h-3.5 text-rose-400" />}
+                    {m.id === 'Cash on Delivery' && <Truck className="w-3.5 h-3.5 text-emerald-400" />}
+                    {m.id === 'Cash Payment' && <Banknote className="w-3.5 h-3.5 text-amber-400" />}
+                    <p className="text-sm font-semibold text-white">{m.label}</p>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">{m.detail}</p>
                 </button>
               ))}
             </div>
+
+            {/* Direct Admin GCash QR Code & Account Panel */}
+            {paymentMethod === 'GCash' && !usePayMongoGcash && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-[#0088FF]/35 flex flex-col sm:flex-row gap-4 items-start">
+                <div className="w-40 h-40 rounded-xl bg-white p-2 border border-white/20 shrink-0 flex items-center justify-center overflow-hidden mx-auto sm:mx-0">
+                  {settings.gcash_qr_url ? (
+                    <ProductImage
+                      src={settings.gcash_qr_url}
+                      alt="Store GCash QR Code"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <div className="text-center text-slate-500 px-2">
+                      <QrCode className="w-7 h-7 mx-auto mb-1 text-slate-400" />
+                      <span className="text-[11px] block">GCash QR Ready via Store</span>
+                    </div>
+                  )}
+                </div>
+                <div className="flex-1 w-full space-y-2.5 text-xs">
+                  <div>
+                    <p className="text-sm font-semibold text-white">Pay via Admin GCash Account</p>
+                    <p className="text-slate-400 mt-0.5">
+                      {settings.gcash_instructions ||
+                        'Scan the GCash QR code or send the exact total to our GCash number, then enter your Reference No. below.'}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 rounded-lg bg-[#12161E] border border-white/10">
+                    <div>
+                      <span className="text-slate-400 block">GCash Account Name</span>
+                      <span className="text-white font-semibold">
+                        {settings.gcash_account_name || settings.store_name || 'DAVAO TECH BARGAIN'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">GCash Number</span>
+                      <span className="text-emerald-400 font-mono font-semibold">
+                        {settings.gcash_account_number || settings.store_phone || 'Confirm with Store'}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 mb-1">
+                      GCash Reference No. (Optional — enter after sending)
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReference}
+                      onChange={(e) => setPaymentReference(e.target.value)}
+                      placeholder="e.g. 1234 567 890123"
+                      className="w-full bg-[#12161E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Direct Store BPI QR Code & Bank Account Panel */}
+            {paymentMethod === 'BPI' && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-rose-500/35 flex flex-col sm:flex-row gap-4 items-start">
+                <div className="w-40 h-40 rounded-xl bg-white p-2 border border-white/20 shrink-0 flex items-center justify-center overflow-hidden mx-auto sm:mx-0">
+                  {settings.bpi_qr_url ? (
+                    <ProductImage
+                      src={settings.bpi_qr_url}
+                      alt="Store BPI QR Code"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <div className="text-center text-slate-500 px-2">
+                      <QrCode className="w-7 h-7 mx-auto mb-1 text-slate-400" />
+                      <span className="text-[11px] block">BPI QR Ready via Store</span>
+                    </div>
+                  )}
+                </div>
+                <div className="flex-1 w-full space-y-2.5 text-xs">
+                  <div>
+                    <p className="text-sm font-semibold text-white">Pay via Store BPI Account</p>
+                    <p className="text-slate-400 mt-0.5">
+                      {settings.bpi_instructions ||
+                        'Scan the BPI QR code or transfer the exact total to our BPI account, then enter your Reference No. below.'}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 rounded-lg bg-[#12161E] border border-white/10">
+                    <div>
+                      <span className="text-slate-400 block">BPI Account Name</span>
+                      <span className="text-white font-semibold">
+                        {settings.bpi_account_name || settings.store_name || 'DAVAO TECH BARGAIN'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">BPI Account Number</span>
+                      <span className="text-rose-300 font-mono font-semibold">
+                        {settings.bpi_account_number || 'Confirm with Store'}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 mb-1">
+                      BPI Reference / Confirmation No. (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReference}
+                      onChange={(e) => setPaymentReference(e.target.value)}
+                      placeholder="e.g. BPI reference number"
+                      className="w-full bg-[#12161E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Cash on Delivery Info */}
+            {paymentMethod === 'Cash on Delivery' && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-emerald-500/35 flex items-start gap-3 text-xs">
+                <Truck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-semibold text-white">Cash on Delivery (COD)</p>
+                  <p className="text-slate-400 mt-0.5">
+                    Please prepare <strong className="text-white">{formatPHP(totalCentavos)}</strong> in cash to pay the courier upon delivery.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Cash Payment Info */}
+            {paymentMethod === 'Cash Payment' && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-amber-500/35 flex items-start gap-3 text-xs">
+                <Banknote className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-semibold text-white">Cash Payment</p>
+                  <p className="text-slate-400 mt-0.5">
+                    Please prepare <strong className="text-white">{formatPHP(totalCentavos)}</strong> in cash to pay at{' '}
+                    {fulfillmentMethod === 'pickup'
+                      ? settings.store_address || 'our Davao Store Pick-Up Counter'
+                      : 'order handover'}
+                    .
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -531,7 +863,7 @@ export function CheckoutPage() {
                   </span>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/8">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/8">
                   <div className="flex items-center gap-2">
                     <div className="inline-flex items-center border border-white/15 rounded-md bg-[#12161E]">
                       <button
@@ -542,7 +874,7 @@ export function CheckoutPage() {
                         aria-label={`Decrease quantity for ${item.product_name}`}
                         className="p-1.5 text-slate-300 hover:text-white"
                       >
-                        <Minus className="w-3.5 h-3.5" />
+                        <Minus className="w-3 h-3" />
                       </button>
                       <span className="px-2.5 min-w-[2rem] text-center text-xs font-mono tabular-nums text-white">
                         {item.quantity}
@@ -556,7 +888,7 @@ export function CheckoutPage() {
                         aria-label={`Increase quantity for ${item.product_name}`}
                         className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                       >
-                        <Plus className="w-3.5 h-3.5" />
+                        <Plus className="w-3 h-3" />
                       </button>
                     </div>
                     <span className="text-[11px] text-slate-400 tabular-nums">
@@ -569,7 +901,7 @@ export function CheckoutPage() {
                     aria-label={`Remove ${item.product_name}`}
                     className="text-xs text-slate-400 hover:text-red-400 inline-flex items-center gap-1"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash2 className="w-3 h-3" />
                     Remove
                   </button>
                 </div>
@@ -650,11 +982,17 @@ export function CheckoutPage() {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || methods.length === 0}
             className="w-full py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2"
           >
-            <CreditCard className="w-4 h-4" />
-            {submitting ? 'Creating PayMongo Session...' : `Proceed to PayMongo (${paymentMethod})`}
+            <CreditCard className="w-3.5 h-3.5" />
+            {submitting
+              ? 'Processing Order...'
+              : usePayMongoGcash
+              ? 'Proceed to PayMongo (GCash)'
+              : paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
+              ? `Place Order (${paymentMethod})`
+              : `Confirm Order (${paymentMethod})`}
           </button>
         </aside>
       </form>
@@ -781,7 +1119,7 @@ export function PayMongoSandboxPage({ sessionId }: { sessionId: string }) {
           >
             Complete Payment ({session.payment_method})
           </button>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
             <button
               onClick={() => triggerOutcome('failed')}
               disabled={processing}
@@ -804,7 +1142,7 @@ export function PayMongoSandboxPage({ sessionId }: { sessionId: string }) {
 }
 
 export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) {
-  const { navigate } = useApp();
+  const { navigate, settings } = useApp();
   const [data, setData] = useState<{
     order: Record<string, unknown>;
     items: Record<string, unknown>[];
@@ -829,24 +1167,33 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
   if (verifying || !data) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-20 text-center text-slate-300">
-        Verifying payment status with PayMongo backend...
+        Loading order & payment status...
       </div>
     );
   }
 
   const order = data.order;
+  const paymentMethod = String(data.payment?.payment_method || '');
+  const isCashOrder = paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment';
+  const isDirectQr = data.payment?.provider === 'Store Direct QR';
   const isPaid = order.payment_status === 'Paid';
+  let meta: { paymentReference?: string } = {};
+  try {
+    meta = JSON.parse(String(data.payment?.raw_metadata_json || '{}'));
+  } catch {
+    meta = {};
+  }
 
   return (
     <div className="max-w-3xl mx-auto px-4 py-12 space-y-6">
       <div className="bg-[#12161E] border border-white/12 rounded-xl p-8 space-y-6">
         <div className="flex items-start gap-4">
-          {isPaid ? (
-            <CheckCircle2 className="w-9 h-9 text-emerald-400 shrink-0" />
+          {isPaid || isCashOrder ? (
+            <CheckCircle2 className="w-7 h-7 text-emerald-400 shrink-0" />
           ) : order.payment_status === 'Pending' ? (
-            <Clock className="w-9 h-9 text-amber-400 shrink-0" />
+            <Clock className="w-7 h-7 text-amber-400 shrink-0" />
           ) : (
-            <XCircle className="w-9 h-9 text-red-400 shrink-0" />
+            <XCircle className="w-7 h-7 text-red-400 shrink-0" />
           )}
           <div>
             <p className="text-xs font-mono text-slate-400">
@@ -856,17 +1203,65 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
             <h1 className="font-display text-2xl font-bold text-white mt-1">
               {isPaid
                 ? 'Payment Verified & Order Confirmed'
+                : isCashOrder
+                ? `Order Confirmed (${paymentMethod})`
+                : isDirectQr
+                ? `Order Placed — ${paymentMethod} Verification Pending`
                 : order.payment_status === 'Pending'
                 ? 'Awaiting Payment Verification'
                 : `Payment ${String(order.payment_status)}`}
             </h1>
             <p className="text-sm text-slate-300 mt-1">
               Fulfillment: <strong className="text-white">{String(order.shipping_method || 'Door-to-Door Delivery')}</strong> ·{' '}
+              Method: <strong className="text-white">{paymentMethod || 'Online'}</strong> ·{' '}
               Payment: <strong className="text-white">{String(order.payment_status)}</strong> ·{' '}
               Order Status: <strong className="text-white">{String(order.order_status)}</strong>
             </p>
+            {meta.paymentReference && (
+              <p className="text-xs font-mono text-emerald-400 mt-1">
+                Submitted Reference #: {meta.paymentReference}
+              </p>
+            )}
           </div>
         </div>
+
+        {!isPaid && isDirectQr && (paymentMethod === 'GCash' || paymentMethod === 'BPI') && (
+          <div className="p-4 rounded-xl bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row gap-4 items-center">
+            {(paymentMethod === 'GCash' ? settings.gcash_qr_url : settings.bpi_qr_url) && (
+              <div className="w-32 h-32 rounded-lg bg-white p-1.5 shrink-0 flex items-center justify-center overflow-hidden">
+                <ProductImage
+                  src={paymentMethod === 'GCash' ? settings.gcash_qr_url : settings.bpi_qr_url}
+                  alt={`${paymentMethod} QR Code`}
+                  className="w-full h-full object-contain"
+                />
+              </div>
+            )}
+            <div className="text-xs space-y-1">
+              <p className="text-sm font-semibold text-white">
+                {paymentMethod} Store Payment Details
+              </p>
+              <p className="text-slate-300">
+                Account Name:{' '}
+                <strong className="text-white">
+                  {paymentMethod === 'GCash'
+                    ? settings.gcash_account_name || settings.store_name || 'DAVAO TECH BARGAIN'
+                    : settings.bpi_account_name || settings.store_name || 'DAVAO TECH BARGAIN'}
+                </strong>
+              </p>
+              <p className="text-slate-300 font-mono">
+                {paymentMethod === 'GCash' ? 'GCash Number: ' : 'BPI Account #: '}
+                <strong className="text-emerald-400">
+                  {paymentMethod === 'GCash'
+                    ? settings.gcash_account_number || settings.store_phone || 'Confirm with Store'
+                    : settings.bpi_account_number || 'Confirm with Store'}
+                </strong>
+              </p>
+              <p className="text-slate-400">
+                Our staff/admin will verify your {paymentMethod} payment shortly.
+              </p>
+            </div>
+          </div>
+        )}
 
         <div className="border-t border-white/10 pt-5 space-y-3">
           {data.items.map((item) => (
@@ -919,10 +1314,10 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
           variant="banner"
         />
 
-        <div className="flex flex-wrap gap-3 pt-2">
+        <div className="flex flex-col sm:flex-row flex-wrap gap-3 pt-2">
           <button
             onClick={() => navigate(`/track/${encodeURIComponent(String(order.order_number))}`)}
-            className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB]"
+            className="w-full sm:w-auto px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB]"
           >
             Track Order Timeline
           </button>
@@ -934,9 +1329,9 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
                 >[0]
               )
             }
-            className="px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2"
+            className="w-full sm:w-auto px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5" />
             Download Invoice PDF
           </button>
         </div>
@@ -963,6 +1358,8 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     order: Record<string, unknown>;
     items: Record<string, unknown>[];
     payment: Record<string, unknown> | null;
+    storeOrigin?: { name: string; lat: number; lng: number };
+    fallbackCustomerLocation?: { lat: number; lng: number; label: string; isEstimated: boolean };
   } | null>(null);
   const [error, setError] = useState('');
 
@@ -992,6 +1389,24 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     }
   });
 
+  // Fallback polling while order is actively out for delivery on mobile networks
+  useEffect(() => {
+    const activeNum = String(record?.order?.order_number || '').trim();
+    const status = String(record?.order?.order_status || '');
+    if (
+      !activeNum ||
+      status === 'Delivered' ||
+      status === 'Cancelled' ||
+      status === 'Refunded'
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void fetchOrder(activeNum);
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, [record?.order?.order_number, record?.order?.order_status]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!lookupInput.trim()) return;
@@ -1001,18 +1416,65 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
   const currentStatus = String(record?.order?.order_status || '');
   const activeStepIdx = TIMELINE_STEPS.indexOf(currentStatus as OrderStatus);
 
+  const isDeliveryOrder =
+    Boolean(record) && String(record?.order?.shipping_method || '') !== 'Store Pick Up';
+
+  const hasExactCustomerGps =
+    record?.order?.customer_lat !== null &&
+    record?.order?.customer_lat !== undefined &&
+    record?.order?.customer_lng !== null &&
+    record?.order?.customer_lng !== undefined &&
+    Number.isFinite(Number(record.order.customer_lat)) &&
+    Number.isFinite(Number(record.order.customer_lng));
+
+  const customerCoords = record
+    ? hasExactCustomerGps
+      ? {
+          lat: Number(record.order.customer_lat),
+          lng: Number(record.order.customer_lng),
+          isApproximate: false,
+        }
+      : (() => {
+          const fb =
+            record.fallbackCustomerLocation ||
+            resolveFallbackLocationPoint({
+              shippingAddress: String(record.order.shipping_address || ''),
+              city: String(record.order.city || ''),
+              province: String(record.order.province || ''),
+              postalCode: String(record.order.postal_code || ''),
+            });
+          return {
+            lat: fb.lat,
+            lng: fb.lng,
+            isApproximate: fb.isEstimated,
+          };
+        })()
+    : { lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng, isApproximate: true };
+
+  const hasRiderGps =
+    record?.order?.rider_lat !== null &&
+    record?.order?.rider_lat !== undefined &&
+    record?.order?.rider_lng !== null &&
+    record?.order?.rider_lng !== undefined &&
+    Number.isFinite(Number(record.order.rider_lat)) &&
+    Number.isFinite(Number(record.order.rider_lng));
+
+  const riderCoords = hasRiderGps
+    ? { lat: Number(record?.order?.rider_lat), lng: Number(record?.order?.rider_lng) }
+    : null;
+
   return (
-    <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-8">
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-6 sm:space-y-8">
       <div>
-        <h1 className="font-display text-3xl font-bold text-white">Order Tracking</h1>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Order Tracking</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Enter your order reference number (e.g. DTB-2026-...) to view real-time fulfillment and payment status.
+          Enter your order reference number (e.g. DTB-2026-...) to view live delivery rider GPS location and order status.
         </p>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex gap-3">
+      <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={lookupInput}
@@ -1023,7 +1485,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
         </div>
         <button
           type="submit"
-          className="px-6 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB]"
+          className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] whitespace-nowrap"
         >
           Track Order
         </button>
@@ -1031,13 +1493,13 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
 
       {error && (
         <div className="p-4 rounded-xl border border-red-500/30 bg-red-500/10 text-sm text-red-300 flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
           {error}
         </div>
       )}
 
       {record && (
-        <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-8">
+        <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 sm:p-8 space-y-6 sm:space-y-8">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-5">
             <div>
               <p className="font-mono text-xs text-slate-400">
@@ -1049,9 +1511,9 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
                 Status: {currentStatus}
               </h2>
             </div>
-            <div className="text-right">
+            <div className="text-left sm:text-right">
               <p className="text-xs text-slate-400">
-                Payment: {String(record.order.payment_status)} ({String(record.payment?.payment_method || 'PayMongo')})
+                Payment: {String(record.order.payment_status)} ({String(record.payment?.payment_method || 'Direct')})
               </p>
               <p className="font-mono text-xl font-bold tabular-nums text-[#0088FF] mt-0.5">
                 {formatPHP(Number(record.order.total_centavos))}
@@ -1064,6 +1526,24 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
             orderNumber={String(record.order.order_number)}
             variant="banner"
           />
+
+          {isDeliveryOrder && (
+            <GrabStyleTrackingMap
+              mode="customer"
+              orderNumber={String(record.order.order_number)}
+              orderStatus={currentStatus}
+              customerName={String(record.order.customer_name || 'Customer')}
+              customerAddress={`${String(record.order.shipping_address || '')}, ${String(record.order.city || '')}, ${String(record.order.province || '')} ${String(record.order.postal_code || '')}`}
+              customerPhone={String(record.order.customer_phone || '')}
+              storeOrigin={record.storeOrigin || STORE_ORIGIN}
+              customerCoords={customerCoords}
+              riderCoords={riderCoords}
+              riderName={record.order.rider_name ? String(record.order.rider_name) : undefined}
+              riderPhone={record.order.rider_phone ? String(record.order.rider_phone) : undefined}
+              riderStatus={record.order.rider_status ? String(record.order.rider_status) : undefined}
+              riderUpdatedAt={record.order.rider_updated_at ? String(record.order.rider_updated_at) : null}
+            />
+          )}
 
           {/* Timeline */}
           {currentStatus === 'Cancelled' || currentStatus === 'Refunded' ? (
@@ -1096,9 +1576,9 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
             <div className="space-y-2 text-sm">
               <h3 className="font-semibold text-white inline-flex items-center gap-2">
                 {record.order.shipping_method === 'Store Pick Up' ? (
-                  <Store className="w-4 h-4 text-[#0088FF]" />
+                  <Store className="w-3.5 h-3.5 text-[#0088FF]" />
                 ) : (
-                  <Truck className="w-4 h-4 text-[#0088FF]" />
+                  <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
                 )}
                 {record.order.shipping_method === 'Store Pick Up'
                   ? 'Store Pick-Up Details'
@@ -1127,7 +1607,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
 
             <div className="space-y-2 text-sm">
               <h3 className="font-semibold text-white inline-flex items-center gap-2">
-                <Package className="w-4 h-4 text-[#0088FF]" />
+                <Package className="w-3.5 h-3.5 text-[#0088FF]" />
                 Items Ordered
               </h3>
               {record.items.map((item) => (

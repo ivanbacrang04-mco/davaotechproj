@@ -55,10 +55,26 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
 
   if (!res.ok) {
-    const errObj = data as { error?: string };
-    throw new Error(errObj.error || `Request failed (${res.status})`);
+    const errObj = data as { error?: string; quotaExceeded?: boolean };
+    const err = new Error(errObj.error || `Request failed (${res.status})`) as Error & {
+      status?: number;
+      quotaExceeded?: boolean;
+    };
+    err.status = res.status;
+    err.quotaExceeded = Boolean(errObj.quotaExceeded || res.status === 429);
+    throw err;
   }
   return data as T;
+}
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number; quotaExceeded?: boolean; message?: string };
+  return Boolean(
+    e.quotaExceeded ||
+      e.status === 429 ||
+      (typeof e.message === 'string' && e.message.toLowerCase().includes('quota'))
+  );
 }
 
 export function formatPHP(centavos: number): string {

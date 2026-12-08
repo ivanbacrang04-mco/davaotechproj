@@ -131,6 +131,8 @@ staffRouter.get('/orders', (_req, res) => {
               o.subtotal_centavos, o.discount_centavos, o.shipping_fee_centavos, o.total_centavos,
               o.payment_status, o.order_status, o.is_simulated, o.created_at,
               s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at,
               p.payment_method, p.transaction_ref
        FROM orders o
        LEFT JOIN shipping s ON s.order_id = o.id
@@ -267,12 +269,138 @@ staffRouter.put('/orders/:id/shipping', (req: AuthedRequest, res) => {
   res.json({ message: 'Courier tracking details updated.' });
 });
 
+function parseValidCoord(latRaw: unknown, lngRaw: unknown): { lat: number; lng: number } | null {
+  if (latRaw === undefined || latRaw === null || latRaw === '' || lngRaw === undefined || lngRaw === null || lngRaw === '') {
+    return null;
+  }
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+// Live Grab-style Rider & Customer GPS Tracking Sync
+staffRouter.put('/orders/:id/location', (req: AuthedRequest, res) => {
+  const oid = Number(req.params.id);
+  const order = db.prepare('SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?').get(oid) as
+    | { id: number; order_number: string; user_id: number | null; order_status: string }
+    | undefined;
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+  const riderCoords = parseValidCoord(req.body?.riderLat, req.body?.riderLng);
+  const customerCoords = parseValidCoord(req.body?.customerLat, req.body?.customerLng);
+  const riderHeading =
+    req.body?.riderHeading !== undefined && req.body?.riderHeading !== null && Number.isFinite(Number(req.body.riderHeading))
+      ? Number(req.body.riderHeading)
+      : null;
+  const riderName = sanitizeText(req.body?.riderName, 100);
+  const riderPhone = sanitizeText(req.body?.riderPhone, 40);
+  const riderStatus = sanitizeText(req.body?.riderStatus, 80);
+  const requestedOrderStatus = req.body?.orderStatus as OrderStatus | undefined;
+
+  if (!riderCoords && !customerCoords && !riderStatus && !riderName) {
+    return res.status(400).json({ error: 'Provide valid rider GPS coordinates or delivery status.' });
+  }
+
+  const existingShip = db
+    .prepare('SELECT * FROM shipping WHERE order_id = ?')
+    .get(oid) as Record<string, unknown> | undefined;
+
+  const nextRiderLat = riderCoords ? riderCoords.lat : (existingShip?.rider_lat as number | null) ?? null;
+  const nextRiderLng = riderCoords ? riderCoords.lng : (existingShip?.rider_lng as number | null) ?? null;
+  const nextCustomerLat = customerCoords
+    ? customerCoords.lat
+    : (existingShip?.customer_lat as number | null) ?? null;
+  const nextCustomerLng = customerCoords
+    ? customerCoords.lng
+    : (existingShip?.customer_lng as number | null) ?? null;
+  const nextRiderName = riderName || String(existingShip?.rider_name || req.authUser!.fullName);
+  const nextRiderPhone = riderPhone || String(existingShip?.rider_phone || '');
+  const nextRiderStatus = riderStatus || String(existingShip?.rider_status || 'On the way');
+  const now = new Date().toISOString();
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO shipping (
+         order_id, customer_lat, customer_lng, rider_lat, rider_lng, rider_heading,
+         rider_name, rider_phone, rider_status, rider_updated_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(order_id) DO UPDATE SET
+         customer_lat = excluded.customer_lat,
+         customer_lng = excluded.customer_lng,
+         rider_lat = excluded.rider_lat,
+         rider_lng = excluded.rider_lng,
+         rider_heading = COALESCE(excluded.rider_heading, shipping.rider_heading),
+         rider_name = excluded.rider_name,
+         rider_phone = excluded.rider_phone,
+         rider_status = excluded.rider_status,
+         rider_updated_at = excluded.rider_updated_at,
+         updated_at = excluded.updated_at`
+    ).run(
+      oid,
+      nextCustomerLat,
+      nextCustomerLng,
+      nextRiderLat,
+      nextRiderLng,
+      riderHeading,
+      nextRiderName,
+      nextRiderPhone,
+      nextRiderStatus,
+      now,
+      now
+    );
+
+    if (
+      requestedOrderStatus &&
+      STAFF_FULFILLMENT_STATUSES.includes(requestedOrderStatus) &&
+      order.order_status !== 'Cancelled' &&
+      order.order_status !== 'Refunded' &&
+      order.order_status !== requestedOrderStatus
+    ) {
+      db.prepare('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?').run(
+        requestedOrderStatus,
+        now,
+        oid
+      );
+      if (requestedOrderStatus === 'Shipped') {
+        db.prepare('UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?').run(
+          now,
+          now,
+          oid
+        );
+      } else if (requestedOrderStatus === 'Delivered') {
+        db.prepare('UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?').run(
+          now,
+          now,
+          oid
+        );
+      }
+    }
+  })();
+
+  emitLiveSync(['orders'], { source: 'staff', orderId: oid });
+  res.json({
+    ok: true,
+    orderId: oid,
+    riderLat: nextRiderLat,
+    riderLng: nextRiderLng,
+    customerLat: nextCustomerLat,
+    customerLng: nextCustomerLng,
+    riderName: nextRiderName,
+    riderPhone: nextRiderPhone,
+    riderStatus: nextRiderStatus,
+    riderUpdatedAt: now,
+  });
+});
+
 // Inventory Stock Control (Direct access for all Staff)
 staffRouter.get('/inventory', (_req, res) => {
   const stockList = db
     .prepare(
       `SELECT p.id, p.sku, p.name, p.status, p.price_centavos, p.sale_price_centavos, p.updated_at as product_updated_at,
-              c.name as category_name, b.name as brand_name,
+              COALESCE(NULLIF((SELECT GROUP_CONCAT(c2.name, ', ') FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id), ''), c.name) as category_name,
+              b.name as brand_name,
               i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
        FROM inventory i
        JOIN products p ON p.id = i.product_id
@@ -402,8 +530,8 @@ staffRouter.post('/inventory/adjust', (req: AuthedRequest, res) => {
 staffRouter.get('/payments', (_req, res) => {
   const transactions = db
     .prepare(
-      `SELECT p.id, p.transaction_ref, p.checkout_session_id, p.payment_method, p.amount_centavos,
-              p.status, p.is_simulated, p.created_at, o.order_number, o.customer_name, o.order_status
+      `SELECT p.id, p.transaction_ref, p.provider, p.checkout_session_id, p.payment_method, p.amount_centavos,
+              p.status, p.is_simulated, p.raw_metadata_json, p.created_at, o.order_number, o.customer_name, o.order_status
        FROM payments p JOIN orders o ON o.id = p.order_id
        ORDER BY p.created_at DESC, p.id DESC`
     )
@@ -425,13 +553,57 @@ staffRouter.post('/payments/:id/verify', async (req: AuthedRequest, res) => {
         id: number;
         order_number: string;
         checkout_session_id: string | null;
+        payment_method: string;
         status: string;
       }
     | undefined;
 
   if (!payment) return res.status(404).json({ error: 'Payment record not found.' });
   if (!payment.checkout_session_id) {
-    return res.status(400).json({ error: 'No PayMongo checkout session attached to this transaction.' });
+    if (payment.status === 'Paid') {
+      return res.json({
+        providerStatus: 'paid',
+        isSimulated: false,
+        message: 'Payment is already marked as Paid.',
+      });
+    }
+    try {
+      const outcome = applyVerifiedPaymentOutcome({
+        orderNumber: payment.order_number,
+        outcome: 'paid',
+        rawMetadata: { verifiedByStaff: req.authUser!.fullName },
+      });
+      if (!outcome.ok) {
+        return res.status(400).json({ error: outcome.message });
+      }
+      logStaffAudit(req, 'STAFF_VERIFY_PAYMENT', 'payments', String(pid), {
+        paymentMethod: payment.payment_method,
+        orderNumber: payment.order_number,
+      });
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', 'Staff Verified Payment', ?, 'info', '/admin?tab=payments')`
+      ).run(`${req.authUser!.fullName} confirmed ${payment.payment_method} payment for ${payment.order_number}.`);
+
+      void sendPushNotification({
+        audience: 'admin',
+        title: 'Staff Verified Payment',
+        body: `${req.authUser!.fullName} confirmed ${payment.payment_method} payment for ${payment.order_number}.`,
+        url: '/admin?tab=payments',
+        tag: `dtb-staff-pay-${payment.order_number}`,
+      });
+
+      emitLiveSync(['payments', 'orders', 'inventory', 'products'], { source: 'staff' });
+      return res.json({
+        providerStatus: 'paid',
+        isSimulated: false,
+        message: `${payment.payment_method} payment confirmed & marked Paid.`,
+      });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to verify payment.',
+      });
+    }
   }
 
   try {

@@ -281,6 +281,7 @@ export function applyVerifiedPaymentOutcome(params: {
               customer_name: string;
               payment_method: string;
               is_simulated: number;
+              raw_metadata_json?: string;
             }
           | undefined)
       : (db
@@ -302,6 +303,7 @@ export function applyVerifiedPaymentOutcome(params: {
               customer_name: string;
               payment_method: string;
               is_simulated: number;
+              raw_metadata_json?: string;
             }
           | undefined);
 
@@ -337,67 +339,83 @@ export function applyVerifiedPaymentOutcome(params: {
     const pendingPushEvents: Parameters<typeof sendPushNotification>[0][] = [];
 
     if (params.outcome === 'paid') {
-      // Deduct inventory atomically and prevent negative stock
-      const items = db
-        .prepare('SELECT product_id, product_name, quantity FROM order_items WHERE order_id = ?')
-        .all(payment.order_id) as { product_id: number; product_name: string; quantity: number }[];
+      // Deduct inventory atomically and prevent negative stock (skip if already deducted at checkout e.g. COD/Cash)
+      const alreadyDeducted = Boolean(
+        db
+          .prepare('SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1')
+          .get(payment.order_id)
+      );
 
-      for (const item of items) {
-        const inv = db
-          .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
-          .get(item.product_id) as { stock_qty: number; low_stock_threshold: number } | undefined;
-        if (!inv || inv.stock_qty < item.quantity) {
-          throw new Error(`Insufficient inventory for ${item.product_name} during payment capture.`);
-        }
-        const newStock = inv.stock_qty - item.quantity;
-        db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
-          newStock,
-          now,
-          item.product_id
-        );
-        if (newStock === 0) {
-          db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = ? WHERE id = ?").run(
+      if (!alreadyDeducted) {
+        const items = db
+          .prepare('SELECT product_id, product_name, quantity FROM order_items WHERE order_id = ?')
+          .all(payment.order_id) as { product_id: number; product_name: string; quantity: number }[];
+
+        for (const item of items) {
+          const inv = db
+            .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
+            .get(item.product_id) as { stock_qty: number; low_stock_threshold: number } | undefined;
+          if (!inv || inv.stock_qty < item.quantity) {
+            throw new Error(`Insufficient inventory for ${item.product_name} during payment capture.`);
+          }
+          const newStock = inv.stock_qty - item.quantity;
+          db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
+            newStock,
             now,
             item.product_id
           );
-          const msg = `${item.product_name} reached 0 stock after order ${payment.order_number}.`;
+          if (newStock === 0) {
+            db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = ? WHERE id = ?").run(
+              now,
+              item.product_id
+            );
+            const msg = `${item.product_name} reached 0 stock after order ${payment.order_number}.`;
+            db.prepare(
+              `INSERT INTO notifications (target_audience, title, message, type, link_url)
+               VALUES ('admin', 'Out of Stock Alert', ?, 'warning', '/admin?tab=inventory')`
+            ).run(msg);
+            pendingPushEvents.push({
+              audience: ['admin', 'staff'],
+              title: 'Out of Stock Alert',
+              body: msg,
+              url: '/admin?tab=inventory',
+              tag: `dtb-stock-${item.product_id}`,
+            });
+          } else if (newStock <= inv.low_stock_threshold) {
+            const msg = `${item.product_name} is down to ${newStock} units.`;
+            db.prepare(
+              `INSERT INTO notifications (target_audience, title, message, type, link_url)
+               VALUES ('admin', 'Low Stock Alert', ?, 'warning', '/admin?tab=inventory')`
+            ).run(msg);
+            pendingPushEvents.push({
+              audience: ['admin', 'staff'],
+              title: 'Low Stock Alert',
+              body: msg,
+              url: '/admin?tab=inventory',
+              tag: `dtb-stock-${item.product_id}`,
+            });
+          }
           db.prepare(
-            `INSERT INTO notifications (target_audience, title, message, type, link_url)
-             VALUES ('admin', 'Out of Stock Alert', ?, 'warning', '/admin?tab=inventory')`
-          ).run(msg);
-          pendingPushEvents.push({
-            audience: ['admin', 'staff'],
-            title: 'Out of Stock Alert',
-            body: msg,
-            url: '/admin?tab=inventory',
-            tag: `dtb-stock-${item.product_id}`,
-          });
-        } else if (newStock <= inv.low_stock_threshold) {
-          const msg = `${item.product_name} is down to ${newStock} units.`;
-          db.prepare(
-            `INSERT INTO notifications (target_audience, title, message, type, link_url)
-             VALUES ('admin', 'Low Stock Alert', ?, 'warning', '/admin?tab=inventory')`
-          ).run(msg);
-          pendingPushEvents.push({
-            audience: ['admin', 'staff'],
-            title: 'Low Stock Alert',
-            body: msg,
-            url: '/admin?tab=inventory',
-            tag: `dtb-stock-${item.product_id}`,
-          });
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            item.product_id,
+            inv.stock_qty,
+            newStock,
+            -item.quantity,
+            `Order Payment Verified (${payment.order_number})`,
+            payment.order_id
+          );
         }
-        db.prepare(
-          `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
-           VALUES (?, ?, ?, ?, ?, ?)`
-        ).run(
-          item.product_id,
-          inv.stock_qty,
-          newStock,
-          -item.quantity,
-          `Order Payment Verified (${payment.order_number})`,
-          payment.order_id
-        );
       }
+
+      let existingMeta: Record<string, unknown> = {};
+      try {
+        existingMeta = JSON.parse(payment.raw_metadata_json || '{}');
+      } catch {
+        existingMeta = {};
+      }
+      const mergedMeta = { ...existingMeta, ...(params.rawMetadata || {}) };
 
       db.prepare(
         `UPDATE payments SET status = 'Paid', payment_intent_id = COALESCE(?, payment_intent_id),
@@ -405,14 +423,15 @@ export function applyVerifiedPaymentOutcome(params: {
       ).run(
         params.paymentIntentId || null,
         now,
-        JSON.stringify(params.rawMetadata || {}),
+        JSON.stringify(mergedMeta),
         now,
         payment.id
       );
 
+      const nextOrderStatus = payment.order_status === 'Pending Payment' ? 'Paid' : payment.order_status;
       db.prepare(
-        `UPDATE orders SET payment_status = 'Paid', order_status = 'Paid', updated_at = ? WHERE id = ?`
-      ).run(now, payment.order_id);
+        `UPDATE orders SET payment_status = 'Paid', order_status = ?, updated_at = ? WHERE id = ?`
+      ).run(nextOrderStatus, now, payment.order_id);
 
       // Customer + Admin notifications
       const custMsg = `Payment for order ${payment.order_number} via ${payment.payment_method} has been verified.`;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, LayoutGrid, List, Search, SlidersHorizontal } from 'lucide-react';
+import { ArrowRight, LayoutGrid, List, Search } from 'lucide-react';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { apiFetch, formatPHP } from '../../lib/api.ts';
 import { ProductImage } from '../BrandMark.tsx';
@@ -9,9 +9,9 @@ import type { Product } from '../../shared/types.ts';
 export function CategoriesDirectoryPage() {
   const { categories, navigate } = useApp();
   const groups = [
-    'GAMING & OFFICE LAPTOPS',
-    'DESKTOP PCS & SYSTEMS',
-    'PARTS & UPGRADES',
+    'LAPTOPS',
+    'DESKTOP',
+    'PARTS & OTHERS',
     'MONITORS & ACCESSORIES',
   ];
 
@@ -22,7 +22,7 @@ export function CategoriesDirectoryPage() {
           All Hardware Categories
         </h1>
         <p className="text-sm text-slate-400 mt-2">
-          Select any department or specialized component category to filter our live inventory.
+          Select any department or specialized component category to browse our live inventory.
         </p>
       </div>
 
@@ -38,7 +38,7 @@ export function CategoriesDirectoryPage() {
                   className="text-xs font-medium text-[#0088FF] hover:underline inline-flex items-center gap-1"
                 >
                   View all in {grp.toLowerCase()}
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
@@ -64,7 +64,7 @@ export function CategoriesDirectoryPage() {
 }
 
 export function CatalogPage() {
-  const { route, categories, brands, recentlyViewed, navigate, recordProductView } = useApp();
+  const { route, recentlyViewed, navigate, recordProductView } = useApp();
   const params = new URLSearchParams(route.split('?')[1] || '');
 
   const [q, setQ] = useState(params.get('q') || '');
@@ -119,7 +119,7 @@ export function CatalogPage() {
 
   useLiveSync(['products', 'inventory'], () => fetchProducts(true));
 
-  const clearFilters = () => {
+  const clearSearchAndSelection = () => {
     setQ('');
     setGroup('');
     setCategory('');
@@ -129,33 +129,43 @@ export function CatalogPage() {
     setOnSale(false);
     setInStockOnly(false);
     setSort('featured');
+    navigate('/shop');
   };
 
-  const applyBudgetPreset = (min: string, max: string) => {
-    const isSame = minPrice === min && maxPrice === max;
-    setMinPrice(isSame ? '' : min);
-    setMaxPrice(isSame ? '' : max);
-  };
+  const hasQuerySelection = Boolean(
+    q || group || category || brand || minPrice || maxPrice || onSale || inStockOnly
+  );
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-white/10">
         <div>
           <h1 className="font-display text-3xl font-bold text-white">Hardware Catalog</h1>
-          <p className="text-sm text-slate-400 mt-1 tabular-nums">
-            Showing {products.length} {products.length === 1 ? 'product' : 'products'}
-          </p>
+          <div className="flex flex-wrap items-center gap-3 mt-1">
+            <p className="text-sm text-slate-400 tabular-nums">
+              Showing {products.length} {products.length === 1 ? 'product' : 'products'}
+            </p>
+            {hasQuerySelection && (
+              <button
+                type="button"
+                onClick={clearSearchAndSelection}
+                className="text-xs text-[#0088FF] hover:underline"
+              >
+                Show All Products
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 w-full md:w-auto">
+          <div className="relative basis-full sm:basis-auto sm:flex-initial min-w-0">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="Filter by name, SKU, or brand..."
-              className="bg-[#12161E] border border-white/15 rounded-lg pl-9 pr-4 py-2 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-[#0088FF] w-64"
+              placeholder="Search name, SKU, or brand..."
+              className="bg-[#12161E] border border-white/15 rounded-lg pl-9 pr-4 py-2 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-[#0088FF] w-full sm:w-64"
             />
           </div>
 
@@ -163,7 +173,7 @@ export function CatalogPage() {
             value={sort}
             onChange={(e) => setSort(e.target.value)}
             aria-label="Sort products"
-            className="bg-[#12161E] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+            className="flex-1 sm:flex-initial bg-[#12161E] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
           >
             <option value="featured">Sort: Featured</option>
             <option value="price_asc">Lowest Price</option>
@@ -173,7 +183,7 @@ export function CatalogPage() {
             <option value="rating">Highest Rated</option>
           </select>
 
-          <div className="inline-flex items-center p-1 bg-[#12161E] border border-white/15 rounded-lg">
+          <div className="inline-flex items-center p-1 bg-[#12161E] border border-white/15 rounded-lg shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('grid')}
@@ -182,7 +192,7 @@ export function CatalogPage() {
                 viewMode === 'grid' ? 'bg-[#0088FF] text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <LayoutGrid className="w-4 h-4" />
+              <LayoutGrid className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
@@ -192,231 +202,59 @@ export function CatalogPage() {
                 viewMode === 'list' ? 'bg-[#0088FF] text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <List className="w-4 h-4" />
+              <List className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       </div>
 
-      {/* Quick Filter Chips */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={clearFilters}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            !q && !group && !category && !brand && !minPrice && !maxPrice && !onSale && !inStockOnly
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          All Items
-        </button>
-        <button
-          type="button"
-          onClick={() => setOnSale((v) => !v)}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            onSale
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          On Sale
-        </button>
-        <button
-          type="button"
-          onClick={() => setInStockOnly((v) => !v)}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            inStockOnly
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          In Stock Only
-        </button>
-        <button
-          type="button"
-          onClick={() => applyBudgetPreset('', '15000')}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            minPrice === '' && maxPrice === '15000'
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          Under ₱15k
-        </button>
-        <button
-          type="button"
-          onClick={() => applyBudgetPreset('15000', '30000')}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            minPrice === '15000' && maxPrice === '30000'
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          ₱15k – ₱30k
-        </button>
-        <button
-          type="button"
-          onClick={() => applyBudgetPreset('30000', '')}
-          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-            minPrice === '30000' && maxPrice === ''
-              ? 'bg-[#0088FF] border-[#0088FF] text-white'
-              : 'bg-[#12161E] border-white/12 text-slate-300 hover:text-white'
-          }`}
-        >
-          ₱30k+ Builds
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        {/* Sidebar Filters */}
-        <aside className="lg:col-span-3 space-y-6">
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 space-y-5">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-white inline-flex items-center gap-2">
-                <SlidersHorizontal className="w-4 h-4 text-[#0088FF]" />
-                Filters
-              </span>
-              <button
-                onClick={clearFilters}
-                className="text-xs text-[#0088FF] hover:underline"
-              >
-                Reset
-              </button>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Department
-              </label>
-              <select
-                value={group}
-                onChange={(e) => {
-                  setGroup(e.target.value);
-                  setCategory('');
-                }}
-                className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
-              >
-                <option value="">All Departments</option>
-                <option value="GAMING & OFFICE LAPTOPS">Gaming & Office Laptops</option>
-                <option value="DESKTOP PCS & SYSTEMS">Desktop PCs & Systems</option>
-                <option value="PARTS & UPGRADES">Parts & Upgrades</option>
-                <option value="MONITORS & ACCESSORIES">Monitors & Accessories</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Category
-              </label>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
-              >
-                <option value="">All Categories</option>
-                {categories
-                  .filter((c) => !group || c.parent_group === group)
-                  .map((c) => (
-                    <option key={c.id} value={c.slug}>
-                      {c.name}
-                    </option>
-                  ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Brand
-              </label>
-              <select
-                value={brand}
-                onChange={(e) => setBrand(e.target.value)}
-                className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
-              >
-                <option value="">All Brands</option>
-                {brands.map((b) => (
-                  <option key={b.id} value={b.slug}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Price Range (₱)
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="number"
-                  min={0}
-                  value={minPrice}
-                  onChange={(e) => setMinPrice(e.target.value)}
-                  placeholder="Min ₱"
-                  className="bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white tabular-nums focus:outline-none focus:border-[#0088FF]"
-                />
-                <input
-                  type="number"
-                  min={0}
-                  value={maxPrice}
-                  onChange={(e) => setMaxPrice(e.target.value)}
-                  placeholder="Max ₱"
-                  className="bg-[#0B0E14] border border-white/15 rounded-lg px-3 py-2 text-sm text-white tabular-nums focus:outline-none focus:border-[#0088FF]"
-                />
-              </div>
-            </div>
+      {/* Product Grid / List */}
+      <div>
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+              <div
+                key={n}
+                className="h-96 rounded-xl bg-[#12161E] border border-white/10 animate-pulse"
+              />
+            ))}
           </div>
-        </aside>
-
-        {/* Product Grid / List */}
-        <div className="lg:col-span-9">
-          {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-              {[1, 2, 3, 4, 5, 6].map((n) => (
-                <div
-                  key={n}
-                  className="h-96 rounded-xl bg-[#12161E] border border-white/10 animate-pulse"
-                />
-              ))}
-            </div>
-          ) : products.length === 0 ? (
-            <div className="bg-[#12161E] border border-white/10 rounded-xl p-12 text-center space-y-3">
-              {q || group || category || brand || minPrice || maxPrice || onSale || inStockOnly ? (
-                <>
-                  <p className="text-base font-medium text-white">
-                    No hardware matches your current filters.
-                  </p>
-                  <button
-                    onClick={clearFilters}
-                    className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-sm font-medium hover:bg-[#0073DB]"
-                  >
-                    Clear All Filters
-                  </button>
-                </>
-              ) : (
-                <>
-                  <p className="text-base font-medium text-white">No products available yet.</p>
-                  <p className="text-xs text-slate-400">
-                    Products added by the store will appear here.
-                  </p>
-                </>
-              )}
-            </div>
-          ) : (
-            <div
-              className={
-                viewMode === 'list'
-                  ? 'space-y-4'
-                  : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6'
-              }
-            >
-              {products.map((p) => (
-                <ProductCard key={p.id} product={p} layout={viewMode} />
-              ))}
-            </div>
-          )}
-        </div>
+        ) : products.length === 0 ? (
+          <div className="bg-[#12161E] border border-white/10 rounded-xl p-12 text-center space-y-3">
+            {hasQuerySelection ? (
+              <>
+                <p className="text-base font-medium text-white">
+                  No matching hardware found.
+                </p>
+                <button
+                  onClick={clearSearchAndSelection}
+                  className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-sm font-medium hover:bg-[#0073DB]"
+                >
+                  Show All Products
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="text-base font-medium text-white">No products available yet.</p>
+                <p className="text-xs text-slate-400">
+                  Products added by the store will appear here.
+                </p>
+              </>
+            )}
+          </div>
+        ) : (
+          <div
+            className={
+              viewMode === 'list'
+                ? 'space-y-4'
+                : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6'
+            }
+          >
+            {products.map((p) => (
+              <ProductCard key={p.id} product={p} layout={viewMode} />
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Recently Viewed Strip */}

@@ -346,7 +346,7 @@ function normalizeLoc(value: string): string {
     .trim();
 }
 
-function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const R = 6371;
   const dLat = toRad(lat2 - lat1);
@@ -494,6 +494,33 @@ function resolveGeoPoint(addressInput: {
   return { point: null, isEstimated: true };
 }
 
+export function resolveFallbackLocationPoint(addressInput: {
+  shippingAddress?: string;
+  city?: string;
+  province?: string;
+  postalCode?: string;
+}): { lat: number; lng: number; label: string; isEstimated: boolean } {
+  const { point, isEstimated } = resolveGeoPoint(addressInput);
+  if (point) {
+    return { lat: point.lat, lng: point.lng, label: point.label, isEstimated };
+  }
+  return {
+    lat: STORE_ORIGIN.lat,
+    lng: STORE_ORIGIN.lng,
+    label: [addressInput.city, addressInput.province].filter(Boolean).join(', ') || STORE_ORIGIN.city,
+    isEstimated: true,
+  };
+}
+
+function inferZoneFromCoords(lat: number, lng: number): Exclude<ShippingZoneId, 'pickup'> {
+  const dist = haversineKm(STORE_ORIGIN.lat, STORE_ORIGIN.lng, lat, lng);
+  if (dist <= 28) return 'davao_city';
+  if (dist <= 135 && lat <= 8.1 && lng >= 125.0) return 'davao_region';
+  if (lat < 9.95 && lng >= 121.5) return 'mindanao';
+  if (lat >= 9.0 && lat < 12.6 && lng >= 121.8 && lng <= 126.0) return 'visayas';
+  return 'ncr_luzon';
+}
+
 export function calculateShippingQuote(params: {
   fulfillmentMethod: 'pickup' | 'delivery';
   subtotalCentavos: number;
@@ -501,6 +528,8 @@ export function calculateShippingQuote(params: {
   city?: string;
   province?: string;
   postalCode?: string;
+  customerLat?: number | null;
+  customerLng?: number | null;
   config?: ShippingConfigInput;
 }): ShippingQuote {
   const rawMode = params.config?.mode;
@@ -556,12 +585,34 @@ export function calculateShippingQuote(params: {
     };
   }
 
-  const { point, isEstimated } = resolveGeoPoint({
+  const hasValidCoords =
+    typeof params.customerLat === 'number' &&
+    typeof params.customerLng === 'number' &&
+    Number.isFinite(params.customerLat) &&
+    Number.isFinite(params.customerLng) &&
+    Math.abs(params.customerLat) <= 90 &&
+    Math.abs(params.customerLng) <= 180;
+
+  const resolved = resolveGeoPoint({
     shippingAddress: params.shippingAddress,
     city: params.city,
     province: params.province,
     postalCode: params.postalCode,
   });
+
+  const point: GeoPoint | null = hasValidCoords
+    ? {
+        lat: params.customerLat as number,
+        lng: params.customerLng as number,
+        zone: resolved.point?.zone ?? inferZoneFromCoords(params.customerLat as number, params.customerLng as number),
+        label:
+          [params.city, params.province].filter(Boolean).join(', ') ||
+          resolved.point?.label ||
+          'Pinned GPS Location',
+        roadFactor: resolved.point?.roadFactor ?? 1.18,
+      }
+    : resolved.point;
+  const isEstimated = hasValidCoords ? false : resolved.isEstimated;
 
   if (!point) {
     // Default starting estimate (Davao City base rate) until buyer enters location
@@ -583,7 +634,7 @@ export function calculateShippingQuote(params: {
 
   const rawKm = haversineKm(STORE_ORIGIN.lat, STORE_ORIGIN.lng, point.lat, point.lng);
   const adjustedKm = Math.max(
-    point.zone === 'davao_city' ? 5 : 25,
+    point.zone === 'davao_city' ? (hasValidCoords ? 1 : 5) : 25,
     Math.round(rawKm * (point.roadFactor ?? 1.15))
   );
 

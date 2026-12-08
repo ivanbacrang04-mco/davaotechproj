@@ -178,7 +178,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
         onClick={() => navigate('/shop')}
         className="inline-flex items-center gap-2 text-sm text-slate-400 hover:text-white transition-colors"
       >
-        <ArrowLeft className="w-4 h-4" />
+        <ArrowLeft className="w-3.5 h-3.5" />
         Back to Catalog
       </button>
 
@@ -219,12 +219,12 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               aria-label="Toggle photo zoom"
               className="absolute bottom-3 right-3 px-2.5 py-1.5 rounded-md bg-[#090B0F]/85 border border-white/15 text-xs text-slate-200 hover:text-white inline-flex items-center gap-1.5"
             >
-              <ZoomIn className="w-3.5 h-3.5 text-[#0088FF]" />
+              <ZoomIn className="w-3 h-3 text-[#0088FF]" />
               {zoomed ? 'Reset Zoom' : 'Inspect Zoom'}
             </button>
           </div>
           {product.images.length > 1 && (
-            <div className="flex gap-3 overflow-x-auto pb-1">
+            <div className="grid grid-cols-4 sm:flex sm:flex-wrap gap-2.5 pb-1">
               {product.images.map((img, idx) => (
                 <button
                   key={img.id}
@@ -232,7 +232,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     setSelectedImage(idx);
                     setZoomed(false);
                   }}
-                  className={`w-24 aspect-[4/3] rounded-lg overflow-hidden border shrink-0 ${
+                  className={`w-full sm:w-24 aspect-[4/3] rounded-lg overflow-hidden border shrink-0 ${
                     selectedImage === idx ? 'border-[#0088FF]' : 'border-white/10'
                   }`}
                 >
@@ -323,7 +323,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     aria-label="Decrease quantity"
                     className="p-2.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                   >
-                    <Minus className="w-4 h-4" />
+                    <Minus className="w-3.5 h-3.5" />
                   </button>
                   <span className="px-4 min-w-[2.5rem] text-center text-sm font-mono tabular-nums text-white">
                     {inStock ? qty : 0}
@@ -335,7 +335,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     aria-label="Increase quantity"
                     className="p-2.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                   >
-                    <Plus className="w-4 h-4" />
+                    <Plus className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
@@ -349,7 +349,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               )}
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-300">
-              <ShieldCheck className="w-4 h-4 text-[#0088FF] shrink-0" />
+              <ShieldCheck className="w-3.5 h-3.5 text-[#0088FF] shrink-0" />
               <span>{product.warranty_info}</span>
             </div>
           </div>
@@ -360,7 +360,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               disabled={!inStock}
               className="px-5 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-40 inline-flex items-center justify-center gap-2"
             >
-              <ShoppingCart className="w-4 h-4" />
+              <ShoppingCart className="w-3.5 h-3.5" />
               Add to Cart ({inStock ? qty : 0})
             </button>
             <button
@@ -377,7 +377,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
             <button
               onClick={() => toggleWishlist(product.id)}
               className={`px-4 py-2.5 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 ${
@@ -386,14 +386,14 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                   : 'border-white/15 text-slate-300 hover:text-white'
               }`}
             >
-              <Heart className="w-3.5 h-3.5" />
+              <Heart className="w-3 h-3" />
               {isSaved ? 'Saved to Wishlist' : 'Add to Wishlist'}
             </button>
             <button
               onClick={() => setAskModalOpen(true)}
               className="px-4 py-2.5 rounded-lg border border-white/15 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center justify-center gap-2"
             >
-              <MessageSquare className="w-3.5 h-3.5" />
+              <MessageSquare className="w-3 h-3" />
               Ask About This Product
             </button>
           </div>
@@ -403,19 +403,19 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             <p className="text-xs font-semibold text-white">Store Inspection & Buyer Guarantee</p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300">
               <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                 Hardware & Port Tested
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                 Thermal & Load Verified
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                 Serial-Tracked Receipt
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                 Pickup or Insured Pack
               </span>
             </div>
@@ -461,7 +461,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     {r.is_verified_purchase ? ' · Verified Purchase' : ''}
                   </span>
                   <span className="inline-flex items-center gap-1 text-amber-400">
-                    <Star className="w-3.5 h-3.5 fill-amber-400" />
+                    <Star className="w-3 h-3 fill-amber-400" />
                     {r.rating}.0
                   </span>
                 </div>
@@ -544,7 +544,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                 Ask About {product.sku}
               </h3>
               <button onClick={() => setAskModalOpen(false)} className="text-slate-400 hover:text-white">
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
             <form onSubmit={handleSubmitInquiry} className="space-y-3">
@@ -584,24 +584,24 @@ export function ProductDetailPage({ slug }: { slug: string }) {
         </div>
       )}
 
-      {/* Compact Sticky Mobile Buy Bar (<= 15% mobile viewport cap) */}
-      <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0E121A]/95 backdrop-blur-md border-t border-white/12 px-4 py-2.5 flex items-center justify-between gap-3">
+      {/* Compact Sticky Mobile Buy Bar */}
+      <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0E121A]/95 backdrop-blur-md border-t border-white/12 px-3 py-2 flex items-center justify-between gap-2">
         <div className="min-w-0">
           <p className="text-[11px] text-slate-400 truncate">{product.name}</p>
           <p className="font-mono text-sm font-bold tabular-nums text-white">
             {formatPHP(finalPrice * qty)}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <div className="inline-flex items-center border border-white/15 rounded-lg bg-[#0B0E14]">
             <button
               type="button"
               onClick={() => setQty((q) => Math.max(1, q - 1))}
               disabled={!inStock || qty <= 1}
               aria-label="Decrease quantity"
-              className="p-2 text-slate-300 hover:text-white disabled:opacity-35"
+              className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
             >
-              <Minus className="w-3.5 h-3.5" />
+              <Minus className="w-3 h-3" />
             </button>
             <span className="px-2 text-xs font-mono tabular-nums text-white">
               {inStock ? qty : 0}
@@ -611,11 +611,23 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               onClick={() => setQty((q) => Math.min(Math.max(1, product.stock_qty), q + 1))}
               disabled={!inStock || qty >= product.stock_qty}
               aria-label="Increase quantity"
-              className="p-2 text-slate-300 hover:text-white disabled:opacity-35"
+              className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3 h-3" />
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!inStock) return;
+              addToCart(product, qty, selectedVariantId);
+            }}
+            disabled={!inStock}
+            aria-label="Add to Cart"
+            className="p-2 rounded-lg border border-white/15 bg-[#12161E] text-white hover:bg-white/10 disabled:opacity-40"
+          >
+            <ShoppingCart className="w-3.5 h-3.5 text-[#0088FF]" />
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -625,7 +637,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               navigate('/checkout');
             }}
             disabled={!inStock}
-            className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 whitespace-nowrap"
+            className="px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 whitespace-nowrap"
           >
             Buy Now
           </button>

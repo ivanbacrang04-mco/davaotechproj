@@ -67,20 +67,20 @@ export function HomePage() {
 
   const parentGroups = [
     {
-      name: 'GAMING & OFFICE LAPTOPS',
-      label: 'Gaming & Office Laptops',
+      name: 'LAPTOPS',
+      label: 'Laptops',
       image: '/src/assets/images/gaming_peripheral_desk_1796350821776.jpg',
-      summary: 'Brand New & Pre-Owned Gaming Laptops, Business ThinkPads, MacBooks & Trade-In Units',
+      summary: 'Gaming Laptops, Office Laptops, Mall Pull-Out Units, Budget Laptops & MacBooks',
     },
     {
-      name: 'DESKTOP PCS & SYSTEMS',
-      label: 'Desktop PCs & Systems',
+      name: 'DESKTOP',
+      label: 'Desktop',
       image: '/src/assets/images/pc_chassis_airflow_1796350821547.jpg',
-      summary: 'Custom Gaming Desktops, Office Workstations, Mini PCs & All-in-One Units',
+      summary: 'Custom Gaming Desktops, Workstations, Mini PCs & All-in-One Units',
     },
     {
-      name: 'PARTS & UPGRADES',
-      label: 'Parts & Upgrades',
+      name: 'PARTS & OTHERS',
+      label: 'Parts & Others',
       image: '/src/assets/images/gpu_flagship_card_1796350820485.jpg',
       summary: 'Laptop & Desktop RAM, NVMe SSDs, Processors, Graphics Cards, PSUs & Cooling',
     },
@@ -107,13 +107,13 @@ export function HomePage() {
       <section className="py-10 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
         <div className="lg:col-span-5 flex flex-col justify-center space-y-6">
           <p className="text-xs font-medium tracking-wide text-[#0088FF]">
-            Gaming & Office Laptops · Desktops · PayMongo Checkout
+            Laptops · Desktop · Davao City Hub
           </p>
           <h1 className="font-display text-4xl sm:text-5xl font-bold text-white leading-[1.08] tracking-tight [text-wrap:balance]">
             Quality Hardware & Laptops at Bargain Value
           </h1>
           <p className="text-base text-slate-300 leading-relaxed max-w-xl">
-            Brand new and pre-owned laptops, desktops, components, and accessories with verified store warranties and GCash, Maya, Card, and QR Ph support.
+            Brand new and pre-owned laptops, desktops, components, and accessories with verified store warranties and GCash, BPI, Cash on Delivery, and Cash Payment support.
           </p>
           <div className="flex flex-wrap items-center gap-3 pt-2">
             <button
@@ -121,7 +121,7 @@ export function HomePage() {
               className="px-6 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
             >
               Shop Now
-              <ArrowRight className="w-4 h-4" />
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => navigate('/categories')}
@@ -166,7 +166,7 @@ export function HomePage() {
                         aria-label="Previous spotlight deal"
                         className="p-1.5 rounded-md bg-[#090B0F]/85 border border-white/15 text-slate-200 hover:text-white"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
@@ -176,7 +176,7 @@ export function HomePage() {
                         aria-label="Next spotlight deal"
                         className="p-1.5 rounded-md bg-[#090B0F]/85 border border-white/15 text-slate-200 hover:text-white"
                       >
-                        <ChevronRight className="w-4 h-4" />
+                        <ChevronRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
@@ -213,7 +213,7 @@ export function HomePage() {
                       }}
                       className="px-3.5 py-2 rounded-lg bg-[#12161E]/90 border border-white/20 text-xs font-medium text-white hover:border-[#0088FF] inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
-                      <Eye className="w-3.5 h-3.5 text-[#0088FF]" />
+                      <Eye className="w-3 h-3 text-[#0088FF]" />
                       Inspect
                     </button>
                     <button
@@ -261,28 +261,28 @@ export function HomePage() {
       {/* Value Pillars Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 py-6 border-y border-white/8">
         <div className="flex items-start gap-3 p-3">
-          <ShieldCheck className="w-5 h-5 text-[#0088FF] shrink-0 mt-0.5" />
+          <ShieldCheck className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
           <div>
             <p className="text-sm font-semibold text-white">Verified Local Warranty</p>
             <p className="text-xs text-slate-400 mt-0.5">Authorized store and distributor coverage</p>
           </div>
         </div>
         <div className="flex items-start gap-3 p-3">
-          <CheckCircle2 className="w-5 h-5 text-[#0088FF] shrink-0 mt-0.5" />
+          <CheckCircle2 className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
           <div>
             <p className="text-sm font-semibold text-white">Pick Up or Delivery</p>
             <p className="text-xs text-slate-400 mt-0.5">Choose store pickup or door-to-door shipping</p>
           </div>
         </div>
         <div className="flex items-start gap-3 p-3">
-          <CreditCard className="w-5 h-5 text-[#0088FF] shrink-0 mt-0.5" />
+          <CreditCard className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
           <div>
             <p className="text-sm font-semibold text-white">PayMongo Checkout</p>
             <p className="text-xs text-slate-400 mt-0.5">GCash, Maya, Credit/Debit Card, and QR Ph</p>
           </div>
         </div>
         <div className="flex items-start gap-3 p-3">
-          <Truck className="w-5 h-5 text-[#0088FF] shrink-0 mt-0.5" />
+          <Truck className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
           <div>
             <p className="text-sm font-semibold text-white">
               {settings.shipping_mode === 'flat' || settings.shipping_mode === 'distance'
@@ -336,7 +336,7 @@ export function HomePage() {
             </p>
           </div>
 
-          <div className="inline-flex items-center gap-1 p-1 bg-[#12161E] border border-white/10 rounded-lg self-start">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#12161E] border border-white/10 rounded-lg self-start max-w-full">
             {[
               { id: 'featured', label: 'Featured' },
               { id: 'bestseller', label: 'Best Sellers' },
@@ -346,7 +346,7 @@ export function HomePage() {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id as typeof activeTab)}
-                className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   activeTab === tab.id
                     ? 'bg-[#0088FF] text-white'
                     : 'text-slate-300 hover:text-white'
@@ -385,7 +385,7 @@ export function HomePage() {
             className="px-6 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:text-white hover:bg-white/5 inline-flex items-center gap-2"
           >
             View Full Hardware Catalog
-            <ArrowRight className="w-4 h-4" />
+            <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </section>
@@ -398,7 +398,7 @@ export function HomePage() {
               Browse by Department
             </h2>
             <p className="text-sm text-slate-400 mt-1">
-              Brand new, pre-owned, and trade-in laptops, desktop systems, upgrades, and accessories
+              Brand new, mall pull-out, pre-owned, and trade-in laptops, desktops, parts & others, and accessories
             </p>
           </div>
           <button
@@ -457,7 +457,7 @@ export function HomePage() {
                     className="text-xs font-semibold text-[#0088FF] hover:underline inline-flex items-center gap-1"
                   >
                     Shop {grp.label}
-                    <ArrowRight className="w-3.5 h-3.5" />
+                    <ArrowRight className="w-3 h-3" />
                   </button>
                 </div>
               </div>
