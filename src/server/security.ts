@@ -2,24 +2,28 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
+import { getBundledDataDir, getWritableDataDir } from './paths.ts';
 import type { RoleName } from '../shared/types.ts';
 
 let cachedFallbackSecret: string | null = null;
 
 function getFallbackSecret(): string {
   if (cachedFallbackSecret) return cachedFallbackSecret;
-  const secretPath = path.resolve(process.cwd(), 'data', '.auth_secret');
+  const bundledSecretPath = path.join(getBundledDataDir(), '.auth_secret');
+  const writableSecretPath = path.join(getWritableDataDir(), '.auth_secret');
   try {
-    if (fs.existsSync(secretPath)) {
-      const existing = fs.readFileSync(secretPath, 'utf8').trim();
-      if (existing.length >= 32) {
-        cachedFallbackSecret = existing;
-        return existing;
+    for (const candidate of [writableSecretPath, bundledSecretPath]) {
+      if (fs.existsSync(candidate)) {
+        const existing = fs.readFileSync(candidate, 'utf8').trim();
+        if (existing.length >= 32) {
+          cachedFallbackSecret = existing;
+          return existing;
+        }
       }
     }
-    fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+    fs.mkdirSync(path.dirname(writableSecretPath), { recursive: true });
     const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    fs.writeFileSync(writableSecretPath, generated, { mode: 0o600 });
     cachedFallbackSecret = generated;
     return generated;
   } catch {

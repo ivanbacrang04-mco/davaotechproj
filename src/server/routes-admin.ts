@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { db } from './db.ts';
+import { getUploadsRootDir } from './paths.ts';
 import { requireAuth } from './routes-auth.ts';
 import {
   hashPassword,
@@ -525,7 +526,7 @@ adminRouter.post('/upload-image', requirePermission('products.manage'), (req: Au
     });
   }
 
-  const uploadDir = path.resolve(process.cwd(), 'data/uploads/products');
+  const uploadDir = path.join(getUploadsRootDir(), 'products');
   fs.mkdirSync(uploadDir, { recursive: true });
   const fileName = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
   const resolvedPath = path.resolve(uploadDir, fileName);

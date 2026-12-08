@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { IS_VERCEL } from './paths.ts';
 
 export type LiveSyncTopic =
   | 'products'
@@ -24,6 +25,13 @@ export function registerSseClient(req: Request, res: Response): void {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+
+  if (IS_VERCEL) {
+    res.write('retry: 10000\n');
+    res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
+    res.end();
+    return;
+  }
 
   res.write('retry: 3000\n');
   res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
