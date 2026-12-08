@@ -27,15 +27,25 @@ export function HomePage() {
   useEffect(() => {
     setLoading(true);
     apiFetch<Product[]>('/api/products')
-      .then(setProducts)
+      .then((rows) => {
+        if (Array.isArray(rows)) setProducts(rows);
+      })
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
 
   useLiveSync(['products', 'inventory'], () => {
-    apiFetch<Product[]>('/api/products').then(setProducts).catch(() => {});
+    apiFetch<Product[]>('/api/products')
+      .then((rows) => {
+        if (Array.isArray(rows)) setProducts(rows);
+      })
+      .catch(() => {});
   });
 
-  const spotlightItems = products
+  const safeProducts = Array.isArray(products) ? products : [];
+  const safeCategories = Array.isArray(categories) ? categories : [];
+
+  const spotlightItems = safeProducts
     .filter((p) => p.status === 'Active' && p.stock_qty > 0)
     .sort((a, b) => {
       const aDeal = a.sale_price_centavos !== null ? 2 : a.is_featured ? 1 : 0;
@@ -56,7 +66,7 @@ export function HomePage() {
 
   const activeSpotlight = spotlightItems[spotlightIdx % Math.max(1, spotlightItems.length)];
 
-  const displayedProducts = products
+  const displayedProducts = safeProducts
     .filter((p) => {
       if (activeTab === 'featured') return p.is_featured === 1;
       if (activeTab === 'bestseller') return p.is_bestseller === 1;
@@ -411,7 +421,7 @@ export function HomePage() {
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
           {parentGroups.map((grp) => {
-            const subcats = categories.filter((c) => c.parent_group === grp.name);
+            const subcats = safeCategories.filter((c) => c.parent_group === grp.name);
             return (
               <div
                 key={grp.name}

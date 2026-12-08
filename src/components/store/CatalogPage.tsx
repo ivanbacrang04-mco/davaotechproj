@@ -106,7 +106,9 @@ export function CatalogPage() {
     if (sort) qs.set('sort', sort);
 
     apiFetch<Product[]>(`/api/products?${qs.toString()}`)
-      .then(setProducts)
+      .then((rows) => {
+        if (Array.isArray(rows)) setProducts(rows);
+      })
       .catch(() => {})
       .finally(() => {
         if (!silent) setLoading(false);

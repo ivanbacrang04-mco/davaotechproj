@@ -48,15 +48,21 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   const res = await fetch(url, { ...options, headers });
   const text = await res.text();
   let data: unknown = {};
+  let jsonParseFailed = false;
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
+    jsonParseFailed = true;
     data = { error: text || 'Unexpected server response' };
   }
 
-  if (!res.ok) {
+  if (!res.ok || jsonParseFailed) {
     const errObj = data as { error?: string; quotaExceeded?: boolean };
-    const err = new Error(errObj.error || `Request failed (${res.status})`) as Error & {
+    const message =
+      jsonParseFailed && res.ok
+        ? 'Unexpected server response'
+        : errObj.error || `Request failed (${res.status})`;
+    const err = new Error(message) as Error & {
       status?: number;
       quotaExceeded?: boolean;
     };

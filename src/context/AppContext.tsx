@@ -179,7 +179,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshCategories = useCallback(async () => {
     try {
       const cats = await apiFetch<CategoryItem[]>('/api/categories');
-      setCategories(cats);
+      if (Array.isArray(cats)) setCategories(cats);
     } catch {
       // ignore transient error
     }
@@ -188,13 +188,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshStorefrontMetadata = useCallback(() => {
     refreshSettings();
     void refreshCategories();
-    apiFetch<BrandItem[]>('/api/brands').then(setBrands).catch(() => {});
+    apiFetch<BrandItem[]>('/api/brands')
+      .then((rows) => {
+        if (Array.isArray(rows)) setBrands(rows);
+      })
+      .catch(() => {});
   }, [refreshSettings, refreshCategories]);
 
   const syncLiveCartAndQuickView = useCallback(async () => {
     if (cartLenRef.current === 0 && !quickViewIdRef.current) return;
     try {
       const allProducts = await apiFetch<Product[]>('/api/products');
+      if (!Array.isArray(allProducts)) return;
       const byId = new Map(allProducts.map((p) => [p.id, p]));
       if (quickViewIdRef.current) {
         const updatedQv = byId.get(quickViewIdRef.current);
@@ -244,8 +249,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         refreshSettings();
       }
       if (evData.topics.includes('products')) {
-        apiFetch<CategoryItem[]>('/api/categories').then(setCategories).catch(() => {});
-        apiFetch<BrandItem[]>('/api/brands').then(setBrands).catch(() => {});
+        apiFetch<CategoryItem[]>('/api/categories')
+          .then((rows) => {
+            if (Array.isArray(rows)) setCategories(rows);
+          })
+          .catch(() => {});
+        apiFetch<BrandItem[]>('/api/brands')
+          .then((rows) => {
+            if (Array.isArray(rows)) setBrands(rows);
+          })
+          .catch(() => {});
       }
       if (evData.topics.includes('products') || evData.topics.includes('inventory')) {
         void syncLiveCartAndQuickView();
