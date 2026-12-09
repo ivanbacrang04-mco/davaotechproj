@@ -728,7 +728,7 @@ export function QuickViewModal() {
     quickViewProduct,
     setQuickViewProduct,
     addToCart,
-    setCartOpen,
+    buyNow,
     navigate,
   } = useApp();
 
@@ -934,10 +934,8 @@ export function QuickViewModal() {
                   type="button"
                   onClick={() => {
                     if (!inStock) return;
-                    addToCart(product, qty, selectedVariantId);
-                    setCartOpen(false);
                     setQuickViewProduct(null);
-                    navigate('/checkout');
+                    buyNow(product, qty, selectedVariantId);
                   }}
                   disabled={!inStock}
                   className="px-4 py-2.5 rounded-lg bg-white text-slate-950 text-xs font-semibold hover:bg-slate-200 disabled:opacity-40"

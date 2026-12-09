@@ -65,11 +65,18 @@ export function AdminDashboard() {
   const [globalSearch, setGlobalSearch] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
+  const [selectedNotifIds, setSelectedNotifIds] = useState<number[]>([]);
+  const [deletingNotifs, setDeletingNotifs] = useState(false);
 
   const loadNotifications = () => {
     if (!user || user.role === 'Customer') return;
     apiFetch<Record<string, unknown>[]>('/api/notifications?audience=admin')
-      .then(setNotifications)
+      .then((list) => {
+        if (!Array.isArray(list)) return;
+        setNotifications(list);
+        const validIds = new Set(list.map((n) => Number(n.id)));
+        setSelectedNotifIds((prev) => prev.filter((id) => validIds.has(id)));
+      })
       .catch(() => {});
   };
 
@@ -145,6 +152,71 @@ export function AdminDashboard() {
 
   const allowedNav = navItems.filter((n) => hasPerm(n.perm));
   const unreadCount = notifications.filter((n) => Number(n.is_read) === 0).length;
+  const allNotifsSelected =
+    notifications.length > 0 &&
+    notifications.every((n) => selectedNotifIds.includes(Number(n.id)));
+
+  const toggleNotifSelection = (id: number) => {
+    setSelectedNotifIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectAllNotifs = () => {
+    if (allNotifsSelected) {
+      setSelectedNotifIds([]);
+    } else {
+      setSelectedNotifIds(
+        notifications.map((n) => Number(n.id)).filter((id) => Number.isFinite(id) && id > 0)
+      );
+    }
+  };
+
+  const handleDeleteSingleNotif = async (id: number) => {
+    if (deletingNotifs) return;
+    setDeletingNotifs(true);
+    try {
+      await apiFetch(`/api/notifications/${id}?audience=admin`, { method: 'DELETE' });
+      setNotifications((prev) => prev.filter((n) => Number(n.id) !== id));
+      setSelectedNotifIds((prev) => prev.filter((item) => item !== id));
+      notify('Notification deleted.', 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete notification.', 'error');
+    } finally {
+      setDeletingNotifs(false);
+    }
+  };
+
+  const handleDeleteSelectedNotifs = async () => {
+    if (deletingNotifs || selectedNotifIds.length === 0) return;
+    setDeletingNotifs(true);
+    try {
+      await apiFetch('/api/notifications/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          audience: 'admin',
+          ids: selectedNotifIds,
+          deleteAll: allNotifsSelected,
+        }),
+      });
+      if (allNotifsSelected) {
+        setNotifications([]);
+      } else {
+        const removed = new Set(selectedNotifIds);
+        setNotifications((prev) => prev.filter((n) => !removed.has(Number(n.id))));
+      }
+      const deletedCount = selectedNotifIds.length;
+      setSelectedNotifIds([]);
+      notify(
+        deletedCount === 1 ? 'Notification deleted.' : `Deleted ${deletedCount} notifications.`,
+        'info'
+      );
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete notifications.', 'error');
+    } finally {
+      setDeletingNotifs(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex overflow-x-clip">
@@ -265,32 +337,105 @@ export function AdminDashboard() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 mt-2 w-[calc(100vw-2rem)] sm:w-80 max-w-80 bg-[#0F131C] border border-white/15 rounded-xl shadow-xl p-4 z-50 space-y-2 max-h-96 overflow-y-auto">
-                  <div className="flex items-center justify-between pb-2 border-b border-white/10">
-                    <span className="text-xs font-semibold text-white">Admin Alerts</span>
-                    <button
-                      onClick={async () => {
-                        await apiFetch('/api/notifications/read-all', {
-                          method: 'POST',
-                          body: JSON.stringify({ audience: 'admin' }),
-                        });
-                        const list = await apiFetch<Record<string, unknown>[]>('/api/notifications?audience=admin');
-                        setNotifications(list);
-                      }}
-                      className="text-[11px] text-[#0088FF] hover:underline"
-                    >
-                      Mark read
-                    </button>
+                <div className="fixed left-4 right-4 top-16 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-[#0F131C] border border-white/15 rounded-xl shadow-2xl p-3.5 sm:p-4 z-50 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                      {notifications.length > 0 && (
+                        <input
+                          type="checkbox"
+                          checked={allNotifsSelected}
+                          onChange={toggleSelectAllNotifs}
+                          aria-label="Select all notifications"
+                          className="rounded border-white/30 bg-[#07090E] text-[#0088FF] focus:ring-0"
+                        />
+                      )}
+                      <span className="text-xs font-semibold text-white">
+                        Admin Alerts
+                        {notifications.length > 0 && (
+                          <span className="text-slate-400 font-normal ml-1">
+                            ({notifications.length})
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {selectedNotifIds.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={deletingNotifs}
+                          onClick={handleDeleteSelectedNotifs}
+                          className="px-2 py-1 rounded border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          {allNotifsSelected
+                            ? 'Delete All'
+                            : `Delete (${selectedNotifIds.length})`}
+                        </button>
+                      )}
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch('/api/notifications/read-all', {
+                              method: 'POST',
+                              body: JSON.stringify({ audience: 'admin' }),
+                            });
+                            loadNotifications();
+                          }}
+                          className="text-[11px] text-[#0088FF] hover:underline"
+                        >
+                          Mark read
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {notifications.length === 0 ? (
-                    <p className="text-xs text-slate-400 py-2">No alerts.</p>
+                    <p className="text-xs text-slate-400 py-3 text-center">No alerts.</p>
                   ) : (
-                    notifications.slice(0, 12).map((n) => (
-                      <div key={String(n.id)} className="text-xs border-b border-white/8 pb-2">
-                        <p className="font-medium text-white">{String(n.title)}</p>
-                        <p className="text-slate-400 mt-0.5">{String(n.message)}</p>
-                      </div>
-                    ))
+                    <div className="max-h-80 overflow-y-auto space-y-1.5 pr-0.5">
+                      {notifications.map((n) => {
+                        const nid = Number(n.id);
+                        const isSelected = selectedNotifIds.includes(nid);
+                        const isUnread = Number(n.is_read) === 0;
+                        return (
+                          <div
+                            key={String(n.id)}
+                            className={`flex items-start gap-2.5 p-2 rounded-lg border text-xs transition-colors ${
+                              isSelected
+                                ? 'bg-[#0088FF]/10 border-[#0088FF]/35'
+                                : 'bg-[#07090E]/60 border-white/8 hover:border-white/15'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleNotifSelection(nid)}
+                              aria-label={`Select notification ${String(n.title)}`}
+                              className="mt-0.5 rounded border-white/30 bg-[#07090E] text-[#0088FF] focus:ring-0 shrink-0"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <p className="font-medium text-white flex items-center gap-1.5">
+                                {isUnread && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#0088FF] shrink-0" />
+                                )}
+                                <span className="truncate">{String(n.title)}</span>
+                              </p>
+                              <p className="text-slate-400 mt-0.5 break-words">{String(n.message)}</p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={deletingNotifs}
+                              onClick={() => handleDeleteSingleNotif(nid)}
+                              title="Delete notification"
+                              aria-label={`Delete ${String(n.title)}`}
+                              className="p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-500/10 shrink-0 disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}

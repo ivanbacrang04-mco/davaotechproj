@@ -15,7 +15,7 @@ export function ProductCard({
   const {
     navigate,
     addToCart,
-    setCartOpen,
+    buyNow,
     wishlistIds,
     toggleWishlist,
     compareList,
@@ -226,9 +226,7 @@ export function ProductCard({
             <button
               onClick={() => {
                 if (!inStock) return;
-                addToCart(product, qty);
-                setCartOpen(false);
-                navigate('/checkout');
+                buyNow(product, qty);
               }}
               disabled={!inStock}
               className="px-3 py-2 rounded-lg border border-white/15 text-slate-200 text-xs font-medium hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"

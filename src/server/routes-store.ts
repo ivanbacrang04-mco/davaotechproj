@@ -1551,6 +1551,72 @@ storeRouter.post('/notifications/read-all', requireAuth, (req: AuthedRequest, re
   res.json({ ok: true });
 });
 
+storeRouter.post('/notifications/delete', requireAuth, (req: AuthedRequest, res) => {
+  const requestedAdmin = req.body?.audience === 'admin';
+  if (requestedAdmin && req.authUser!.role === 'Customer') {
+    return res.status(403).json({ error: 'Not authorized to delete admin notifications.' });
+  }
+  const audience = requestedAdmin && req.authUser!.role !== 'Customer' ? 'admin' : 'customer';
+  const deleteAll = req.body?.deleteAll === true;
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = Array.from(
+    new Set(
+      rawIds
+        .map((v: unknown) => Number(v))
+        .filter((n: number) => Number.isInteger(n) && n > 0)
+    )
+  ) as number[];
+
+  let deleted = 0;
+  if (deleteAll) {
+    const info =
+      audience === 'admin'
+        ? db.prepare("DELETE FROM notifications WHERE target_audience = 'admin'").run()
+        : db
+            .prepare("DELETE FROM notifications WHERE target_audience = 'customer' AND user_id = ?")
+            .run(req.authUser!.id);
+    deleted = info.changes;
+  } else if (ids.length > 0) {
+    const placeholders = ids.map(() => '?').join(',');
+    const info =
+      audience === 'admin'
+        ? db
+            .prepare(`DELETE FROM notifications WHERE target_audience = 'admin' AND id IN (${placeholders})`)
+            .run(...ids)
+        : db
+            .prepare(
+              `DELETE FROM notifications WHERE target_audience = 'customer' AND user_id = ? AND id IN (${placeholders})`
+            )
+            .run(req.authUser!.id, ...ids);
+    deleted = info.changes;
+  }
+
+  res.json({ ok: true, deleted });
+});
+
+storeRouter.delete('/notifications/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid notification ID.' });
+  }
+  const requestedAdmin = req.query.audience === 'admin';
+  if (requestedAdmin && req.authUser!.role === 'Customer') {
+    return res.status(403).json({ error: 'Not authorized to delete admin notifications.' });
+  }
+  const audience = requestedAdmin && req.authUser!.role !== 'Customer' ? 'admin' : 'customer';
+  const info =
+    audience === 'admin'
+      ? db.prepare("DELETE FROM notifications WHERE id = ? AND target_audience = 'admin'").run(id)
+      : db
+          .prepare("DELETE FROM notifications WHERE id = ? AND target_audience = 'customer' AND user_id = ?")
+          .run(id, req.authUser!.id);
+
+  if (info.changes === 0) {
+    return res.status(404).json({ error: 'Notification not found.' });
+  }
+  res.json({ ok: true, deleted: info.changes });
+});
+
 // Web Push Notification Endpoints
 storeRouter.get('/push/vapid-public-key', (_req, res) => {
   try {

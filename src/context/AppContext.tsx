@@ -57,6 +57,7 @@ interface AppContextValue {
   cartOpen: boolean;
   setCartOpen: (open: boolean) => void;
   addToCart: (product: Product, qty?: number, variantId?: number | null) => void;
+  buyNow: (product: Product, qty?: number, variantId?: number | null) => void;
   updateCartQty: (productId: number, variantId: number | null, qty: number) => void;
   removeFromCart: (productId: number, variantId: number | null) => void;
   clearCart: () => void;
@@ -428,6 +429,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [notify]
   );
 
+  const buyNow = useCallback(
+    (product: Product, qty = 1, variantId: number | null = null) => {
+      if (product.stock_qty <= 0 || product.status !== 'Active') {
+        notify('This component is currently out of stock.', 'error');
+        return;
+      }
+      const chosenVariant = variantId ? product.variants.find((v) => v.id === variantId) : undefined;
+      const basePrice = product.sale_price_centavos ?? product.price_centavos;
+      const unitPrice = basePrice + (chosenVariant?.price_delta_centavos || 0);
+      const sku = chosenVariant ? `${product.sku}-${chosenVariant.sku_suffix}` : product.sku;
+      const imageUrl = product.images[0]?.image_url || '';
+      const targetQty = Math.min(product.stock_qty, Math.max(1, qty));
+
+      setCart((prev) => {
+        const idx = prev.findIndex((i) => i.product_id === product.id && i.variant_id === variantId);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = {
+            ...updated[idx],
+            quantity: targetQty,
+            stock_qty: product.stock_qty,
+            unit_price_centavos: unitPrice,
+            product_name: chosenVariant ? `${product.name} (${chosenVariant.variant_name})` : product.name,
+            image_url: imageUrl,
+            category_name: product.category_name,
+          };
+          return updated;
+        }
+        return [
+          ...prev,
+          {
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            product_id: product.id,
+            variant_id: variantId,
+            variant_name: chosenVariant?.variant_name,
+            quantity: targetQty,
+            product_name: chosenVariant ? `${product.name} (${chosenVariant.variant_name})` : product.name,
+            sku,
+            unit_price_centavos: unitPrice,
+            stock_qty: product.stock_qty,
+            image_url: imageUrl,
+            category_name: product.category_name,
+          },
+        ];
+      });
+      setCartOpen(false);
+      navigate('/checkout');
+    },
+    [notify, navigate]
+  );
+
   const updateCartQty = useCallback((productId: number, variantId: number | null, qty: number) => {
     setCart((prev) =>
       prev
@@ -536,6 +588,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         cartOpen,
         setCartOpen,
         addToCart,
+        buyNow,
         updateCartQty,
         removeFromCart,
         clearCart,

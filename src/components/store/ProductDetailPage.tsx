@@ -32,7 +32,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
   const {
     navigate,
     addToCart,
-    setCartOpen,
+    buyNow,
     wishlistIds,
     toggleWishlist,
     user,
@@ -366,9 +366,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             <button
               onClick={() => {
                 if (!inStock) return;
-                addToCart(product, qty, selectedVariantId);
-                setCartOpen(false);
-                navigate('/checkout');
+                buyNow(product, qty, selectedVariantId);
               }}
               disabled={!inStock}
               className="px-5 py-3 rounded-lg bg-white text-slate-950 text-sm font-semibold hover:bg-slate-200 disabled:opacity-40"
@@ -632,9 +630,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             type="button"
             onClick={() => {
               if (!inStock) return;
-              addToCart(product, qty, selectedVariantId);
-              setCartOpen(false);
-              navigate('/checkout');
+              buyNow(product, qty, selectedVariantId);
             }}
             disabled={!inStock}
             className="px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 whitespace-nowrap"

@@ -16,7 +16,7 @@ import { ProductCard } from './ProductCard.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function HomePage() {
-  const { navigate, categories, settings, addToCart, setCartOpen, setQuickViewProduct, recordProductView } =
+  const { navigate, categories, settings, buyNow, setQuickViewProduct, recordProductView } =
     useApp();
   const [products, setProducts] = useState<Product[]>([]);
   const [activeTab, setActiveTab] = useState<'featured' | 'bestseller' | 'new' | 'sale'>('featured');
@@ -229,9 +229,7 @@ export function HomePage() {
                     <button
                       type="button"
                       onClick={() => {
-                        addToCart(activeSpotlight, 1);
-                        setCartOpen(false);
-                        navigate('/checkout');
+                        buyNow(activeSpotlight, 1);
                       }}
                       className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] whitespace-nowrap"
                     >
