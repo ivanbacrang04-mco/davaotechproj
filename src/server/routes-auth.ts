@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { db } from './db.ts';
+import { IS_VERCEL } from './paths.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -8,6 +9,7 @@ import {
   sanitizeText,
   requireCustomerOrStaff,
   type AuthedRequest,
+  type TokenPayload,
 } from './security.ts';
 import type { RoleName } from '../shared/types.ts';
 
@@ -42,13 +44,31 @@ function maskEmail(email: string): string {
   return `${visible}@${domain}`;
 }
 
-export function resolveUserById(uid: number) {
+export function resolveUserById(uid: number, fallbackPayload?: TokenPayload) {
   const user = db
     .prepare("SELECT id, email, username, full_name, phone, email_verified, status FROM users WHERE id = ?")
     .get(uid) as
     | { id: number; email: string; username: string | null; full_name: string; phone: string; email_verified: number; status: string }
     | undefined;
-  if (!user || user.status !== 'active') return null;
+  if (!user) {
+    if (IS_VERCEL && fallbackPayload && fallbackPayload.uid === uid && fallbackPayload.role) {
+      const permRows = db
+        .prepare('SELECT permission FROM role_permissions WHERE role = ?')
+        .all(fallbackPayload.role) as { permission: string }[];
+      return {
+        id: uid,
+        email: fallbackPayload.email,
+        username: fallbackPayload.username || '',
+        fullName: fallbackPayload.fullName || fallbackPayload.email,
+        phone: fallbackPayload.phone || '',
+        emailVerified: fallbackPayload.emailVerified ?? true,
+        role: fallbackPayload.role,
+        permissions: permRows.map((r) => r.permission),
+      };
+    }
+    return null;
+  }
+  if (user.status !== 'active') return null;
 
   const roleRow = db
     .prepare("SELECT role FROM user_roles WHERE user_id = ? ORDER BY id DESC LIMIT 1")
@@ -70,6 +90,18 @@ export function resolveUserById(uid: number) {
     role,
     permissions,
   };
+}
+
+function buildAuthTokenForUser(user: NonNullable<ReturnType<typeof resolveUserById>>): string {
+  return signAuthToken({
+    uid: user.id,
+    email: user.email,
+    username: user.username,
+    fullName: user.fullName,
+    phone: user.phone,
+    emailVerified: user.emailVerified,
+    role: user.role,
+  });
 }
 
 export const requireAuth = requireCustomerOrStaff(resolveUserById);
@@ -153,7 +185,7 @@ authRouter.post('/admin/bootstrap', (req, res) => {
   try {
     const uid = tx();
     const user = resolveUserById(uid)!;
-    const token = signAuthToken({ uid: user.id, email: user.email, role: user.role });
+    const token = buildAuthTokenForUser(user);
     res.status(201).json({ token, user });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '';
@@ -240,7 +272,7 @@ authRouter.post('/register', (req, res) => {
   })();
 
   const user = resolveUserById(uid)!;
-  const token = signAuthToken({ uid: user.id, email: user.email, role: user.role });
+  const token = buildAuthTokenForUser(user);
   res.status(201).json({
     token,
     user,
@@ -303,7 +335,7 @@ authRouter.post('/staff/register', (req, res) => {
   })();
 
   const user = resolveUserById(uid)!;
-  const token = signAuthToken({ uid: user.id, email: user.email, role: user.role });
+  const token = buildAuthTokenForUser(user);
   res.status(201).json({ token, user });
 });
 
@@ -377,7 +409,7 @@ authRouter.post('/login', (req, res) => {
 
     const resolved = resolveUserById(targetAdminId);
     if (resolved && resolved.role !== 'Customer') {
-      const token = signAuthToken({ uid: resolved.id, email: resolved.email, role: resolved.role });
+      const token = buildAuthTokenForUser(resolved);
       return res.json({ token, user: resolved });
     }
   }
@@ -424,7 +456,7 @@ authRouter.post('/login', (req, res) => {
     }
   }
 
-  const token = signAuthToken({ uid: user.id, email: user.email, role: user.role });
+  const token = buildAuthTokenForUser(user);
 
   if (portal === 'admin' || portal === 'staff') {
     db.prepare(
@@ -443,7 +475,7 @@ authRouter.post('/login', (req, res) => {
 });
 
 authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
-  const user = resolveUserById(req.authUser!.id);
+  const user = resolveUserById(req.authUser!.id) || req.authUser!;
   const profile = db
     .prepare('SELECT preferred_payment_method, newsletter_opt_in, loyalty_points, privacy_consent_at FROM customer_profiles WHERE user_id = ?')
     .get(req.authUser!.id);

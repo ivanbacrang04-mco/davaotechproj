@@ -1,12 +1,40 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { IS_VERCEL, getBundledDataDir, getWritableDataDir } from './paths.ts';
 
-const dbPath = path.resolve(process.cwd(), process.env.DB_PATH || './data/circuit_enthusiast.db');
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+function resolveDatabasePath(): string {
+  if (process.env.DB_PATH?.trim()) {
+    const customPath = path.resolve(process.cwd(), process.env.DB_PATH.trim());
+    fs.mkdirSync(path.dirname(customPath), { recursive: true });
+    return customPath;
+  }
+
+  if (IS_VERCEL) {
+    const writableDbPath = path.join(getWritableDataDir(), 'circuit_enthusiast.db');
+    if (!fs.existsSync(writableDbPath)) {
+      const bundledDbPath = path.join(getBundledDataDir(), 'circuit_enthusiast.db');
+      if (fs.existsSync(bundledDbPath)) {
+        fs.copyFileSync(bundledDbPath, writableDbPath);
+        for (const suffix of ['-wal', '-shm']) {
+          if (fs.existsSync(bundledDbPath + suffix)) {
+            fs.copyFileSync(bundledDbPath + suffix, writableDbPath + suffix);
+          }
+        }
+      }
+    }
+    return writableDbPath;
+  }
+
+  const localDbPath = path.join(getWritableDataDir(), 'circuit_enthusiast.db');
+  fs.mkdirSync(path.dirname(localDbPath), { recursive: true });
+  return localDbPath;
+}
+
+const dbPath = resolveDatabasePath();
 
 export const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
+db.pragma(IS_VERCEL ? 'journal_mode = DELETE' : 'journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
 export function initializeDatabase(): void {

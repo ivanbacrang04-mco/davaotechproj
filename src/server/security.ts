@@ -2,28 +2,54 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
+import { IS_VERCEL, getBundledDataDir, getWritableDataDir } from './paths.ts';
 import type { RoleName } from '../shared/types.ts';
 
 let cachedFallbackSecret: string | null = null;
 
+function deriveVercelFallbackSecret(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const raw = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : 'dtb-vercel-default';
+    return crypto
+      .createHash('sha256')
+      .update(`dtb-auth-token-secret:${raw}`)
+      .digest('hex');
+  } catch {
+    return crypto
+      .createHash('sha256')
+      .update('dtb-auth-token-secret:fallback')
+      .digest('hex');
+  }
+}
+
 function getFallbackSecret(): string {
   if (cachedFallbackSecret) return cachedFallbackSecret;
-  const secretPath = path.resolve(process.cwd(), 'data', '.auth_secret');
+  const bundledSecretPath = path.join(getBundledDataDir(), '.auth_secret');
+  const writableSecretPath = path.join(getWritableDataDir(), '.auth_secret');
   try {
-    if (fs.existsSync(secretPath)) {
-      const existing = fs.readFileSync(secretPath, 'utf8').trim();
-      if (existing.length >= 32) {
-        cachedFallbackSecret = existing;
-        return existing;
+    for (const candidate of [writableSecretPath, bundledSecretPath]) {
+      if (fs.existsSync(candidate)) {
+        const existing = fs.readFileSync(candidate, 'utf8').trim();
+        if (existing.length >= 32) {
+          cachedFallbackSecret = existing;
+          return existing;
+        }
       }
     }
-    fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+    if (IS_VERCEL) {
+      cachedFallbackSecret = deriveVercelFallbackSecret();
+      return cachedFallbackSecret;
+    }
+    fs.mkdirSync(path.dirname(writableSecretPath), { recursive: true });
     const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    fs.writeFileSync(writableSecretPath, generated, { mode: 0o600 });
     cachedFallbackSecret = generated;
     return generated;
   } catch {
-    cachedFallbackSecret = crypto.randomBytes(32).toString('hex');
+    cachedFallbackSecret = IS_VERCEL
+      ? deriveVercelFallbackSecret()
+      : crypto.randomBytes(32).toString('hex');
     return cachedFallbackSecret;
   }
 }
@@ -51,6 +77,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export interface TokenPayload {
   uid: number;
   email: string;
+  username?: string;
+  fullName?: string;
+  phone?: string;
+  emailVerified?: boolean;
   role: RoleName;
   exp: number;
 }
@@ -152,7 +182,10 @@ export interface AuthedRequest extends Request {
   authUser?: {
     id: number;
     email: string;
+    username?: string;
     fullName: string;
+    phone?: string;
+    emailVerified?: boolean;
     role: RoleName;
     permissions: string[];
   };
@@ -165,7 +198,7 @@ export function extractBearerToken(req: Request): string | null {
 }
 
 export function requireCustomerOrStaff(
-  resolveUser: (uid: number) => AuthedRequest['authUser'] | null
+  resolveUser: (uid: number, fallbackPayload?: TokenPayload) => AuthedRequest['authUser'] | null
 ) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
     const token = extractBearerToken(req);
@@ -176,7 +209,7 @@ export function requireCustomerOrStaff(
     if (!payload) {
       return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     }
-    const user = resolveUser(payload.uid);
+    const user = resolveUser(payload.uid, payload);
     if (!user) {
       return res.status(401).json({ error: 'Account unavailable or suspended.' });
     }
