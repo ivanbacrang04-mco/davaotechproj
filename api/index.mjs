@@ -3655,10 +3655,13 @@ import fs4 from "node:fs";
 import path4 from "node:path";
 import { Router as Router3 } from "express";
 function resolveSafeImageUrl(raw, fallback = "") {
-  const val = sanitizeText(raw, 500);
+  const val = sanitizeText(raw, 15e5);
   if (!val) return fallback;
   if (val.startsWith("/src/assets/images/") || val.startsWith("/uploads/products/")) {
     return val;
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(val)) {
+    return val.replace(/\s+/g, "");
   }
   if (isValidHttpUrl(val)) {
     return val;
@@ -4039,19 +4042,26 @@ adminRouter.post("/upload-image", requirePermission("products.manage"), (req, re
       error: "Image file size must be under 5 MB."
     });
   }
-  const uploadDir = path4.join(getUploadsRootDir(), "products");
-  fs4.mkdirSync(uploadDir, { recursive: true });
+  const inlineDataUrl = `data:${mimeType};base64,${cleanedBase64}`;
   const fileName = `${crypto5.randomBytes(12).toString("hex")}.${ext}`;
-  const resolvedPath = path4.resolve(uploadDir, fileName);
-  if (!resolvedPath.startsWith(uploadDir + path4.sep)) {
-    return res.status(400).json({ error: "Invalid upload destination." });
+  if (!IS_VERCEL) {
+    const uploadDir = path4.join(getUploadsRootDir(), "products");
+    fs4.mkdirSync(uploadDir, { recursive: true });
+    const resolvedPath = path4.resolve(uploadDir, fileName);
+    if (!resolvedPath.startsWith(uploadDir + path4.sep)) {
+      return res.status(400).json({ error: "Invalid upload destination." });
+    }
+    fs4.writeFileSync(resolvedPath, buffer);
+    db.prepare(
+      "INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)"
+    ).run(fileName, mimeType, buffer);
   }
-  fs4.writeFileSync(resolvedPath, buffer);
-  db.prepare(
-    "INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)"
-  ).run(fileName, mimeType, buffer);
-  const imageUrl = `/uploads/products/${fileName}`;
-  logAudit(req, "UPLOAD_PRODUCT_IMAGE", "product_images", fileName, { bytes: buffer.length });
+  const useInline = IS_VERCEL || buffer.length <= 400 * 1024;
+  const imageUrl = useInline ? inlineDataUrl : `/uploads/products/${fileName}`;
+  logAudit(req, "UPLOAD_PRODUCT_IMAGE", "product_images", fileName, {
+    bytes: buffer.length,
+    inline: useInline
+  });
   res.status(201).json({ imageUrl });
 });
 adminRouter.delete("/products/:id", requirePermission("products.manage"), (req, res) => {
@@ -5035,7 +5045,8 @@ adminRouter.put("/settings", requirePermission("settings.manage"), (req, res) =>
   db.transaction(() => {
     for (const k of allowedKeys) {
       if (payload[k] !== void 0) {
-        stmt.run(k, sanitizeText(String(payload[k]), 500), req.authUser.id);
+        const maxLen = k === "gcash_qr_url" || k === "bpi_qr_url" ? 15e5 : 500;
+        stmt.run(k, sanitizeText(String(payload[k]), maxLen), req.authUser.id);
       }
     }
   })();
@@ -5608,6 +5619,14 @@ function createApiApp() {
       frameguard: false
     })
   );
+  app2.use((req, _res, next) => {
+    const uploadSubpath = req.query.__upload;
+    if (typeof uploadSubpath === "string" && uploadSubpath.length > 0) {
+      const clean = uploadSubpath.replace(/^\/+/, "");
+      req.url = `/uploads/${clean}`;
+    }
+    next();
+  });
   app2.use("/uploads", express.static(writableUploadsRoot));
   if (bundledUploadsRoot !== writableUploadsRoot && fs5.existsSync(bundledUploadsRoot)) {
     app2.use("/uploads", express.static(bundledUploadsRoot));

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { db } from './db.ts';
-import { getUploadsRootDir } from './paths.ts';
+import { IS_VERCEL, getUploadsRootDir } from './paths.ts';
 import { requireAuth } from './routes-auth.ts';
 import {
   hashPassword,
@@ -24,10 +24,13 @@ import { emitLiveSync } from './realtime.ts';
 import type { OrderStatus } from '../shared/types.ts';
 
 function resolveSafeImageUrl(raw: unknown, fallback = ''): string {
-  const val = sanitizeText(raw, 500);
+  const val = sanitizeText(raw, 1_500_000);
   if (!val) return fallback;
   if (val.startsWith('/src/assets/images/') || val.startsWith('/uploads/products/')) {
     return val;
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(val)) {
+    return val.replace(/\s+/g, '');
   }
   if (isValidHttpUrl(val)) {
     return val;
@@ -527,22 +530,32 @@ adminRouter.post('/upload-image', requirePermission('products.manage'), (req: Au
     });
   }
 
-  const uploadDir = path.join(getUploadsRootDir(), 'products');
-  fs.mkdirSync(uploadDir, { recursive: true });
+  const inlineDataUrl = `data:${mimeType};base64,${cleanedBase64}`;
   const fileName = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
-  const resolvedPath = path.resolve(uploadDir, fileName);
 
-  if (!resolvedPath.startsWith(uploadDir + path.sep)) {
-    return res.status(400).json({ error: 'Invalid upload destination.' });
+  if (!IS_VERCEL) {
+    const uploadDir = path.join(getUploadsRootDir(), 'products');
+    fs.mkdirSync(uploadDir, { recursive: true });
+    const resolvedPath = path.resolve(uploadDir, fileName);
+
+    if (!resolvedPath.startsWith(uploadDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid upload destination.' });
+    }
+
+    fs.writeFileSync(resolvedPath, buffer);
+    db.prepare(
+      'INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)'
+    ).run(fileName, mimeType, buffer);
   }
 
-  fs.writeFileSync(resolvedPath, buffer);
-  db.prepare(
-    'INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)'
-  ).run(fileName, mimeType, buffer);
-
-  const imageUrl = `/uploads/products/${fileName}`;
-  logAudit(req, 'UPLOAD_PRODUCT_IMAGE', 'product_images', fileName, { bytes: buffer.length });
+  // Return a self-contained inline data URL on Vercel (or for compact compressed photos <= 400 KB)
+  // so product images never depend on ephemeral serverless /tmp files across page refreshes.
+  const useInline = IS_VERCEL || buffer.length <= 400 * 1024;
+  const imageUrl = useInline ? inlineDataUrl : `/uploads/products/${fileName}`;
+  logAudit(req, 'UPLOAD_PRODUCT_IMAGE', 'product_images', fileName, {
+    bytes: buffer.length,
+    inline: useInline,
+  });
   res.status(201).json({ imageUrl });
 });
 
@@ -1822,7 +1835,8 @@ adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedR
   db.transaction(() => {
     for (const k of allowedKeys) {
       if (payload[k] !== undefined) {
-        stmt.run(k, sanitizeText(String(payload[k]), 500), req.authUser!.id);
+        const maxLen = k === 'gcash_qr_url' || k === 'bpi_qr_url' ? 1_500_000 : 500;
+        stmt.run(k, sanitizeText(String(payload[k]), maxLen), req.authUser!.id);
       }
     }
   })();

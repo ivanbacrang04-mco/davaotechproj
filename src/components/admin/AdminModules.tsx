@@ -39,6 +39,7 @@ import {
   exportReportToPDF,
   formatPHP,
 } from '../../lib/api.ts';
+import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import type { Product } from '../../shared/types.ts';
 
@@ -117,7 +118,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     setEditModalOpen(true);
   };
 
-  const handleQrUpload = (target: 'gcash' | 'bpi', e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleQrUpload = async (target: 'gcash' | 'bpi', e: React.ChangeEvent<HTMLInputElement>) => {
     const inputEl = e.target;
     const file = inputEl.files?.[0];
     if (!file) return;
@@ -129,56 +130,31 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
       inputEl.value = '';
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      notify('Selected QR image must be smaller than 5 MB.', 'error');
+    if (file.size > 10 * 1024 * 1024) {
+      notify('Selected QR image must be smaller than 10 MB.', 'error');
       inputEl.value = '';
       return;
     }
-    const reader = new FileReader();
-    reader.onerror = () => {
-      notify('Unable to read the selected QR image file.', 'error');
+    setUploadingQrFor(target);
+    try {
+      const dataUrl = await prepareUploadImageDataUrl(file);
+      const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl, filename: file.name }),
+      });
+      if (target === 'gcash') {
+        setGcashQrUrl(payload.imageUrl);
+        setGcashMode('direct_qr');
+      } else {
+        setBpiQrUrl(payload.imageUrl);
+      }
+      notify(`${target === 'gcash' ? 'GCash' : 'BPI'} QR code image uploaded.`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to upload QR code image.', 'error');
+    } finally {
+      setUploadingQrFor(null);
       inputEl.value = '';
-    };
-    reader.onload = async () => {
-      let dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) {
-        inputEl.value = '';
-        return;
-      }
-      if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)) {
-        const extMatch = lowerName.match(/\.(png|jpe?g|jfif|webp|gif)$/);
-        const mime =
-          extMatch?.[1] === 'png'
-            ? 'image/png'
-            : extMatch?.[1] === 'webp'
-            ? 'image/webp'
-            : extMatch?.[1] === 'gif'
-            ? 'image/gif'
-            : 'image/jpeg';
-        const base64Part = dataUrl.split(',')[1] || '';
-        if (base64Part) dataUrl = `data:${mime};base64,${base64Part}`;
-      }
-      setUploadingQrFor(target);
-      try {
-        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
-          method: 'POST',
-          body: JSON.stringify({ dataUrl, filename: file.name }),
-        });
-        if (target === 'gcash') {
-          setGcashQrUrl(payload.imageUrl);
-          setGcashMode('direct_qr');
-        } else {
-          setBpiQrUrl(payload.imageUrl);
-        }
-        notify(`${target === 'gcash' ? 'GCash' : 'BPI'} QR code image uploaded.`, 'success');
-      } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'Unable to upload QR code image.', 'error');
-      } finally {
-        setUploadingQrFor(null);
-        inputEl.value = '';
-      }
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const handleSavePaymentConfig = async (e: React.FormEvent) => {

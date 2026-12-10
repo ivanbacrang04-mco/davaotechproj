@@ -40,6 +40,16 @@ export function createApiApp(): Express {
     })
   );
 
+  // Restore /uploads/* subpath when rewritten from Vercel via /api?__upload=$1
+  app.use((req, _res, next) => {
+    const uploadSubpath = req.query.__upload;
+    if (typeof uploadSubpath === 'string' && uploadSubpath.length > 0) {
+      const clean = uploadSubpath.replace(/^\/+/, '');
+      req.url = `/uploads/${clean}`;
+    }
+    next();
+  });
+
   // Serve uploaded product images safely (writable dir -> bundled dir -> SQLite fallback)
   app.use('/uploads', express.static(writableUploadsRoot));
   if (bundledUploadsRoot !== writableUploadsRoot && fs.existsSync(bundledUploadsRoot)) {

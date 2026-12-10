@@ -15,7 +15,7 @@
     },
     {
       "source": "/uploads/(.*)",
-      "destination": "/api"
+      "destination": "/api?__upload=$1"
     },
     {
       "source": "/(.*)",

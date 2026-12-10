@@ -35,6 +35,7 @@ import {
 } from 'recharts';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { apiFetch, downloadOrderInvoicePDF, formatPHP } from '../../lib/api.ts';
+import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -792,7 +793,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setModalOpen(true);
   };
 
-  const handlePhotoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const inputEl = e.target;
     const file = inputEl.files?.[0];
     if (!file) return;
@@ -804,52 +805,26 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       inputEl.value = '';
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      notify('Selected image must be smaller than 5 MB.', 'error');
+    if (file.size > 10 * 1024 * 1024) {
+      notify('Selected image must be smaller than 10 MB.', 'error');
       inputEl.value = '';
       return;
     }
-    const reader = new FileReader();
-    reader.onerror = () => {
-      notify('Unable to read the selected image file.', 'error');
+    setUploadingImage(true);
+    try {
+      const dataUrl = await prepareUploadImageDataUrl(file);
+      const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl, filename: file.name }),
+      });
+      setImageUrl(payload.imageUrl);
+      notify('Product photo uploaded from your files.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to upload product photo.', 'error');
+    } finally {
+      setUploadingImage(false);
       inputEl.value = '';
-    };
-    reader.onload = async () => {
-      let dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) {
-        inputEl.value = '';
-        return;
-      }
-      if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)) {
-        const extMatch = lowerName.match(/\.(png|jpe?g|jfif|webp|gif)$/);
-        const mime = extMatch?.[1] === 'png'
-          ? 'image/png'
-          : extMatch?.[1] === 'webp'
-          ? 'image/webp'
-          : extMatch?.[1] === 'gif'
-          ? 'image/gif'
-          : 'image/jpeg';
-        const base64Part = dataUrl.split(',')[1] || '';
-        if (base64Part) {
-          dataUrl = `data:${mime};base64,${base64Part}`;
-        }
-      }
-      setUploadingImage(true);
-      try {
-        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
-          method: 'POST',
-          body: JSON.stringify({ dataUrl, filename: file.name }),
-        });
-        setImageUrl(payload.imageUrl);
-        notify('Product photo uploaded from your files.', 'success');
-      } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'Unable to upload product photo.', 'error');
-      } finally {
-        setUploadingImage(false);
-        inputEl.value = '';
-      }
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -1512,7 +1487,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                       className="flex-1 min-w-[160px] bg-[#0F131C] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-white"
                     >
                       <option value="">
-                        {imageUrl.startsWith('/uploads/') ? 'Using Uploaded Local Photo' : 'Studio Preset (Optional)'}
+                        {imageUrl.startsWith('/uploads/') || imageUrl.startsWith('data:image/')
+                          ? 'Using Uploaded Local Photo'
+                          : 'Studio Preset (Optional)'}
                       </option>
                       <option value="/src/assets/images/gpu_flagship_card_1796350820485.jpg">Studio Image: Graphics Card</option>
                       <option value="/src/assets/images/cpu_processor_chip_1796350820748.jpg">Studio Image: CPU Processor</option>
@@ -1522,13 +1499,26 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                       <option value="/src/assets/images/hero_custom_workstation_1796350819942.jpg">Studio Image: Custom Workstation</option>
                     </select>
                   </div>
-                  <input
-                    type="text"
-                    value={imageUrl}
-                    onChange={(e) => setImageUrl(e.target.value)}
-                    placeholder="Image URL or /uploads/products/... path"
-                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-300 font-mono"
-                  />
+                  {imageUrl.startsWith('data:image/') ? (
+                    <div className="flex items-center justify-between gap-2 bg-[#0F131C] border border-emerald-500/30 rounded-lg px-2.5 py-1 text-[11px] text-emerald-300">
+                      <span className="truncate">Uploaded photo embedded & ready to save</span>
+                      <button
+                        type="button"
+                        onClick={() => setImageUrl('')}
+                        className="text-slate-400 hover:text-white shrink-0 underline"
+                      >
+                        Use URL instead
+                      </button>
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      value={imageUrl}
+                      onChange={(e) => setImageUrl(e.target.value)}
+                      placeholder="Image URL or /uploads/products/... path"
+                      className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-300 font-mono"
+                    />
+                  )}
                 </div>
               </div>
             </div>
