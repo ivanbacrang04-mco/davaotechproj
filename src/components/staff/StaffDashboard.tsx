@@ -238,25 +238,6 @@ export function StaffDashboard() {
 
             <PushNotificationControl audience="staff" />
             <PWAInstallButton compact />
-
-            <button
-              onClick={() => navigate('/')}
-              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-emerald-400/50 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <ExternalLink className="w-3 h-3 text-emerald-400" />
-              <span className="sm:hidden">Store</span>
-              <span className="hidden sm:inline">View Storefront</span>
-            </button>
-            <button
-              onClick={() => {
-                logoutSession();
-                navigate('/staff/login');
-              }}
-              className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <LogOut className="w-3 h-3" />
-              <span>Log Out</span>
-            </button>
           </div>
         </header>
 

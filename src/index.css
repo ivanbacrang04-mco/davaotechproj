@@ -24,6 +24,118 @@
   }
 }
 
+@keyframes contactIcon3dFloat {
+  0%, 100% {
+    transform: translateZ(14px) rotateX(4deg) rotateY(-6deg);
+  }
+  50% {
+    transform: translateZ(20px) rotateX(-5deg) rotateY(7deg) translateY(-2px);
+  }
+}
+
+@layer components {
+  .contact-3d-stage {
+    perspective: 1000px;
+  }
+
+  .contact-3d-card {
+    position: relative;
+    overflow: hidden;
+    transform-style: preserve-3d;
+    transform: perspective(1000px) rotateX(0deg) rotateY(0deg) translateZ(0px);
+    transition:
+      transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 220ms ease,
+      background-color 220ms ease,
+      box-shadow 280ms cubic-bezier(0.16, 1, 0.3, 1);
+    will-change: transform;
+  }
+
+  .contact-3d-card:hover,
+  .contact-3d-card:focus-visible {
+    transform: perspective(1000px) rotateX(5deg) rotateY(-5deg) translateY(-3px) translateZ(10px);
+    box-shadow:
+      0 18px 34px -14px rgba(0, 136, 255, 0.3),
+      0 8px 18px -8px rgba(0, 0, 0, 0.7),
+      inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+
+  .contact-3d-card:active {
+    transform: perspective(1000px) rotateX(2deg) rotateY(-2deg) translateY(-1px) scale(0.99);
+  }
+
+  .contact-3d-icon {
+    transform-style: preserve-3d;
+    animation: contactIcon3dFloat 5.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    transition:
+      transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 220ms ease;
+    box-shadow:
+      0 10px 18px -8px rgba(0, 0, 0, 0.8),
+      0 4px 12px -4px rgba(0, 136, 255, 0.25),
+      inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    will-change: transform;
+  }
+
+  .contact-3d-icon-delay-1 {
+    animation-delay: -1.3s;
+  }
+
+  .contact-3d-icon-delay-2 {
+    animation-delay: -2.6s;
+  }
+
+  .contact-3d-icon-delay-3 {
+    animation-delay: -3.9s;
+  }
+
+  .contact-3d-card:hover .contact-3d-icon,
+  .contact-3d-card:focus-visible .contact-3d-icon {
+    animation-play-state: paused;
+    transform: translateZ(26px) rotateX(-10deg) rotateY(12deg) scale(1.07);
+    box-shadow:
+      0 16px 26px -10px rgba(0, 136, 255, 0.5),
+      0 6px 14px -6px rgba(0, 0, 0, 0.75),
+      inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  }
+
+  .contact-3d-content {
+    transform: translateZ(10px);
+    transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .contact-3d-card:hover .contact-3d-content,
+  .contact-3d-card:focus-visible .contact-3d-content {
+    transform: translateZ(18px);
+  }
+
+  .contact-3d-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      110deg,
+      transparent 20%,
+      rgba(255, 255, 255, 0.08) 46%,
+      rgba(102, 184, 255, 0.14) 50%,
+      rgba(255, 255, 255, 0.05) 54%,
+      transparent 80%
+    );
+    opacity: 0;
+    transform: translateX(-120%) skewX(-16deg);
+    transition:
+      transform 560ms cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 220ms ease;
+  }
+
+  .contact-3d-card:hover .contact-3d-sheen,
+  .contact-3d-card:focus-visible .contact-3d-sheen {
+    opacity: 1;
+    transform: translateX(120%) skewX(-16deg);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;

@@ -2,9 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { db } from './db.ts';
+import { db, checkpointDatabase } from './db.ts';
 import { IS_VERCEL, getUploadsRootDir } from './paths.ts';
-import { requireAuth } from './routes-auth.ts';
+import {
+  requireAuth,
+  buildSignedStaffSnapshotForRow,
+  restoreStaffFromSnapshot,
+  ALLOWED_STAFF_ROLES,
+} from './routes-auth.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -1440,7 +1445,31 @@ adminRouter.get('/reports', requirePermission('reports.export'), (req, res) => {
 });
 
 // I. Single-Admin Account Control & Staff Team Management
-const ALLOWED_STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
+function queryStaffMembersWithSnapshots() {
+  const rows = db
+    .prepare(
+      `SELECT u.id, u.email, u.username, u.full_name, u.status, u.password_hash, u.created_at, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+       ORDER BY u.id DESC`
+    )
+    .all() as {
+    id: number;
+    email: string;
+    username: string | null;
+    full_name: string;
+    status: string;
+    password_hash: string;
+    created_at: string;
+    role: string;
+  }[];
+
+  return rows.map(({ password_hash, ...rest }) => ({
+    ...rest,
+    staffSnapshot: buildSignedStaffSnapshotForRow({ ...rest, password_hash }),
+  }));
+}
 
 adminRouter.get('/staff', requirePermission('staff.manage'), (_req, res) => {
   const staff = db
@@ -1454,15 +1483,7 @@ adminRouter.get('/staff', requirePermission('staff.manage'), (_req, res) => {
     )
     .all();
 
-  const staffMembers = db
-    .prepare(
-      `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
-       FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id
-       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
-       ORDER BY u.id DESC`
-    )
-    .all();
+  const staffMembers = queryStaffMembersWithSnapshots();
 
   const permissionsMatrix = db
     .prepare(
@@ -1512,12 +1533,16 @@ adminRouter.post('/staff-members', requirePermission('staff.manage'), (req: Auth
     return res.status(409).json({ error: 'That username is already taken.' });
   }
 
+  const pwHash = hashPassword(password);
   const staffId = db.transaction(() => {
+    db.prepare(
+      'DELETE FROM deleted_staff_tombstones WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)'
+    ).run(email, username);
     const info = db
       .prepare(
         "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
       )
-      .run(email, username, hashPassword(password), fullName);
+      .run(email, username, pwHash, fullName);
     const uid = Number(info.lastInsertRowid);
     db.prepare('INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, ?, ?)').run(
       uid,
@@ -1527,8 +1552,33 @@ adminRouter.post('/staff-members', requirePermission('staff.manage'), (req: Auth
     return uid;
   })();
 
+  checkpointDatabase();
   logAudit(req, 'CREATE_STAFF_ACCOUNT', 'users', String(staffId), { username, email, role });
-  res.status(201).json({ id: staffId, message: `Staff account @${username} created.` });
+  const createdMember = queryStaffMembersWithSnapshots().find((m) => m.id === staffId) || null;
+  res.status(201).json({
+    id: staffId,
+    message: `Staff account @${username} created.`,
+    staffMember: createdMember,
+  });
+});
+
+adminRouter.post('/staff-members/restore', requirePermission('staff.manage'), (req: AuthedRequest, res) => {
+  const rawSnapshots: unknown[] = Array.isArray(req.body?.snapshots) ? req.body.snapshots : [];
+  let restoredCount = 0;
+  for (const item of rawSnapshots.slice(0, 100)) {
+    if (typeof item !== 'string' || !item) continue;
+    const result = restoreStaffFromSnapshot(item, { respectTombstone: true });
+    if (result?.restored) {
+      restoredCount += 1;
+    }
+  }
+  if (restoredCount > 0) {
+    checkpointDatabase();
+  }
+  res.json({
+    restoredCount,
+    staffMembers: queryStaffMembersWithSnapshots(),
+  });
 });
 
 adminRouter.put('/staff-members/:id', requirePermission('staff.manage'), (req: AuthedRequest, res) => {
@@ -1576,35 +1626,50 @@ adminRouter.put('/staff-members/:id', requirePermission('staff.manage'), (req: A
     }
   })();
 
+  checkpointDatabase();
   logAudit(req, 'UPDATE_STAFF_ACCOUNT', 'users', String(sid), {
     username: existing.username,
     role: nextRole,
     status: nextStatus,
     passwordReset: Boolean(newPassword),
   });
-  res.json({ message: 'Staff account updated.' });
+  const updatedMember = queryStaffMembersWithSnapshots().find((m) => m.id === sid) || null;
+  res.json({ message: 'Staff account updated.', staffMember: updatedMember });
 });
 
 adminRouter.delete('/staff-members/:id', requirePermission('staff.manage'), (req: AuthedRequest, res) => {
   const sid = Number(req.params.id);
   const existing = db
     .prepare(
-      `SELECT u.id, u.username, ur.role
+      `SELECT u.id, u.email, u.username, ur.role
        FROM users u JOIN user_roles ur ON ur.user_id = u.id
        WHERE u.id = ? AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
     )
-    .get(sid) as { id: number; username: string; role: string } | undefined;
+    .get(sid) as { id: number; email: string; username: string; role: string } | undefined;
 
   if (!existing) {
     return res.status(404).json({ error: 'Staff account not found.' });
   }
 
-  db.prepare('DELETE FROM users WHERE id = ?').run(sid);
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO deleted_staff_tombstones (username, email, deleted_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(email) DO UPDATE SET username = excluded.username, deleted_at = excluded.deleted_at`
+    ).run(existing.username || '', existing.email);
+    db.prepare('DELETE FROM users WHERE id = ?').run(sid);
+  })();
+
+  checkpointDatabase();
   logAudit(req, 'DELETE_STAFF_ACCOUNT', 'users', String(sid), {
     username: existing.username,
+    email: existing.email,
     role: existing.role,
   });
-  res.json({ message: 'Staff account removed.' });
+  res.json({
+    message: 'Staff account removed.',
+    deletedAccount: { id: existing.id, username: existing.username, email: existing.email },
+  });
 });
 
 adminRouter.post('/staff-members/delete', requirePermission('staff.manage'), (req: AuthedRequest, res) => {
@@ -1621,31 +1686,38 @@ adminRouter.post('/staff-members/delete', requirePermission('staff.manage'), (re
   const targetRows = deleteAll
     ? (db
         .prepare(
-          `SELECT u.id, u.username, ur.role
+          `SELECT u.id, u.email, u.username, ur.role
            FROM users u JOIN user_roles ur ON ur.user_id = u.id
            WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
         )
-        .all() as { id: number; username: string; role: string }[])
+        .all() as { id: number; email: string; username: string; role: string }[])
     : (db
         .prepare(
-          `SELECT u.id, u.username, ur.role
+          `SELECT u.id, u.email, u.username, ur.role
            FROM users u JOIN user_roles ur ON ur.user_id = u.id
            WHERE u.id IN (${ids.map(() => '?').join(',')})
              AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
         )
-        .all(...ids) as { id: number; username: string; role: string }[]);
+        .all(...ids) as { id: number; email: string; username: string; role: string }[]);
 
   if (targetRows.length === 0) {
     return res.status(404).json({ error: 'No matching staff accounts found.' });
   }
 
   db.transaction(() => {
+    const tombstoneStmt = db.prepare(
+      `INSERT INTO deleted_staff_tombstones (username, email, deleted_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(email) DO UPDATE SET username = excluded.username, deleted_at = excluded.deleted_at`
+    );
     const delStmt = db.prepare('DELETE FROM users WHERE id = ?');
     for (const row of targetRows) {
+      tombstoneStmt.run(row.username || '', row.email);
       delStmt.run(row.id);
     }
   })();
 
+  checkpointDatabase();
   logAudit(req, 'BULK_DELETE_STAFF_ACCOUNTS', 'users', targetRows.map((r) => r.id).join(','), {
     count: targetRows.length,
     usernames: targetRows.map((r) => r.username),
@@ -1653,6 +1725,7 @@ adminRouter.post('/staff-members/delete', requirePermission('staff.manage'), (re
 
   res.json({
     deletedCount: targetRows.length,
+    deletedAccounts: targetRows.map((r) => ({ id: r.id, username: r.username, email: r.email })),
     message:
       targetRows.length === 1
         ? 'Staff account removed.'
@@ -1737,15 +1810,7 @@ adminRouter.get('/settings', requirePermission('settings.manage'), (_req, res) =
   settings.paymongo_secret_configured = isPayMongoConfigured() ? '1' : '0';
   const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 100').all();
   const inquiries = db.prepare('SELECT * FROM support_inquiries ORDER BY created_at DESC LIMIT 60').all();
-  const staffMembers = db
-    .prepare(
-      `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
-       FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id
-       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
-       ORDER BY u.id DESC`
-    )
-    .all();
+  const staffMembers = queryStaffMembersWithSnapshots();
   const pushStats = getPushStats();
   res.json({ settings, auditLogs, inquiries, staffMembers, pushStats });
 });
@@ -1842,6 +1907,7 @@ adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedR
   })();
 
   logAudit(req, 'UPDATE_STORE_SETTINGS', 'store_settings', 'global');
+  checkpointDatabase();
   emitLiveSync(['settings', 'payments'], { source: 'admin' });
   res.json({ message: 'Store settings saved.' });
 });

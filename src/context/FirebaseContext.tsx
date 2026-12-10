@@ -24,6 +24,7 @@ import {
   signOutFirebase,
   testConnection,
 } from '../lib/firebase.ts';
+import type { AdminStaffVaultEntry } from '../lib/staffVault.ts';
 import type { Product } from '../shared/types.ts';
 
 export interface CloudWishlistItem {
@@ -60,6 +61,27 @@ export interface CloudSupportInquiry {
   status: 'Open' | 'In Progress' | 'Resolved';
 }
 
+export interface CloudStaffAccount {
+  id: string;
+  staffKey: string;
+  fullName: string;
+  username: string;
+  email: string;
+  role: 'Staff' | 'Sales Staff' | 'Inventory Staff' | 'Payment Staff';
+  status: 'active' | 'suspended';
+  credentialToken: string;
+}
+
+export interface CloudStoreContact {
+  settingId: string;
+  storeName: string;
+  storeEmail: string;
+  storePhone: string;
+  storeAddress: string;
+  facebookUrl: string;
+  messengerUrl: string;
+}
+
 interface FirebaseContextValue {
   firebaseUser: User | null;
   authReady: boolean;
@@ -88,6 +110,18 @@ interface FirebaseContextValue {
     message: string;
   }) => Promise<void>;
   syncProductsToCloudCatalog: (products: Product[]) => Promise<number>;
+  cloudStaffAccounts: CloudStaffAccount[];
+  syncStaffAccountsToCloud: (records: AdminStaffVaultEntry[]) => Promise<number>;
+  deleteStaffAccountsFromCloud: (staffKeys: string[]) => Promise<void>;
+  cloudStoreContact: CloudStoreContact | null;
+  syncStoreContactToCloud: (input: {
+    storeName: string;
+    storeEmail: string;
+    storePhone: string;
+    storeAddress: string;
+    facebookUrl: string;
+    messengerUrl: string;
+  }) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -156,9 +190,38 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudWishlist, setCloudWishlist] = useState<CloudWishlistItem[]>([]);
   const [cloudAddresses, setCloudAddresses] = useState<CloudSavedAddress[]>([]);
   const [cloudInquiries, setCloudInquiries] = useState<CloudSupportInquiry[]>([]);
+  const [cloudStaffAccounts, setCloudStaffAccounts] = useState<CloudStaffAccount[]>([]);
+  const [cloudStoreContact, setCloudStoreContact] = useState<CloudStoreContact | null>(null);
 
   useEffect(() => {
     void testConnection().then(setFirestoreConnected);
+  }, []);
+
+  useEffect(() => {
+    const ref = doc(db, 'storeSettings', 'public');
+    const unsub = onSnapshot(
+      ref,
+      (snap) => {
+        if (!snap.exists()) {
+          setCloudStoreContact(null);
+          return;
+        }
+        const data = snap.data() as Partial<CloudStoreContact>;
+        setCloudStoreContact({
+          settingId: 'public',
+          storeName: String(data.storeName || ''),
+          storeEmail: String(data.storeEmail || ''),
+          storePhone: String(data.storePhone || ''),
+          storeAddress: String(data.storeAddress || ''),
+          facebookUrl: String(data.facebookUrl || ''),
+          messengerUrl: String(data.messengerUrl || ''),
+        });
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, 'storeSettings/public');
+      }
+    );
+    return () => unsub();
   }, []);
 
   const ensureProfileDocuments = useCallback(async (u: User) => {
@@ -238,6 +301,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setCloudWishlist([]);
       setCloudAddresses([]);
       setCloudInquiries([]);
+      setCloudStaffAccounts([]);
       return;
     }
 
@@ -245,6 +309,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     const wishlistPath = `users/${uid}/wishlist`;
     const addressesPath = `users/${uid}/addresses`;
     const inquiriesPath = 'inquiries';
+    const isVerifiedBootstrap = firebaseUser.email === 'ivanbacrang04@gmail.com';
 
     const unsubWishlist = onSnapshot(
       query(collection(db, 'users', uid, 'wishlist'), where('uid', '==', uid)),
@@ -291,10 +356,31 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    let unsubStaff: (() => void) | null = null;
+    if (isVerifiedBootstrap) {
+      unsubStaff = onSnapshot(
+        collection(db, 'staffAccounts'),
+        (snap) => {
+          setCloudStaffAccounts(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<CloudStaffAccount, 'id'>),
+            }))
+          );
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'staffAccounts');
+        }
+      );
+    } else {
+      setCloudStaffAccounts([]);
+    }
+
     return () => {
       unsubWishlist();
       unsubAddresses();
       unsubInquiries();
+      if (unsubStaff) unsubStaff();
     };
   }, [authReady, firebaseUser]);
 
@@ -465,6 +551,159 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser]
   );
 
+  const syncStaffAccountsToCloud = useCallback(
+    async (records: AdminStaffVaultEntry[]): Promise<number> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        return 0;
+      }
+      let synced = 0;
+      for (const rec of records) {
+        const staffKey = sanitizeBlueprintId(rec.staffKey, BLUEPRINT_LIMITS.uidMax);
+        const fullName = sanitizeBlueprintString(rec.fullName, BLUEPRINT_LIMITS.fullNameMax);
+        const username = sanitizeBlueprintString(rec.username, BLUEPRINT_LIMITS.usernameMax);
+        const email = sanitizeBlueprintString(rec.email, BLUEPRINT_LIMITS.emailMax);
+        const credentialToken = sanitizeBlueprintString(
+          rec.staffSnapshot,
+          BLUEPRINT_LIMITS.credentialTokenMax
+        );
+        if (!staffKey || fullName.length < 2 || username.length < 3 || email.length < 3 || credentialToken.length < 16) {
+          continue;
+        }
+        const docPath = `staffAccounts/${staffKey}`;
+        const ref = doc(db, 'staffAccounts', staffKey);
+        try {
+          const snap = await getDoc(ref);
+          if (snap.exists()) {
+            const existingData = snap.data() as Partial<CloudStaffAccount>;
+            if (
+              existingData.fullName === fullName &&
+              existingData.username === username &&
+              existingData.email === email &&
+              existingData.role === rec.role &&
+              existingData.status === rec.status &&
+              existingData.credentialToken === credentialToken
+            ) {
+              continue;
+            }
+            await updateDoc(ref, {
+              fullName,
+              username,
+              email,
+              role: rec.role,
+              status: rec.status,
+              credentialToken,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(ref, {
+              staffKey,
+              fullName,
+              username,
+              email,
+              role: rec.role,
+              status: rec.status,
+              credentialToken,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          synced += 1;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        }
+      }
+      return synced;
+    },
+    [firebaseUser]
+  );
+
+  const deleteStaffAccountsFromCloud = useCallback(
+    async (staffKeys: string[]): Promise<void> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        return;
+      }
+      for (const rawKey of staffKeys) {
+        const staffKey = sanitizeBlueprintId(rawKey, BLUEPRINT_LIMITS.uidMax);
+        if (!staffKey) continue;
+        const docPath = `staffAccounts/${staffKey}`;
+        try {
+          await deleteDoc(doc(db, 'staffAccounts', staffKey));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, docPath);
+        }
+      }
+    },
+    [firebaseUser]
+  );
+
+  const syncStoreContactToCloud = useCallback(
+    async (input: {
+      storeName: string;
+      storeEmail: string;
+      storePhone: string;
+      storeAddress: string;
+      facebookUrl: string;
+      messengerUrl: string;
+    }): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        return false;
+      }
+      const normalizeHttpUrl = (raw: string) => {
+        const clean = sanitizeBlueprintString(raw, BLUEPRINT_LIMITS.socialUrlMax);
+        return /^https?:\/\/.+/i.test(clean) ? clean : '';
+      };
+      const storeName = sanitizeBlueprintString(input.storeName, BLUEPRINT_LIMITS.storeNameMax);
+      const storeEmail = sanitizeBlueprintString(input.storeEmail, BLUEPRINT_LIMITS.emailMax);
+      const storePhone = sanitizeBlueprintString(input.storePhone, BLUEPRINT_LIMITS.phoneMax);
+      const storeAddress = sanitizeBlueprintString(input.storeAddress, BLUEPRINT_LIMITS.storeAddressMax);
+      const facebookUrl = normalizeHttpUrl(input.facebookUrl);
+      const messengerUrl = normalizeHttpUrl(input.messengerUrl);
+
+      const docPath = 'storeSettings/public';
+      const ref = doc(db, 'storeSettings', 'public');
+      try {
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          const existingData = snap.data() as Partial<CloudStoreContact>;
+          if (
+            existingData.storeName === storeName &&
+            existingData.storeEmail === storeEmail &&
+            existingData.storePhone === storePhone &&
+            existingData.storeAddress === storeAddress &&
+            existingData.facebookUrl === facebookUrl &&
+            existingData.messengerUrl === messengerUrl
+          ) {
+            return true;
+          }
+          await updateDoc(ref, {
+            storeName,
+            storeEmail,
+            storePhone,
+            storeAddress,
+            facebookUrl,
+            messengerUrl,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(ref, {
+            settingId: 'public',
+            storeName,
+            storeEmail,
+            storePhone,
+            storeAddress,
+            facebookUrl,
+            messengerUrl,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, docPath);
+      }
+    },
+    [firebaseUser]
+  );
+
   const isBootstrapAdmin = Boolean(
     firebaseUser?.emailVerified && firebaseUser.email === 'ivanbacrang04@gmail.com'
   );
@@ -486,6 +725,11 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         removeCloudAddress,
         submitCloudInquiry,
         syncProductsToCloudCatalog,
+        cloudStaffAccounts,
+        syncStaffAccountsToCloud,
+        deleteStaffAccountsFromCloud,
+        cloudStoreContact,
+        syncStoreContactToCloud,
       }}
     >
       {children}

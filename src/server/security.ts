@@ -122,6 +122,75 @@ export function verifyAuthToken(token: string): TokenPayload | null {
   }
 }
 
+export interface StaffSnapshotPayload {
+  kind: 'staff_snapshot';
+  fullName: string;
+  username: string;
+  email: string;
+  role: 'Staff' | 'Sales Staff' | 'Inventory Staff' | 'Payment Staff';
+  status: 'active' | 'suspended';
+  passwordHash: string;
+  createdAt?: string;
+  updatedAt: number;
+}
+
+const ALLOWED_SNAPSHOT_STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
+
+export function signStaffSnapshotToken(payload: Omit<StaffSnapshotPayload, 'kind'>): string {
+  const full: StaffSnapshotPayload = {
+    kind: 'staff_snapshot',
+    ...payload,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`staff:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyStaffSnapshotToken(token: string): StaffSnapshotPayload | null {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`staff:${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as StaffSnapshotPayload;
+    if (
+      parsed.kind !== 'staff_snapshot' ||
+      typeof parsed.email !== 'string' ||
+      !parsed.email.includes('@') ||
+      typeof parsed.username !== 'string' ||
+      !/^[a-z0-9._-]{3,30}$/.test(parsed.username.toLowerCase()) ||
+      typeof parsed.fullName !== 'string' ||
+      parsed.fullName.trim().length < 2 ||
+      !ALLOWED_SNAPSHOT_STAFF_ROLES.includes(parsed.role as (typeof ALLOWED_SNAPSHOT_STAFF_ROLES)[number]) ||
+      (parsed.status !== 'active' && parsed.status !== 'suspended') ||
+      typeof parsed.passwordHash !== 'string' ||
+      !parsed.passwordHash.includes(':')
+    ) {
+      return null;
+    }
+    return {
+      ...parsed,
+      email: parsed.email.trim().toLowerCase(),
+      username: parsed.username.trim().toLowerCase(),
+      fullName: parsed.fullName.trim().slice(0, 120),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getSandboxWebhookSecret(): string {
   return process.env.PAYMONGO_WEBHOOK_SECRET?.trim() || getTokenSecret();
 }

@@ -20,6 +20,7 @@ import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { formatPHP } from '../../lib/api.ts';
 import { calculateShippingQuote } from '../../shared/shipping.ts';
 import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
+import { StoreContactCards } from './StoreContactCards.tsx';
 
 export function StoreHeader() {
   const {
@@ -975,8 +976,8 @@ export function StoreFooter() {
 
   return (
     <footer className="border-t border-white/10 bg-[#07090D] mt-20">
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-14 grid grid-cols-1 md:grid-cols-4 gap-10">
-        <div className="space-y-3">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-14 grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-10">
+        <div className="md:col-span-3 space-y-3">
           <div className="flex items-center gap-2.5">
             <BrandLogoMark className="w-5 h-5" />
             <span className="font-display text-base font-bold text-white">
@@ -991,7 +992,7 @@ export function StoreFooter() {
           </p>
         </div>
 
-        <div>
+        <div className="md:col-span-2">
           <h3 className="text-xs font-semibold text-white tracking-wide mb-3">Storefront</h3>
           <ul className="space-y-2 text-sm text-slate-400">
             <li>
@@ -1007,7 +1008,7 @@ export function StoreFooter() {
           </ul>
         </div>
 
-        <div>
+        <div className="md:col-span-2">
           <h3 className="text-xs font-semibold text-white tracking-wide mb-3">
             Customer Care
           </h3>
@@ -1035,52 +1036,16 @@ export function StoreFooter() {
           </ul>
         </div>
 
-        <div>
-          <h3 className="text-xs font-semibold text-white tracking-wide mb-3">
-            Store Contact
-          </h3>
-          <div className="space-y-2 text-sm text-slate-400">
-            <p>
-              Email:{' '}
-              <span className="text-slate-200">
-                {settings.store_email || 'Configured via Admin Settings'}
-              </span>
+        <div className="md:col-span-5">
+          <div className="mb-3">
+            <h3 className="text-xs font-semibold text-white tracking-wide">
+              Store Contact
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Select any channel below to reach our store directly.
             </p>
-            <p>
-              Phone:{' '}
-              <span className="text-slate-200">
-                {settings.store_phone || 'Configured via Admin Settings'}
-              </span>
-            </p>
-            <p>
-              Location:{' '}
-              <span className="text-slate-200">
-                {settings.store_address || 'Configured via Admin Settings'}
-              </span>
-            </p>
-            <div className="flex gap-4 pt-1">
-              {settings.facebook_url && (
-                <a
-                  href={settings.facebook_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-[#0088FF] hover:underline"
-                >
-                  Facebook Page
-                </a>
-              )}
-              {settings.messenger_url && (
-                <a
-                  href={settings.messenger_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-[#0088FF] hover:underline"
-                >
-                  Messenger
-                </a>
-              )}
-            </div>
           </div>
+          <StoreContactCards variant="footer" />
         </div>
       </div>
 
@@ -1090,32 +1055,6 @@ export function StoreFooter() {
             © {new Date().getFullYear()} DAVAO TECH BARGAIN. Data Privacy Act
             of 2012 (RA 10173) Compliant.
           </span>
-          <div className="flex flex-wrap items-center gap-4">
-            <button
-              onClick={() => navigate('/staff/login')}
-              className="text-emerald-400 hover:text-emerald-300 transition-colors font-medium"
-            >
-              Staff Login
-            </button>
-            <button
-              onClick={() => navigate('/staff')}
-              className="text-emerald-300 hover:underline transition-colors font-medium"
-            >
-              Staff Portal
-            </button>
-            <button
-              onClick={() => navigate('/admin/login')}
-              className="text-slate-300 hover:text-white transition-colors font-medium"
-            >
-              Admin Login
-            </button>
-            <button
-              onClick={() => navigate('/admin')}
-              className="text-[#0088FF] hover:underline transition-colors font-medium"
-            >
-              Admin Dashboard
-            </button>
-          </div>
         </div>
       </div>
     </footer>

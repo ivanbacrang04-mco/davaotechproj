@@ -37,6 +37,15 @@ export const db = new Database(dbPath);
 db.pragma(IS_VERCEL ? 'journal_mode = DELETE' : 'journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
+export function checkpointDatabase(): void {
+  if (IS_VERCEL) return;
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {
+    // ignore checkpoint errors
+  }
+}
+
 export function initializeDatabase(): void {
   const schemaPath = path.resolve(process.cwd(), 'migrations', '001_schema_sqlite.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
@@ -88,6 +97,16 @@ export function initializeDatabase(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_product_categories_cat ON product_categories(category_id);
+
+    CREATE TABLE IF NOT EXISTS deleted_staff_tombstones (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT DEFAULT '',
+      email TEXT NOT NULL,
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_deleted_staff_email_nocase
+      ON deleted_staff_tombstones(email COLLATE NOCASE);
   `);
 
   // Migrate users table cleanly to support sign-in by username

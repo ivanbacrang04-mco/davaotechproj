@@ -374,12 +374,149 @@
         "status",
         "updatedAt"
       ]
+    },
+    "StaffAccountRecord": {
+      "title": "StaffAccountRecord",
+      "description": "Admin-managed persistent staff account backup synchronized to Firestore.",
+      "type": "object",
+      "properties": {
+        "staffKey": {
+          "type": "string",
+          "description": "Deterministic staff account document key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Staff member full name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "description": "Staff sign-in username.",
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Staff Gmail or email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"],
+          "description": "Assigned staff operational role."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Account active or suspended state."
+        },
+        "credentialToken": {
+          "type": "string",
+          "description": "HMAC-signed server restore token containing hashed credentials.",
+          "minLength": 16,
+          "maxLength": 1200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when staff backup record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when staff backup record was updated."
+        }
+      },
+      "required": [
+        "staffKey",
+        "fullName",
+        "username",
+        "email",
+        "role",
+        "status",
+        "credentialToken",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreContactSettings": {
+      "title": "StoreContactSettings",
+      "description": "Public store contact details readable by storefront customers and editable strictly by Store Admin.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "description": "Fixed public configuration document identifier.",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeName": {
+          "type": "string",
+          "description": "Public storefront display name.",
+          "maxLength": 120
+        },
+        "storeEmail": {
+          "type": "string",
+          "description": "Public official store email.",
+          "maxLength": 160
+        },
+        "storePhone": {
+          "type": "string",
+          "description": "Public official store phone number.",
+          "maxLength": 40
+        },
+        "storeAddress": {
+          "type": "string",
+          "description": "Public store physical location.",
+          "maxLength": 240
+        },
+        "facebookUrl": {
+          "type": "string",
+          "description": "Official Facebook page URL.",
+          "maxLength": 300
+        },
+        "messengerUrl": {
+          "type": "string",
+          "description": "Official Messenger URL.",
+          "maxLength": 300
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when contact settings were updated."
+        }
+      },
+      "required": [
+        "settingId",
+        "storeName",
+        "storeEmail",
+        "storePhone",
+        "storeAddress",
+        "facebookUrl",
+        "messengerUrl",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminMember" },
       "description": "Store admin records restricted to verified admins."
+    },
+    "/staffAccounts/{staffKey}": {
+      "schema": { "$ref": "#/entities/StaffAccountRecord" },
+      "description": "Verified store-admin-only persistent backup of staff accounts."
+    },
+    "/storeSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreContactSettings" },
+      "description": "Public store contact configuration readable by customers and editable only by Store Admin."
     },
     "/users/{userId}/profile/public": {
       "schema": { "$ref": "#/entities/UserPublicProfile" },

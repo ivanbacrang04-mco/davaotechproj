@@ -40,6 +40,11 @@ import {
   formatPHP,
 } from '../../lib/api.ts';
 import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
+import {
+  clearStaffDeletedTombstone,
+  markStaffDeletedInVault,
+  upsertAdminStaffVault,
+} from '../../lib/staffVault.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import type { Product } from '../../shared/types.ts';
 
@@ -1415,6 +1420,12 @@ export function AdminReportsModule() {
 
 export function AdminStaffModule() {
   const { notify, refreshMe, navigate } = useApp();
+  const {
+    isBootstrapAdmin,
+    loginWithGoogle,
+    syncStaffAccountsToCloud,
+    deleteStaffAccountsFromCloud,
+  } = useFirebase();
   const [data, setData] = useState<{
     staff: Record<string, unknown>[];
     staffMembers?: Record<string, unknown>[];
@@ -1433,6 +1444,12 @@ export function AdminStaffModule() {
   const [showStaffConfirmPassword, setShowStaffConfirmPassword] = useState(false);
   const [creatingStaff, setCreatingStaff] = useState(false);
 
+  // Staff Deletion Controls State
+  const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
+  const [confirmDeleteStaffId, setConfirmDeleteStaffId] = useState<number | null>(null);
+  const [confirmBulkDeleteStaff, setConfirmBulkDeleteStaff] = useState(false);
+  const [deletingStaff, setDeletingStaff] = useState(false);
+
   const load = () => {
     apiFetch<typeof data>('/api/admin/staff')
       .then((res) => {
@@ -1442,16 +1459,29 @@ export function AdminStaffModule() {
           setAdminName(String(first.full_name || ''));
           setAdminUsername(String(first.username || ''));
         }
+        const list = res.staffMembers || [];
+        const validIds = new Set(list.map((m) => Number(m.id)));
+        setSelectedStaffIds((prev) => prev.filter((id) => validIds.has(id)));
+        const vaultEntries = upsertAdminStaffVault(list);
+        if (isBootstrapAdmin && vaultEntries.length > 0) {
+          void syncStaffAccountsToCloud(vaultEntries).catch(() => {});
+        }
       })
       .catch(() => {});
   };
 
   useEffect(() => {
     load();
+    const onSynced = () => load();
+    window.addEventListener('dtb:staff-synced', onSynced);
+    return () => window.removeEventListener('dtb:staff-synced', onSynced);
   }, []);
 
   const primaryAdmin = data.staff[0];
   const staffMembers = data.staffMembers || [];
+  const allStaffSelected =
+    staffMembers.length > 0 &&
+    staffMembers.every((m) => selectedStaffIds.includes(Number(m.id)));
 
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1461,15 +1491,25 @@ export function AdminStaffModule() {
     }
     setCreatingStaff(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/admin/staff-members', {
-        method: 'POST',
-        body: JSON.stringify({
-          fullName: staffFullName,
-          username: staffUsername,
-          email: staffEmail,
-          password: staffPassword,
-        }),
-      });
+      clearStaffDeletedTombstone(staffUsername, staffEmail);
+      const res = await apiFetch<{ message: string; staffMember?: Record<string, unknown> | null }>(
+        '/api/admin/staff-members',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: staffFullName,
+            username: staffUsername,
+            email: staffEmail,
+            password: staffPassword,
+          }),
+        }
+      );
+      if (res.staffMember) {
+        const upserted = upsertAdminStaffVault([res.staffMember]);
+        if (isBootstrapAdmin && upserted.length > 0) {
+          void syncStaffAccountsToCloud(upserted).catch(() => {});
+        }
+      }
       notify(res.message, 'success');
       setStaffFullName('');
       setStaffUsername('');
@@ -1489,10 +1529,19 @@ export function AdminStaffModule() {
     payload: { role?: string; status?: 'active' | 'suspended'; newPassword?: string }
   ) => {
     try {
-      await apiFetch(`/api/admin/staff-members/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
+      const res = await apiFetch<{ message: string; staffMember?: Record<string, unknown> | null }>(
+        `/api/admin/staff-members/${id}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      );
+      if (res.staffMember) {
+        const upserted = upsertAdminStaffVault([res.staffMember]);
+        if (isBootstrapAdmin && upserted.length > 0) {
+          void syncStaffAccountsToCloud(upserted).catch(() => {});
+        }
+      }
       notify('Staff account updated.', 'success');
       load();
     } catch (err: unknown) {
@@ -1501,12 +1550,63 @@ export function AdminStaffModule() {
   };
 
   const handleDeleteStaff = async (id: number) => {
+    if (deletingStaff) return;
+    setDeletingStaff(true);
     try {
-      await apiFetch(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
-      notify('Staff account removed.', 'success');
+      const target = staffMembers.find((m) => Number(m.id) === id);
+      const res = await apiFetch<{
+        message: string;
+        deletedAccount?: { id: number; username: string | null; email: string };
+      }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+      const removedAccounts = res.deletedAccount
+        ? [res.deletedAccount]
+        : target
+        ? [{ username: String(target.username || ''), email: String(target.email || '') }]
+        : [];
+      const keys = markStaffDeletedInVault(removedAccounts);
+      if (isBootstrapAdmin && keys.length > 0) {
+        await deleteStaffAccountsFromCloud(keys);
+      }
+      setConfirmDeleteStaffId(null);
+      setSelectedStaffIds((prev) => prev.filter((item) => item !== id));
+      notify(res.message || 'Staff account deleted.', 'success');
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Failed to remove staff account.', 'error');
+    } finally {
+      setDeletingStaff(false);
+    }
+  };
+
+  const handleBulkDeleteStaff = async () => {
+    if (deletingStaff || selectedStaffIds.length === 0) return;
+    setDeletingStaff(true);
+    try {
+      const selectedRows = staffMembers
+        .filter((m) => selectedStaffIds.includes(Number(m.id)))
+        .map((m) => ({ username: String(m.username || ''), email: String(m.email || '') }));
+      const res = await apiFetch<{
+        message: string;
+        deletedAccounts?: { id: number; username: string | null; email: string }[];
+      }>('/api/admin/staff-members/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          ids: selectedStaffIds,
+          deleteAll: allStaffSelected,
+        }),
+      });
+      const keys = markStaffDeletedInVault(res.deletedAccounts || selectedRows);
+      if (isBootstrapAdmin && keys.length > 0) {
+        await deleteStaffAccountsFromCloud(keys);
+      }
+      setSelectedStaffIds([]);
+      setConfirmBulkDeleteStaff(false);
+      notify(res.message, 'success');
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Failed to delete selected staff accounts.', 'error');
+    } finally {
+      setDeletingStaff(false);
     }
   };
 
@@ -1516,16 +1616,38 @@ export function AdminStaffModule() {
         <div>
           <h2 className="font-display text-2xl font-bold text-white">Store Admin & Staff Accounts</h2>
           <p className="text-xs text-slate-400 mt-1">
-            Only 1 Super Admin account controls everything. Staff accounts get direct access to Inventory, Sales & Orders, and Payments via /staff/login.
+            Only 1 Super Admin account controls everything. Staff accounts stay saved permanently until deleted by the Admin.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => navigate('/staff/login')}
-          className="px-3.5 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-        >
-          Open Staff Login Portal (/staff/login)
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isBootstrapAdmin ? (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await loginWithGoogle();
+                  notify('Cloud Staff Backup connected via Google.', 'success');
+                } catch (err: unknown) {
+                  notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
+                }
+              }}
+              className="px-3.5 py-2 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-xs font-medium text-[#70BEFF] hover:bg-[#0088FF]/20"
+            >
+              Connect Cloud Sync (Google)
+            </button>
+          ) : (
+            <span className="px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[11px] font-medium text-emerald-300">
+              Cloud Staff Sync Active
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => navigate('/staff/login')}
+            className="px-3.5 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+          >
+            Open Staff Login Portal (/staff/login)
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1718,63 +1840,160 @@ export function AdminStaffModule() {
 
           {/* Existing Staff Accounts */}
           <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
-            <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-              <Users className="w-3.5 h-3.5 text-[#0088FF]" />
-              Registered Staff Accounts ({staffMembers.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
+                <Users className="w-3.5 h-3.5 text-[#0088FF]" />
+                Registered Staff Accounts ({staffMembers.length})
+              </h3>
+              {staffMembers.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allStaffSelected}
+                      onChange={() => {
+                        if (allStaffSelected) {
+                          setSelectedStaffIds([]);
+                          setConfirmBulkDeleteStaff(false);
+                        } else {
+                          setSelectedStaffIds(
+                            staffMembers
+                              .map((m) => Number(m.id))
+                              .filter((id) => Number.isFinite(id) && id > 0)
+                          );
+                        }
+                      }}
+                      className="rounded border-white/25 bg-[#07090E] text-[#0088FF]"
+                    />
+                    Select All
+                  </label>
+                  {selectedStaffIds.length > 0 && !confirmBulkDeleteStaff && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBulkDeleteStaff(true)}
+                      className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      {allStaffSelected
+                        ? `Delete All (${selectedStaffIds.length})`
+                        : `Delete Selected (${selectedStaffIds.length})`}
+                    </button>
+                  )}
+                  {confirmBulkDeleteStaff && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingStaff}
+                        onClick={handleBulkDeleteStaff}
+                        className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                      >
+                        {deletingStaff ? 'Deleting...' : 'Confirm Delete'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkDeleteStaff(false)}
+                        className="px-2 py-1 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             {staffMembers.length === 0 ? (
               <p className="text-xs text-slate-400">
                 No staff accounts created yet. Create one above so staff can sign in via /staff/login.
               </p>
             ) : (
               <div className="space-y-3">
-                {staffMembers.map((m) => (
-                  <div
-                    key={String(m.id)}
-                    className="bg-[#07090E] border border-white/10 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-white">{String(m.full_name)}</span>
-                        <span className="font-mono text-emerald-400">@{String(m.username)}</span>
-                        <span
-                          className={
-                            m.status === 'active' ? 'text-emerald-400 uppercase' : 'text-red-400 uppercase'
+                {staffMembers.map((m) => {
+                  const sid = Number(m.id);
+                  const checked = selectedStaffIds.includes(sid);
+                  const confirmingSingle = confirmDeleteStaffId === sid;
+                  return (
+                    <div
+                      key={String(m.id)}
+                      className="bg-[#07090E] border border-white/10 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <label className="flex items-start gap-2.5 cursor-pointer min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedStaffIds((prev) =>
+                              prev.includes(sid) ? prev.filter((item) => item !== sid) : [...prev, sid]
+                            )
                           }
-                        >
-                          [{String(m.status)}]
+                          className="mt-0.5 rounded border-white/25 bg-[#0F131C] text-[#0088FF]"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-white">{String(m.full_name)}</span>
+                            <span className="font-mono text-emerald-400">@{String(m.username)}</span>
+                            <span
+                              className={
+                                m.status === 'active' ? 'text-emerald-400 uppercase' : 'text-red-400 uppercase'
+                              }
+                            >
+                              [{String(m.status)}]
+                            </span>
+                          </div>
+                          <p className="text-slate-400 mt-0.5 truncate">{String(m.email)}</p>
+                        </div>
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2 self-end sm:self-center shrink-0">
+                        <span className="px-2.5 py-1 rounded bg-[#0F131C] border border-white/10 text-[11px] text-slate-300">
+                          Inventory · Sales · Payments
                         </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateStaff(sid, {
+                              status: m.status === 'active' ? 'suspended' : 'active',
+                            })
+                          }
+                          className={`px-2.5 py-1.5 rounded border text-xs ${
+                            m.status === 'active'
+                              ? 'border-amber-500/40 text-amber-300 hover:bg-amber-500/10'
+                              : 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10'
+                          }`}
+                        >
+                          {m.status === 'active' ? 'Suspend' : 'Activate'}
+                        </button>
+                        {confirmingSingle ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={deletingStaff}
+                              onClick={() => handleDeleteStaff(sid)}
+                              className="px-2.5 py-1.5 rounded bg-red-600 text-white text-xs font-semibold hover:bg-red-500 disabled:opacity-50"
+                            >
+                              {deletingStaff ? 'Deleting...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteStaffId(null)}
+                              className="px-2.5 py-1.5 rounded border border-white/15 text-xs text-slate-300 hover:bg-white/5"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteStaffId(sid)}
+                            aria-label="Delete staff account"
+                            className="px-2.5 py-1.5 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-xs inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
                       </div>
-                      <p className="text-slate-400 mt-0.5">{String(m.email)}</p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="px-2.5 py-1 rounded bg-[#0F131C] border border-white/10 text-[11px] text-slate-300">
-                        Inventory · Sales · Payments
-                      </span>
-                      <button
-                        onClick={() =>
-                          handleUpdateStaff(Number(m.id), {
-                            status: m.status === 'active' ? 'suspended' : 'active',
-                          })
-                        }
-                        className={`px-2.5 py-1.5 rounded border text-xs ${
-                          m.status === 'active'
-                            ? 'border-amber-500/40 text-amber-300 hover:bg-amber-500/10'
-                            : 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10'
-                        }`}
-                      >
-                        {m.status === 'active' ? 'Suspend' : 'Activate'}
-                      </button>
-                      <button
-                        onClick={() => handleDeleteStaff(Number(m.id))}
-                        aria-label="Remove staff account"
-                        className="p-1.5 rounded border border-red-500/30 text-red-400 hover:bg-red-500/10"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1813,6 +2032,10 @@ export function AdminSettingsModule() {
     loginWithGoogle,
     logoutGoogle,
     syncProductsToCloudCatalog,
+    syncStaffAccountsToCloud,
+    deleteStaffAccountsFromCloud,
+    cloudStoreContact,
+    syncStoreContactToCloud,
   } = useFirebase();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>('free');
@@ -1850,7 +2073,16 @@ export function AdminSettingsModule() {
       pushStats?: { customer: number; admin: number; staff: number; total: number };
     }>('/api/admin/settings')
       .then((res) => {
-        setSettings(res.settings);
+        const mergedAdminSettings: Record<string, string> = {
+          ...res.settings,
+          store_name: res.settings.store_name || cloudStoreContact?.storeName || 'DAVAO TECH BARGAIN',
+          store_email: res.settings.store_email || cloudStoreContact?.storeEmail || '',
+          store_phone: res.settings.store_phone || cloudStoreContact?.storePhone || '',
+          store_address: res.settings.store_address || cloudStoreContact?.storeAddress || '',
+          facebook_url: res.settings.facebook_url || cloudStoreContact?.facebookUrl || '',
+          messenger_url: res.settings.messenger_url || cloudStoreContact?.messengerUrl || '',
+        };
+        setSettings(mergedAdminSettings);
         setShippingMode(
           res.settings.shipping_mode === 'flat'
             ? 'flat'
@@ -1873,6 +2105,10 @@ export function AdminSettingsModule() {
           setStaffMembers(res.staffMembers);
           const validIds = new Set(res.staffMembers.map((m) => Number(m.id)));
           setSelectedStaffIds((prev) => prev.filter((id) => validIds.has(id)));
+          const upserted = upsertAdminStaffVault(res.staffMembers);
+          if (isBootstrapAdmin && upserted.length > 0) {
+            void syncStaffAccountsToCloud(upserted).catch(() => {});
+          }
         }
         if (res.pushStats) setPushStats(res.pushStats);
       })
@@ -1881,7 +2117,23 @@ export function AdminSettingsModule() {
 
   useEffect(() => {
     load();
+    const onSynced = () => load();
+    window.addEventListener('dtb:staff-synced', onSynced);
+    return () => window.removeEventListener('dtb:staff-synced', onSynced);
   }, []);
+
+  useEffect(() => {
+    if (!cloudStoreContact) return;
+    setSettings((prev) => ({
+      ...prev,
+      store_name: prev.store_name || cloudStoreContact.storeName || 'DAVAO TECH BARGAIN',
+      store_email: prev.store_email || cloudStoreContact.storeEmail || '',
+      store_phone: prev.store_phone || cloudStoreContact.storePhone || '',
+      store_address: prev.store_address || cloudStoreContact.storeAddress || '',
+      facebook_url: prev.facebook_url || cloudStoreContact.facebookUrl || '',
+      messenger_url: prev.messenger_url || cloudStoreContact.messengerUrl || '',
+    }));
+  }, [cloudStoreContact]);
 
   useLiveSync(['inquiries', 'settings'], load);
 
@@ -1893,9 +2145,22 @@ export function AdminSettingsModule() {
     if (deletingStaff) return;
     setDeletingStaff(true);
     try {
-      await apiFetch(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+      const target = staffMembers.find((m) => Number(m.id) === id);
+      const res = await apiFetch<{
+        deletedAccount?: { id: number; username: string | null; email: string };
+      }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+      const removedAccounts = res.deletedAccount
+        ? [res.deletedAccount]
+        : target
+        ? [{ username: String(target.username || ''), email: String(target.email || '') }]
+        : [];
+      const keys = markStaffDeletedInVault(removedAccounts);
+      if (isBootstrapAdmin && keys.length > 0) {
+        await deleteStaffAccountsFromCloud(keys);
+      }
       setConfirmDeleteStaffId(null);
       notify('Staff account deleted.', 'success');
+      window.dispatchEvent(new CustomEvent('dtb:staff-synced'));
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete staff account.', 'error');
@@ -1908,16 +2173,27 @@ export function AdminSettingsModule() {
     if (deletingStaff || selectedStaffIds.length === 0) return;
     setDeletingStaff(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/admin/staff-members/delete', {
+      const selectedRows = staffMembers
+        .filter((m) => selectedStaffIds.includes(Number(m.id)))
+        .map((m) => ({ username: String(m.username || ''), email: String(m.email || '') }));
+      const res = await apiFetch<{
+        message: string;
+        deletedAccounts?: { id: number; username: string | null; email: string }[];
+      }>('/api/admin/staff-members/delete', {
         method: 'POST',
         body: JSON.stringify({
           ids: selectedStaffIds,
           deleteAll: allStaffSelected,
         }),
       });
+      const keys = markStaffDeletedInVault(res.deletedAccounts || selectedRows);
+      if (isBootstrapAdmin && keys.length > 0) {
+        await deleteStaffAccountsFromCloud(keys);
+      }
       setSelectedStaffIds([]);
       setConfirmBulkDeleteStaff(false);
       notify(res.message, 'success');
+      window.dispatchEvent(new CustomEvent('dtb:staff-synced'));
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete selected staff accounts.', 'error');
@@ -1973,7 +2249,7 @@ export function AdminSettingsModule() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const payload = {
+      const payload: Record<string, string> = {
         ...settings,
         shipping_mode: shippingMode,
         shipping_base_fee_centavos: String(
@@ -1990,8 +2266,18 @@ export function AdminSettingsModule() {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      if (isBootstrapAdmin) {
+        await syncStoreContactToCloud({
+          storeName: String(payload.store_name || 'DAVAO TECH BARGAIN'),
+          storeEmail: String(payload.store_email || ''),
+          storePhone: String(payload.store_phone || ''),
+          storeAddress: String(payload.store_address || ''),
+          facebookUrl: String(payload.facebook_url || ''),
+          messengerUrl: String(payload.messenger_url || ''),
+        }).catch(() => false);
+      }
       await refreshSettings();
-      notify('Store & shipping fee settings saved.', 'success');
+      notify('Store contact & shipping fee settings saved.', 'success');
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to save settings.', 'error');
@@ -2002,12 +2288,43 @@ export function AdminSettingsModule() {
     <div className="space-y-8">
       <h2 className="font-display text-2xl font-bold text-white">Store Settings, Inquiries & Audit Logs</h2>
 
-      <form onSubmit={handleSave} className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">Store & Gateway Configuration</h3>
-          <span className="text-xs text-slate-400">
-            PayMongo Secret Key: {settings.paymongo_secret_configured === '1' ? 'Configured in Server Env' : 'Not Configured (Sandbox Mode)'}
-          </span>
+      <form onSubmit={handleSave} className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Store Contact & Gateway Configuration</h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Store Contact fields below appear as clickable, read-only links on the Customer Dashboard footer and Support page.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            {isBootstrapAdmin ? (
+              <span className="text-[11px] text-emerald-400 font-medium">
+                Cloud Contact Sync Active
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const u = await loginWithGoogle();
+                    if (u.email === 'ivanbacrang04@gmail.com') {
+                      notify('Google Cloud Sync connected. Saving settings will also back up Store Contact to cloud.', 'success');
+                    } else {
+                      notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
+                    }
+                  } catch {
+                    notify('Google sign-in cancelled.', 'info');
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25"
+              >
+                Connect Cloud Sync (Google)
+              </button>
+            )}
+            <span className="text-xs text-slate-400">
+              PayMongo Secret Key: {settings.paymongo_secret_configured === '1' ? 'Configured in Server Env' : 'Not Configured (Sandbox Mode)'}
+            </span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -2185,8 +2502,8 @@ export function AdminSettingsModule() {
           )}
         </div>
 
-        <button type="submit" className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold">
-          Save Store Settings
+        <button type="submit" className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB]">
+          Save Store Contact & Settings
         </button>
       </form>
 

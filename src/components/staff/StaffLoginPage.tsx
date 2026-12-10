@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, KeyRound, ShieldAlert, UserCheck, UserPlus } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
+import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import type { UserSession } from '../../shared/types.ts';
 
@@ -39,10 +40,22 @@ export function StaffLoginPage() {
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ identifier, password, portal: 'staff' }),
-      });
+      const restoreSnapshot = findStaffSelfSnapshot(identifier);
+      const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier,
+            password,
+            portal: 'staff',
+            ...(restoreSnapshot ? { restoreSnapshot } : {}),
+          }),
+        }
+      );
+      if (res.staffSnapshot) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Signed in to Staff Portal (@${res.user.username || res.user.fullName}).`, 'success');
       navigate('/staff');
@@ -62,15 +75,21 @@ export function StaffLoginPage() {
     }
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/staff/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          fullName: regFullName,
-          username: regUsername,
-          email: regEmail,
-          password: regPassword,
-        }),
-      });
+      const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+        '/api/auth/staff/register',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: regFullName,
+            username: regUsername,
+            email: regEmail,
+            password: regPassword,
+          }),
+        }
+      );
+      if (res.staffSnapshot) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Staff account @${res.user.username} created and signed in.`, 'success');
       navigate('/staff');

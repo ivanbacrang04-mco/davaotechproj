@@ -1,17 +1,124 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { db } from './db.ts';
+import { db, checkpointDatabase } from './db.ts';
 import { IS_VERCEL } from './paths.ts';
 import {
   hashPassword,
   verifyPassword,
   signAuthToken,
+  signStaffSnapshotToken,
+  verifyStaffSnapshotToken,
   sanitizeText,
   requireCustomerOrStaff,
   type AuthedRequest,
   type TokenPayload,
 } from './security.ts';
 import type { RoleName } from '../shared/types.ts';
+
+export const ALLOWED_STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
+
+export function isStaffTombstoned(email: string, username?: string): boolean {
+  const cleanEmail = sanitizeText(email, 160).toLowerCase();
+  const cleanUsername = sanitizeText(username, 40).toLowerCase().replace(/^@+/, '');
+  if (!cleanEmail && !cleanUsername) return false;
+  const hit = db
+    .prepare(
+      `SELECT 1 FROM deleted_staff_tombstones
+       WHERE (? != '' AND LOWER(email) = ?)
+          OR (? != '' AND LOWER(username) = ?)
+       LIMIT 1`
+    )
+    .get(cleanEmail, cleanEmail, cleanUsername, cleanUsername);
+  return Boolean(hit);
+}
+
+export function buildSignedStaffSnapshotForRow(row: {
+  full_name: string;
+  username: string | null;
+  email: string;
+  role: string;
+  status: string;
+  password_hash: string;
+  created_at?: string;
+}): string | null {
+  if (!row.password_hash || !row.password_hash.includes(':')) return null;
+  const role = ALLOWED_STAFF_ROLES.includes(row.role as (typeof ALLOWED_STAFF_ROLES)[number])
+    ? (row.role as (typeof ALLOWED_STAFF_ROLES)[number])
+    : 'Staff';
+  const username = (row.username || row.email.split('@')[0] || 'staff')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 30);
+  if (username.length < 3) return null;
+  return signStaffSnapshotToken({
+    fullName: row.full_name,
+    username,
+    email: row.email.toLowerCase(),
+    role,
+    status: row.status === 'suspended' ? 'suspended' : 'active',
+    passwordHash: row.password_hash,
+    createdAt: row.created_at,
+    updatedAt: Date.now(),
+  });
+}
+
+export function restoreStaffFromSnapshot(
+  snapshotToken: string,
+  options?: { respectTombstone?: boolean }
+): { id: number; restored: boolean } | null {
+  const payload = verifyStaffSnapshotToken(snapshotToken);
+  if (!payload) return null;
+  if (options?.respectTombstone !== false && isStaffTombstoned(payload.email, payload.username)) {
+    return null;
+  }
+
+  return db.transaction(() => {
+    const existing = db
+      .prepare(
+        `SELECT u.id, u.password_hash, ur.role
+         FROM users u
+         LEFT JOIN user_roles ur ON ur.user_id = u.id
+         WHERE LOWER(u.email) = LOWER(?) OR LOWER(u.username) = LOWER(?)
+         LIMIT 1`
+      )
+      .get(payload.email, payload.username) as
+      | { id: number; password_hash: string; role: string | null }
+      | undefined;
+
+    if (existing) {
+      if (existing.role && !ALLOWED_STAFF_ROLES.includes(existing.role as (typeof ALLOWED_STAFF_ROLES)[number])) {
+        return null;
+      }
+      if (existing.password_hash === '!session-restored') {
+        db.prepare(
+          `UPDATE users
+           SET full_name = ?, username = ?, email = ?, password_hash = ?, status = ?, email_verified = 1, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(payload.fullName, payload.username, payload.email, payload.passwordHash, payload.status, existing.id);
+        db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)').run(existing.id, payload.role);
+        return { id: existing.id, restored: true };
+      }
+      return { id: existing.id, restored: false };
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO users (email, username, password_hash, full_name, email_verified, status, created_at)
+         VALUES (?, ?, ?, ?, 1, ?, COALESCE(?, datetime('now')))`
+      )
+      .run(
+        payload.email,
+        payload.username,
+        payload.passwordHash,
+        payload.fullName,
+        payload.status,
+        payload.createdAt || null
+      );
+    const uid = Number(info.lastInsertRowid);
+    db.prepare('INSERT INTO user_roles (user_id, role) VALUES (?, ?)').run(uid, payload.role);
+    return { id: uid, restored: true };
+  })();
+}
 
 export const authRouter = Router();
 
@@ -52,19 +159,82 @@ export function resolveUserById(uid: number, fallbackPayload?: TokenPayload) {
     | undefined;
   if (!user) {
     if (IS_VERCEL && fallbackPayload && fallbackPayload.uid === uid && fallbackPayload.role) {
-      const permRows = db
-        .prepare('SELECT permission FROM role_permissions WHERE role = ?')
-        .all(fallbackPayload.role) as { permission: string }[];
-      return {
-        id: uid,
-        email: fallbackPayload.email,
-        username: fallbackPayload.username || '',
-        fullName: fallbackPayload.fullName || fallbackPayload.email,
-        phone: fallbackPayload.phone || '',
-        emailVerified: fallbackPayload.emailVerified ?? true,
-        role: fallbackPayload.role,
-        permissions: permRows.map((r) => r.permission),
-      };
+      if (
+        ALLOWED_STAFF_ROLES.includes(fallbackPayload.role as (typeof ALLOWED_STAFF_ROLES)[number]) &&
+        isStaffTombstoned(fallbackPayload.email, fallbackPayload.username)
+      ) {
+        return null;
+      }
+
+      const byEmail = db
+        .prepare('SELECT id, email, username, full_name, phone, email_verified, status FROM users WHERE LOWER(email) = LOWER(?)')
+        .get(fallbackPayload.email) as
+        | { id: number; email: string; username: string | null; full_name: string; phone: string; email_verified: number; status: string }
+        | undefined;
+      if (byEmail) {
+        if (byEmail.status !== 'active') return null;
+        return resolveUserById(byEmail.id);
+      }
+
+      try {
+        const hydratedId = db.transaction(() => {
+          const cleanUsername =
+            sanitizeText(fallbackPayload.username, 40).toLowerCase().replace(/^@+/, '') ||
+            deriveUniqueUsername(fallbackPayload.email.split('@')[0] || 'staff');
+          const idTaken = db.prepare('SELECT id FROM users WHERE id = ?').get(uid);
+          if (!idTaken) {
+            db.prepare(
+              `INSERT INTO users (id, email, username, password_hash, full_name, phone, email_verified, status)
+               VALUES (?, ?, ?, '!session-restored', ?, ?, ?, 'active')`
+            ).run(
+              uid,
+              fallbackPayload.email.toLowerCase(),
+              cleanUsername,
+              fallbackPayload.fullName || fallbackPayload.email,
+              fallbackPayload.phone || '',
+              fallbackPayload.emailVerified === false ? 0 : 1
+            );
+            db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)').run(
+              uid,
+              fallbackPayload.role
+            );
+            return uid;
+          }
+          const info = db
+            .prepare(
+              `INSERT INTO users (email, username, password_hash, full_name, phone, email_verified, status)
+               VALUES (?, ?, '!session-restored', ?, ?, ?, 'active')`
+            )
+            .run(
+              fallbackPayload.email.toLowerCase(),
+              deriveUniqueUsername(cleanUsername),
+              fallbackPayload.fullName || fallbackPayload.email,
+              fallbackPayload.phone || '',
+              fallbackPayload.emailVerified === false ? 0 : 1
+            );
+          const newId = Number(info.lastInsertRowid);
+          db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)').run(
+            newId,
+            fallbackPayload.role
+          );
+          return newId;
+        })();
+        return resolveUserById(hydratedId);
+      } catch {
+        const permRows = db
+          .prepare('SELECT permission FROM role_permissions WHERE role = ?')
+          .all(fallbackPayload.role) as { permission: string }[];
+        return {
+          id: uid,
+          email: fallbackPayload.email,
+          username: fallbackPayload.username || '',
+          fullName: fallbackPayload.fullName || fallbackPayload.email,
+          phone: fallbackPayload.phone || '',
+          emailVerified: fallbackPayload.emailVerified ?? true,
+          role: fallbackPayload.role,
+          permissions: permRows.map((r) => r.permission),
+        };
+      }
     }
     return null;
   }
@@ -316,6 +486,9 @@ authRouter.post('/staff/register', (req, res) => {
 
   const pwHash = hashPassword(password);
   const uid = db.transaction(() => {
+    db.prepare(
+      'DELETE FROM deleted_staff_tombstones WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)'
+    ).run(email, rawUsername);
     const uInfo = db
       .prepare(
         "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
@@ -334,9 +507,20 @@ authRouter.post('/staff/register', (req, res) => {
     return userId;
   })();
 
+  checkpointDatabase();
   const user = resolveUserById(uid)!;
   const token = buildAuthTokenForUser(user);
-  res.status(201).json({ token, user });
+  const staffSnapshot = signStaffSnapshotToken({
+    fullName: user.fullName,
+    username: user.username || rawUsername,
+    email: user.email,
+    role: 'Staff',
+    status: 'active',
+    passwordHash: pwHash,
+    createdAt: new Date().toISOString(),
+    updatedAt: Date.now(),
+  });
+  res.status(201).json({ token, user, staffSnapshot });
 });
 
 // Login endpoint (supports username or Gmail/email for customer storefront and private /admin/login portal)
@@ -414,9 +598,29 @@ authRouter.post('/login', (req, res) => {
     }
   }
 
-  const row = db
+  let row = db
     .prepare('SELECT id, password_hash, status FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?')
     .get(identifier, identifier) as { id: number; password_hash: string; status: string } | undefined;
+
+  if (
+    portal === 'staff' &&
+    (!row || row.password_hash === '!session-restored') &&
+    typeof req.body?.restoreSnapshot === 'string' &&
+    req.body.restoreSnapshot.length > 0
+  ) {
+    const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
+    if (
+      snapPayload &&
+      (snapPayload.email === identifier || snapPayload.username === identifier)
+    ) {
+      const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
+      if (restored) {
+        row = db
+          .prepare('SELECT id, password_hash, status FROM users WHERE id = ?')
+          .get(restored.id) as { id: number; password_hash: string; status: string } | undefined;
+      }
+    }
+  }
 
   if (!row || !verifyPassword(password, row.password_hash)) {
     return res.status(401).json({ error: 'Invalid username/email or password.' });
@@ -471,7 +675,27 @@ authRouter.post('/login', (req, res) => {
     );
   }
 
-  res.json({ token, user });
+  let staffSnapshot: string | undefined;
+  if (portal === 'staff') {
+    const fullRow = db
+      .prepare('SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?')
+      .get(user.id) as
+      | {
+          full_name: string;
+          username: string | null;
+          email: string;
+          status: string;
+          password_hash: string;
+          created_at: string;
+        }
+      | undefined;
+    if (fullRow) {
+      staffSnapshot =
+        buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || undefined;
+    }
+  }
+
+  res.json({ token, user, ...(staffSnapshot ? { staffSnapshot } : {}) });
 });
 
 authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {

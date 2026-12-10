@@ -27,8 +27,8 @@ export function registerSseClient(req: Request, res: Response): void {
   res.flushHeaders?.();
 
   if (IS_VERCEL) {
-    res.write('retry: 10000\n');
-    res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
+    res.write('retry: 60000\n');
+    res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now(), live: false })}\n\n`);
     res.end();
     return;
   }

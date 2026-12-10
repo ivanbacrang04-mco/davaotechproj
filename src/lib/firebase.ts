@@ -113,6 +113,12 @@ export const BLUEPRINT_LIMITS = {
   messageMax: 2000,
   categoryMax: 100,
   brandMax: 100,
+  fullNameMax: 120,
+  usernameMax: 40,
+  credentialTokenMax: 1200,
+  storeNameMax: 120,
+  storeAddressMax: 240,
+  socialUrlMax: 300,
 } as const;
 
 export function sanitizeBlueprintString(raw: string, maxLen: number): string {

@@ -15,6 +15,7 @@ import { useApp } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP } from '../../lib/api.ts';
 import { ProductCard } from './ProductCard.tsx';
+import { StoreContactCards } from './StoreContactCards.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function CustomerAccountPage() {
@@ -1045,48 +1046,14 @@ export function SupportAndAboutPage({ mode }: { mode: 'support' | 'about' }) {
         </div>
 
         <div className="lg:col-span-5 space-y-6">
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-3 text-sm">
-            <h2 className="font-display text-lg font-bold text-white">Official Store Contact</h2>
-            <p className="text-slate-300">
-              Email:{' '}
-              <span className="text-white">
-                {settings.store_email || 'Pending configuration in Admin Settings'}
-              </span>
-            </p>
-            <p className="text-slate-300">
-              Phone:{' '}
-              <span className="text-white">
-                {settings.store_phone || 'Pending configuration in Admin Settings'}
-              </span>
-            </p>
-            <p className="text-slate-300">
-              Address:{' '}
-              <span className="text-white">
-                {settings.store_address || 'Pending configuration in Admin Settings'}
-              </span>
-            </p>
-            <div className="flex gap-4 pt-1">
-              {settings.facebook_url && (
-                <a
-                  href={settings.facebook_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-[#0088FF] hover:underline"
-                >
-                  Official Facebook Page
-                </a>
-              )}
-              {settings.messenger_url && (
-                <a
-                  href={settings.messenger_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-[#0088FF] hover:underline"
-                >
-                  Official Messenger
-                </a>
-              )}
+          <div className="space-y-3">
+            <div>
+              <h2 className="font-display text-lg font-bold text-white">Official Store Contact</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Click any contact channel below to email, call, open directions, or message our team.
+              </p>
             </div>
+            <StoreContactCards variant="support" />
           </div>
 
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4">

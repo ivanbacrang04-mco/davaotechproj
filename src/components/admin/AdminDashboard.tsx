@@ -34,8 +34,16 @@ import {
   CartesianGrid,
 } from 'recharts';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
+import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, downloadOrderInvoicePDF, formatPHP } from '../../lib/api.ts';
 import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
+import {
+  clearPendingCloudDeletes,
+  getAdminStaffVault,
+  getPendingCloudDeletes,
+  getStaffDeletedMap,
+  upsertAdminStaffVault,
+} from '../../lib/staffVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -61,6 +69,12 @@ type AdminTab =
 
 export function AdminDashboard() {
   const { user, authRestoring, logoutSession, navigate, notify } = useApp();
+  const {
+    isBootstrapAdmin,
+    cloudStaffAccounts,
+    syncStaffAccountsToCloud,
+    deleteStaffAccountsFromCloud,
+  } = useFirebase();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -90,6 +104,86 @@ export function AdminDashboard() {
     if (t) setActiveTab(t);
     loadNotifications();
   }, [user]);
+
+  useEffect(() => {
+    if (!user || (user.role !== 'Super Admin' && user.role !== 'Admin')) {
+      return;
+    }
+    let cancelled = false;
+    const reconcileStaffPersistence = async () => {
+      try {
+        if (isBootstrapAdmin) {
+          const pendingDeletes = getPendingCloudDeletes();
+          if (pendingDeletes.length > 0) {
+            await deleteStaffAccountsFromCloud(pendingDeletes);
+            clearPendingCloudDeletes(pendingDeletes);
+          }
+        }
+
+        const deletedMap = getStaffDeletedMap();
+        const cloudEntries = isBootstrapAdmin
+          ? cloudStaffAccounts
+              .filter((c) => !(c.staffKey in deletedMap))
+              .map((c) => ({
+                fullName: c.fullName,
+                username: c.username,
+                email: c.email,
+                role: c.role,
+                status: c.status,
+                staffSnapshot: c.credentialToken,
+              }))
+          : [];
+        if (cloudEntries.length > 0) {
+          upsertAdminStaffVault(cloudEntries);
+        }
+
+        const staffRes = await apiFetch<{ staffMembers?: Record<string, unknown>[] }>('/api/admin/staff');
+        if (cancelled) return;
+        const dbMembers = Array.isArray(staffRes.staffMembers) ? staffRes.staffMembers : [];
+        const dbEmails = new Set(dbMembers.map((m) => String(m.email || '').toLowerCase()));
+        const dbUsernames = new Set(dbMembers.map((m) => String(m.username || '').toLowerCase()));
+
+        const vault = getAdminStaffVault();
+        const missingSnapshots = Object.values(vault)
+          .filter(
+            (v) =>
+              !(v.staffKey in deletedMap) &&
+              !dbEmails.has(v.email.toLowerCase()) &&
+              !dbUsernames.has(v.username.toLowerCase())
+          )
+          .map((v) => v.staffSnapshot);
+
+        let effectiveMembers = dbMembers;
+        if (missingSnapshots.length > 0) {
+          const restored = await apiFetch<{
+            restoredCount: number;
+            staffMembers: Record<string, unknown>[];
+          }>('/api/admin/staff-members/restore', {
+            method: 'POST',
+            body: JSON.stringify({ snapshots: missingSnapshots }),
+          });
+          if (!cancelled && Array.isArray(restored.staffMembers)) {
+            effectiveMembers = restored.staffMembers;
+            if (restored.restoredCount > 0) {
+              window.dispatchEvent(new CustomEvent('dtb:staff-synced'));
+            }
+          }
+        }
+
+        const mergedVaultEntries = upsertAdminStaffVault(effectiveMembers);
+        if (isBootstrapAdmin && mergedVaultEntries.length > 0) {
+          await syncStaffAccountsToCloud(mergedVaultEntries);
+        }
+      } catch {
+        // ignore transient sync error
+      }
+    };
+
+    void reconcileStaffPersistence();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isBootstrapAdmin, cloudStaffAccounts, syncStaffAccountsToCloud, deleteStaffAccountsFromCloud]);
 
   useLiveSync(['orders', 'payments', 'inventory', 'inquiries'], loadNotifications);
 

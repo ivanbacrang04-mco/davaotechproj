@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Cpu } from 'lucide-react';
 
 export function BrandLogoMark({ className = 'w-5 h-5' }: { className?: string }) {
@@ -31,11 +31,8 @@ export function ProductImage({
   alt: string;
   className?: string;
 }) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = Boolean(src && failedSrc === src);
 
   if (!src || failed) {
     return (
@@ -48,11 +45,11 @@ export function ProductImage({
 
   return (
     <img
-      key={src}
       src={src}
       alt={alt}
+      decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className={className}
     />
   );

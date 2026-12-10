@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { apiFetch, getAuthToken, setAuthToken } from '../lib/api.ts';
 import { useFirebase } from './FirebaseContext.tsx';
 import type { CartItemView, Product, StoreSettings, UserSession } from '../shared/types.ts';
@@ -83,7 +83,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser, cloudWishlist, toggleCloudWishlist } = useFirebase();
+  const { firebaseUser, cloudWishlist, toggleCloudWishlist, cloudStoreContact } = useFirebase();
   const [route, setRoute] = useState<string>(() => window.location.pathname + window.location.search);
   const [user, setUser] = useState<UserSession | null>(null);
   const [authRestoring, setAuthRestoring] = useState<boolean>(() => Boolean(getAuthToken()));
@@ -271,7 +271,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    es.addEventListener('connected', () => {
+    es.addEventListener('connected', (msg) => {
+      try {
+        const parsed = JSON.parse((msg as MessageEvent).data || '{}') as { live?: boolean };
+        if (parsed.live === false) {
+          es.close();
+          return;
+        }
+      } catch {
+        // ignore parse issues and treat as live stream
+      }
       if (hasConnectedOnce) {
         dispatchSync({
           topics: ['products', 'inventory', 'orders', 'payments', 'inquiries', 'settings'],
@@ -569,6 +578,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const mergedSettings = useMemo<Partial<StoreSettings>>(() => {
+    if (!cloudStoreContact) return settings;
+    return {
+      ...settings,
+      store_name: cloudStoreContact.storeName || settings.store_name || 'DAVAO TECH BARGAIN',
+      store_email: cloudStoreContact.storeEmail ?? settings.store_email ?? '',
+      store_phone: cloudStoreContact.storePhone ?? settings.store_phone ?? '',
+      store_address: cloudStoreContact.storeAddress ?? settings.store_address ?? '',
+      facebook_url: cloudStoreContact.facebookUrl ?? settings.facebook_url ?? '',
+      messenger_url: cloudStoreContact.messengerUrl ?? settings.messenger_url ?? '',
+    };
+  }, [settings, cloudStoreContact]);
+
   return (
     <AppContext.Provider
       value={{
@@ -579,7 +601,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         loginSession,
         logoutSession,
         refreshMe,
-        settings,
+        settings: mergedSettings,
         refreshSettings,
         categories,
         refreshCategories,

@@ -110,4 +110,21 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     expected: 'PERMISSION_DENIED',
     reason: 'Non-admin updates are blocked when existing().status == Resolved',
   },
+  {
+    id: 13,
+    name: 'Non-Admin Read or Mutation on StaffAccountRecord Vault',
+    targetPath: '/staffAccounts/staff_maria',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Only verified store admin (isAdmin / isBootstrapAdmin) may access /staffAccounts',
+  },
+  {
+    id: 14,
+    name: 'Non-Admin Mutation on Public StoreContactSettings',
+    targetPath: '/storeSettings/public',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Customers have read-only single-doc get access; only verified Store Admin can modify /storeSettings/public',
+  },
 ];
+

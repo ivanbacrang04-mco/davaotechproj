@@ -50,6 +50,52 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidStaffAccountRecord(data, staffKey) {
+      return data.keys().hasAll([
+          'staffKey', 'fullName', 'username', 'email',
+          'role', 'status', 'credentialToken', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'staffKey', 'fullName', 'username', 'email',
+          'role', 'status', 'credentialToken', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.staffKey) &&
+        data.staffKey == staffKey &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        data.username is string && data.username.size() >= 3 && data.username.size() <= 40 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.role in ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] &&
+        data.status in ['active', 'suspended'] &&
+        data.credentialToken is string && data.credentialToken.size() >= 16 && data.credentialToken.size() <= 1200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreContactSettings(data, settingId) {
+      return data.keys().hasAll([
+          'settingId', 'storeName', 'storeEmail', 'storePhone',
+          'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'settingId', 'storeName', 'storeEmail', 'storePhone',
+          'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+        ]) &&
+        data.settingId is string &&
+        data.settingId.size() >= 1 &&
+        data.settingId.size() <= 32 &&
+        data.settingId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.settingId == settingId &&
+        data.storeName is string && data.storeName.size() <= 120 &&
+        data.storeEmail is string && data.storeEmail.size() <= 160 &&
+        data.storePhone is string && data.storePhone.size() <= 40 &&
+        data.storeAddress is string && data.storeAddress.size() <= 240 &&
+        data.facebookUrl is string && data.facebookUrl.size() <= 300 &&
+        (data.facebookUrl == '' || data.facebookUrl.matches('^https?://.+')) &&
+        data.messengerUrl is string && data.messengerUrl.size() <= 300 &&
+        (data.messengerUrl == '' || data.messengerUrl.matches('^https?://.+')) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidUserPublicProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'photoUrl', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'updatedAt']) &&
@@ -168,6 +214,48 @@ service cloud.firestore {
         incoming().uid == userId &&
         incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    // Persistent Staff Account Vault (strictly verified Store Admin read/write/delete)
+    match /staffAccounts/{staffKey} {
+      allow get: if isValidId(staffKey) && isAdmin();
+      allow list: if isBootstrapAdmin();
+      allow create: if isValidId(staffKey) &&
+        isAdmin() &&
+        isValidStaffAccountRecord(incoming(), staffKey) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(staffKey) &&
+        isAdmin() &&
+        isValidStaffAccountRecord(incoming(), staffKey) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'username', 'email', 'role', 'status', 'credentialToken', 'updatedAt'
+        ]) &&
+        incoming().staffKey == existing().staffKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(staffKey) && isAdmin();
+    }
+
+    // Public Store Contact Settings (read-only single doc for customers; strictly Store Admin editable)
+    match /storeSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'public' && request.time != null;
+      allow list: if false;
+      allow create: if isValidId(settingId) &&
+        settingId == 'public' &&
+        isAdmin() &&
+        isValidStoreContactSettings(incoming(), settingId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) &&
+        settingId == 'public' &&
+        isAdmin() &&
+        isValidStoreContactSettings(incoming(), settingId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'storeEmail', 'storePhone', 'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+        ]) &&
+        incoming().settingId == existing().settingId &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     // Split Collection Strategy: User Profiles, Private PII, Wishlist, and Saved Addresses
