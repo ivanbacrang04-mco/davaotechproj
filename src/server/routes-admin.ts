@@ -7,6 +7,7 @@ import { getUploadsRootDir } from './paths.ts';
 import { requireAuth } from './routes-auth.ts';
 import {
   hashPassword,
+  verifyPassword,
   requirePermission,
   sanitizeText,
   isValidHttpUrl,
@@ -1593,6 +1594,110 @@ adminRouter.delete('/staff-members/:id', requirePermission('staff.manage'), (req
   res.json({ message: 'Staff account removed.' });
 });
 
+adminRouter.post('/staff-members/delete', requirePermission('staff.manage'), (req: AuthedRequest, res) => {
+  const deleteAll = Boolean(req.body?.deleteAll);
+  const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = Array.from(
+    new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  );
+
+  if (!deleteAll && ids.length === 0) {
+    return res.status(400).json({ error: 'Select at least one staff account to delete.' });
+  }
+
+  const targetRows = deleteAll
+    ? (db
+        .prepare(
+          `SELECT u.id, u.username, ur.role
+           FROM users u JOIN user_roles ur ON ur.user_id = u.id
+           WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+        )
+        .all() as { id: number; username: string; role: string }[])
+    : (db
+        .prepare(
+          `SELECT u.id, u.username, ur.role
+           FROM users u JOIN user_roles ur ON ur.user_id = u.id
+           WHERE u.id IN (${ids.map(() => '?').join(',')})
+             AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+        )
+        .all(...ids) as { id: number; username: string; role: string }[]);
+
+  if (targetRows.length === 0) {
+    return res.status(404).json({ error: 'No matching staff accounts found.' });
+  }
+
+  db.transaction(() => {
+    const delStmt = db.prepare('DELETE FROM users WHERE id = ?');
+    for (const row of targetRows) {
+      delStmt.run(row.id);
+    }
+  })();
+
+  logAudit(req, 'BULK_DELETE_STAFF_ACCOUNTS', 'users', targetRows.map((r) => r.id).join(','), {
+    count: targetRows.length,
+    usernames: targetRows.map((r) => r.username),
+  });
+
+  res.json({
+    deletedCount: targetRows.length,
+    message:
+      targetRows.length === 1
+        ? 'Staff account removed.'
+        : `Removed ${targetRows.length} staff accounts.`,
+  });
+});
+
+adminRouter.delete('/account', requirePermission('settings.manage'), (req: AuthedRequest, res) => {
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const confirmText = sanitizeText(req.body?.confirmText, 20).toUpperCase();
+
+  if (confirmText !== 'DELETE') {
+    return res.status(400).json({ error: 'Type DELETE to confirm removing your Admin account.' });
+  }
+  if (!password) {
+    return res.status(400).json({ error: 'Current Admin password is required.' });
+  }
+
+  const adminRow = db
+    .prepare(
+      `SELECT u.id, u.email, u.username, u.password_hash, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE u.id = ? AND ur.role IN ('Super Admin', 'Admin')
+       LIMIT 1`
+    )
+    .get(req.authUser!.id) as
+    | { id: number; email: string; username: string | null; password_hash: string; role: string }
+    | undefined;
+
+  if (!adminRow) {
+    return res.status(404).json({ error: 'Admin account record not found.' });
+  }
+
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+  const passwordValid =
+    verifyPassword(password, adminRow.password_hash) ||
+    Boolean(envPasscode && password === envPasscode);
+
+  if (!passwordValid) {
+    return res.status(401).json({ error: 'Incorrect Admin password.' });
+  }
+
+  db.transaction(() => {
+    logAudit(req, 'DELETE_ADMIN_SELF_ACCOUNT', 'users', String(adminRow.id), {
+      email: adminRow.email,
+      username: adminRow.username,
+      role: adminRow.role,
+    });
+    db.prepare('DELETE FROM users WHERE id = ?').run(adminRow.id);
+  })();
+
+  res.json({
+    ok: true,
+    message: 'Admin account deleted. You can create a new Super Admin account on /admin/login.',
+  });
+});
+
 adminRouter.post('/staff', requirePermission('staff.manage'), (_req: AuthedRequest, res) => {
   return res.status(403).json({
     error: 'Single-admin policy is active: only 1 Admin account is permitted. Use /staff-members to create Staff accounts.',
@@ -1619,8 +1724,17 @@ adminRouter.get('/settings', requirePermission('settings.manage'), (_req, res) =
   settings.paymongo_secret_configured = isPayMongoConfigured() ? '1' : '0';
   const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 100').all();
   const inquiries = db.prepare('SELECT * FROM support_inquiries ORDER BY created_at DESC LIMIT 60').all();
+  const staffMembers = db
+    .prepare(
+      `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+       ORDER BY u.id DESC`
+    )
+    .all();
   const pushStats = getPushStats();
-  res.json({ settings, auditLogs, inquiries, pushStats });
+  res.json({ settings, auditLogs, inquiries, staffMembers, pushStats });
 });
 
 adminRouter.put('/settings', requirePermission('settings.manage'), (req: AuthedRequest, res) => {

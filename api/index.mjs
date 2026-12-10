@@ -1,0 +1,5679 @@
+// src/server/app.ts
+import "dotenv/config";
+import express from "express";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import fs5 from "node:fs";
+import path5 from "node:path";
+
+// src/server/db.ts
+import Database from "better-sqlite3";
+import fs2 from "node:fs";
+import path2 from "node:path";
+
+// src/server/paths.ts
+import fs from "node:fs";
+import path from "node:path";
+var IS_VERCEL = Boolean(process.env.VERCEL);
+function getBundledDataDir() {
+  return path.resolve(process.cwd(), "data");
+}
+function getWritableDataDir() {
+  if (IS_VERCEL) {
+    const tmpDir = "/tmp/dtb_data";
+    fs.mkdirSync(tmpDir, { recursive: true });
+    return tmpDir;
+  }
+  const localDir = getBundledDataDir();
+  fs.mkdirSync(localDir, { recursive: true });
+  return localDir;
+}
+function getUploadsRootDir() {
+  const dir = path.join(getWritableDataDir(), "uploads");
+  fs.mkdirSync(path.join(dir, "products"), { recursive: true });
+  return dir;
+}
+
+// src/server/db.ts
+function resolveDatabasePath() {
+  if (process.env.DB_PATH?.trim()) {
+    const customPath = path2.resolve(process.cwd(), process.env.DB_PATH.trim());
+    fs2.mkdirSync(path2.dirname(customPath), { recursive: true });
+    return customPath;
+  }
+  if (IS_VERCEL) {
+    const writableDbPath = path2.join(getWritableDataDir(), "circuit_enthusiast.db");
+    if (!fs2.existsSync(writableDbPath)) {
+      const bundledDbPath = path2.join(getBundledDataDir(), "circuit_enthusiast.db");
+      if (fs2.existsSync(bundledDbPath)) {
+        fs2.copyFileSync(bundledDbPath, writableDbPath);
+        for (const suffix of ["-wal", "-shm"]) {
+          if (fs2.existsSync(bundledDbPath + suffix)) {
+            fs2.copyFileSync(bundledDbPath + suffix, writableDbPath + suffix);
+          }
+        }
+      }
+    }
+    return writableDbPath;
+  }
+  const localDbPath = path2.join(getWritableDataDir(), "circuit_enthusiast.db");
+  fs2.mkdirSync(path2.dirname(localDbPath), { recursive: true });
+  return localDbPath;
+}
+var dbPath = resolveDatabasePath();
+var db = new Database(dbPath);
+db.pragma(IS_VERCEL ? "journal_mode = DELETE" : "journal_mode = WAL");
+db.pragma("foreign_keys = ON");
+function initializeDatabase() {
+  const schemaPath = path2.resolve(process.cwd(), "migrations", "001_schema_sqlite.sql");
+  const schemaSql = fs2.readFileSync(schemaPath, "utf8");
+  db.exec(schemaSql);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS support_inquiries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      inquiry_type TEXT NOT NULL DEFAULT 'General',
+      reference_code TEXT DEFAULT '',
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'In Progress', 'Resolved')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      audience TEXT NOT NULL DEFAULT 'customer' CHECK (audience IN ('customer', 'admin', 'staff')),
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      order_number TEXT DEFAULT '',
+      user_agent TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_push_subs_audience ON push_subscriptions(audience);
+    CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_push_subs_order ON push_subscriptions(order_number);
+
+    CREATE TABLE IF NOT EXISTS uploaded_assets (
+      filename TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      data BLOB NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS product_categories (
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+      PRIMARY KEY (product_id, category_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_product_categories_cat ON product_categories(category_id);
+  `);
+  const userCols = db.prepare("PRAGMA table_info(users)").all();
+  if (!userCols.some((c) => c.name === "username")) {
+    db.exec("ALTER TABLE users ADD COLUMN username TEXT;");
+  }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE) WHERE username IS NOT NULL;"
+  );
+  const usersMissingUsername = db.prepare("SELECT id, email, full_name FROM users WHERE username IS NULL OR TRIM(username) = ''").all();
+  for (const u of usersMissingUsername) {
+    const emailPrefix = (u.email.split("@")[0] || u.full_name || `user${u.id}`).toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 24);
+    const base = emailPrefix.length >= 3 ? emailPrefix : `user_${u.id}`;
+    let candidate = base;
+    let suffix = 1;
+    while (db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?").get(candidate, u.id)) {
+      candidate = `${base.slice(0, 20)}_${suffix++}`;
+    }
+    db.prepare("UPDATE users SET username = ? WHERE id = ?").run(candidate, u.id);
+  }
+  const userRolesMeta = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_roles'").get();
+  if (userRolesMeta?.sql && !userRolesMeta.sql.includes("'Staff'")) {
+    db.pragma("foreign_keys = OFF");
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE user_roles_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role TEXT NOT NULL CHECK (role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff', 'Customer')),
+            assigned_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(user_id, role)
+          );
+          INSERT INTO user_roles_new (id, user_id, role, assigned_by, created_at)
+          SELECT id, user_id, role, assigned_by, created_at FROM user_roles;
+          DROP TABLE user_roles;
+          ALTER TABLE user_roles_new RENAME TO user_roles;
+        `);
+      })();
+    } finally {
+      db.pragma("foreign_keys = ON");
+    }
+  }
+  const paymentsMeta = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'").get();
+  if (paymentsMeta?.sql && (!paymentsMeta.sql.includes("'BPI'") || !paymentsMeta.sql.includes("'Cash on Delivery'") || !paymentsMeta.sql.includes("'Cash Payment'"))) {
+    db.pragma("foreign_keys = OFF");
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE payments_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            transaction_ref TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL DEFAULT 'PayMongo',
+            checkout_session_id TEXT,
+            payment_intent_id TEXT,
+            payment_method TEXT NOT NULL CHECK (payment_method IN ('GCash', 'BPI', 'Cash on Delivery', 'Cash Payment', 'Maya', 'Credit Card', 'Debit Card', 'QR Ph')),
+            amount_centavos INTEGER NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'PHP',
+            status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded')),
+            is_simulated INTEGER NOT NULL DEFAULT 0,
+            raw_metadata_json TEXT DEFAULT '{}',
+            verified_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+          INSERT INTO payments_new (
+            id, order_id, transaction_ref, provider, checkout_session_id, payment_intent_id,
+            payment_method, amount_centavos, currency, status, is_simulated,
+            raw_metadata_json, verified_at, created_at, updated_at
+          )
+          SELECT
+            id, order_id, transaction_ref, provider, checkout_session_id, payment_intent_id,
+            payment_method, amount_centavos, currency, status, is_simulated,
+            raw_metadata_json, verified_at, created_at, updated_at
+          FROM payments;
+          DROP TABLE payments;
+          ALTER TABLE payments_new RENAME TO payments;
+          CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+        `);
+      })();
+    } finally {
+      db.pragma("foreign_keys = ON");
+    }
+  }
+  const shippingCols = db.prepare("PRAGMA table_info(shipping)").all();
+  const shippingColAdds = [
+    ["customer_lat", "REAL"],
+    ["customer_lng", "REAL"],
+    ["rider_lat", "REAL"],
+    ["rider_lng", "REAL"],
+    ["rider_heading", "REAL"],
+    ["rider_name", "TEXT DEFAULT ''"],
+    ["rider_phone", "TEXT DEFAULT ''"],
+    ["rider_status", "TEXT DEFAULT ''"],
+    ["rider_updated_at", "TEXT"]
+  ];
+  for (const [colName, colDef] of shippingColAdds) {
+    if (!shippingCols.some((c) => c.name === colName)) {
+      db.exec(`ALTER TABLE shipping ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+  seedRolePermissions();
+  seedStoreSettings();
+  seedCatalogAndDemoData();
+  db.exec(`
+    INSERT OR IGNORE INTO product_categories (product_id, category_id)
+    SELECT id, category_id FROM products WHERE category_id IS NOT NULL;
+  `);
+}
+function seedRolePermissions() {
+  const matrix = {
+    "Super Admin": [["*", "Full unrestricted platform access"]],
+    Admin: [
+      ["dashboard.view", "View analytics overview"],
+      ["products.manage", "Create, edit, delete products"],
+      ["inventory.manage", "Adjust stock and inspect logs"],
+      ["orders.manage", "Confirm, update status, cancel orders"],
+      ["payments.view", "View payment ledger"],
+      ["payments.verify", "Verify PayMongo payment status"],
+      ["payments.refund", "Process PayMongo refunds"],
+      ["customers.manage", "View and manage customer accounts"],
+      ["promotions.manage", "Manage promotions and coupon codes"],
+      ["reports.export", "Generate and export PDF/Excel reports"],
+      ["staff.manage", "Create and manage staff accounts"],
+      ["settings.manage", "Update store settings"]
+    ],
+    Staff: [
+      ["dashboard.view", "View staff operations queue"],
+      ["orders.manage", "Process orders, sales fulfillment, and courier tracking"],
+      ["inventory.manage", "Perform stock-in, stock-out, and view inventory logs"],
+      ["payments.view", "Review payment transactions"],
+      ["payments.verify", "Verify PayMongo payment status"],
+      ["customers.manage", "View and update customer inquiries"]
+    ],
+    "Sales Staff": [
+      ["dashboard.view", "View sales overview"],
+      ["orders.manage", "Process orders and add tracking numbers"],
+      ["customers.manage", "View customer order inquiries"],
+      ["promotions.manage", "View and apply promotions"],
+      ["reports.export", "Export order and sales reports"]
+    ],
+    "Inventory Staff": [
+      ["dashboard.view", "View inventory overview"],
+      ["products.manage", "Manage product specifications and stock"],
+      ["inventory.manage", "Perform stock-in, stock-out, and view logs"],
+      ["reports.export", "Export inventory stock reports"]
+    ],
+    "Payment Staff": [
+      ["dashboard.view", "View payment summary"],
+      ["payments.view", "Review payment transactions"],
+      ["payments.verify", "Verify PayMongo payment status"],
+      ["payments.refund", "Process eligible refunds"],
+      ["orders.manage", "Update order payment states"],
+      ["reports.export", "Export financial and refund reports"]
+    ]
+  };
+  const count = db.prepare("SELECT COUNT(*) as c FROM role_permissions").get().c;
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO role_permissions (role, permission, description) VALUES (?, ?, ?)"
+  );
+  const tx = db.transaction(() => {
+    if (count === 0) {
+      for (const [role, perms] of Object.entries(matrix)) {
+        for (const [perm, desc] of perms) {
+          insert.run(role, perm, desc);
+        }
+      }
+    } else {
+      for (const [perm, desc] of matrix.Staff) {
+        insert.run("Staff", perm, desc);
+      }
+    }
+  });
+  tx();
+}
+function seedStoreSettings() {
+  const defaults = [
+    ["store_name", "DAVAO TECH BARGAIN"],
+    ["store_tagline", "Precision PC Hardware & Custom Engineering"],
+    ["store_email", ""],
+    ["store_phone", ""],
+    ["store_address", "Davao City, Philippines"],
+    ["facebook_url", ""],
+    ["messenger_url", ""],
+    ["shipping_mode", "free"],
+    ["shipping_base_fee_centavos", "0"],
+    ["shipping_flat_fee_centavos", "0"],
+    ["free_shipping_threshold_centavos", "0"],
+    ["tax_rate_percent", "12"],
+    ["paymongo_mode", process.env.PAYMONGO_MODE || "test"],
+    ["notify_email_enabled", "1"],
+    ["gcash_enabled", "1"],
+    ["gcash_mode", "direct_qr"],
+    ["gcash_account_name", ""],
+    ["gcash_account_number", ""],
+    ["gcash_qr_url", ""],
+    ["gcash_instructions", "Scan the GCash QR code or send exact amount, then enter your GCash Reference No. below."],
+    ["bpi_enabled", "1"],
+    ["bpi_account_name", ""],
+    ["bpi_account_number", ""],
+    ["bpi_qr_url", ""],
+    ["bpi_instructions", "Scan the BPI QR code or transfer to our BPI account, then enter your BPI Reference No. below."],
+    ["cod_enabled", "1"],
+    ["cash_payment_enabled", "1"]
+  ];
+  const stmt = db.prepare(
+    "INSERT OR IGNORE INTO store_settings (setting_key, setting_value) VALUES (?, ?)"
+  );
+  for (const [k, v] of defaults) {
+    stmt.run(k, v);
+  }
+  const freeApplied = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'shipping_free_default_applied'").get();
+  if (!freeApplied) {
+    const upsert = db.prepare(
+      `INSERT INTO store_settings (setting_key, setting_value) VALUES (?, ?)
+       ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value`
+    );
+    upsert.run("shipping_mode", "free");
+    upsert.run("shipping_base_fee_centavos", "0");
+    upsert.run("shipping_flat_fee_centavos", "0");
+    upsert.run("free_shipping_threshold_centavos", "0");
+    upsert.run("shipping_free_default_applied", "1");
+  }
+  db.prepare(
+    "UPDATE store_settings SET setting_value = 'DAVAO TECH BARGAIN' WHERE setting_key = 'store_name' AND setting_value LIKE 'CIRCUIT ENTHUSIAST%'"
+  ).run();
+  db.prepare(
+    "UPDATE brands SET name = 'Davao Tech Bargain', slug = 'davao-tech-bargain' WHERE slug = 'circuit-enthusiast'"
+  ).run();
+  db.prepare(
+    "UPDATE products SET name = 'Davao Tech Bargain Apex 4080S Custom Gaming PC', slug = 'davao-tech-bargain-apex-4080s-pc' WHERE sku = 'CE-SYS-APEX90' AND name LIKE 'Circuit Enthusiast%'"
+  ).run();
+}
+function seedCatalogAndDemoData() {
+  const categoriesSeed = [
+    // LAPTOPS (Primary Focus)
+    ["LAPTOPS", "Gaming Laptops", "gaming-laptops", 1],
+    ["LAPTOPS", "Office Laptops", "office-laptops", 2],
+    ["LAPTOPS", "Mall Pull-Out Units", "mall-pull-out-units", 3],
+    ["LAPTOPS", "MacBooks & Ultrabooks", "macbooks-ultrabooks", 4],
+    ["LAPTOPS", "Budget Laptops", "budget-laptops", 5],
+    ["LAPTOPS", "Brand New Laptops", "brand-new-laptops", 6],
+    ["LAPTOPS", "Pre-Owned / Surplus Laptops", "pre-owned-laptops", 7],
+    ["LAPTOPS", "Trade-In & Clearance Units", "trade-in-units", 8],
+    // DESKTOP
+    ["DESKTOP", "Gaming Desktop PC", "gaming-pc", 9],
+    ["DESKTOP", "Office & Work Desktop PC", "office-pc", 10],
+    ["DESKTOP", "Mini PC & Compact Systems", "mini-pc", 11],
+    ["DESKTOP", "All-in-One PC", "all-in-one-pc", 12],
+    // PARTS & OTHERS
+    ["PARTS & OTHERS", "Processor / CPU", "cpu", 12],
+    ["PARTS & OTHERS", "Graphics Card / GPU", "gpu", 13],
+    ["PARTS & OTHERS", "Motherboard", "motherboard", 14],
+    ["PARTS & OTHERS", "Laptop & Desktop RAM", "ram", 15],
+    ["PARTS & OTHERS", "NVMe & SATA SSD", "ssd", 16],
+    ["PARTS & OTHERS", "HDD Storage", "hdd", 17],
+    ["PARTS & OTHERS", "Power Supply (PSU)", "psu", 18],
+    ["PARTS & OTHERS", "CPU Cooler & Fans", "cpu-cooler", 19],
+    ["PARTS & OTHERS", "Computer Case", "computer-case", 20],
+    // MONITORS & ACCESSORIES
+    ["MONITORS & ACCESSORIES", "Monitors", "gaming-monitor", 21],
+    ["MONITORS & ACCESSORIES", "Keyboards & Mice", "gaming-keyboard", 22],
+    ["MONITORS & ACCESSORIES", "Headsets & Audio", "gaming-headset", 23],
+    ["MONITORS & ACCESSORIES", "Laptop Chargers & Batteries", "laptop-chargers", 24],
+    ["MONITORS & ACCESSORIES", "Laptop Bags, Sleeves & Stands", "laptop-bags", 25],
+    ["MONITORS & ACCESSORIES", "USB Hubs, Cables & Adapters", "usb-hub", 26],
+    ["MONITORS & ACCESSORIES", "Webcams, Speakers & Misc", "other-accessories", 27]
+  ];
+  const brandsSeed = [
+    ["Lenovo", "lenovo", "China"],
+    ["Dell", "dell", "USA"],
+    ["HP", "hp", "USA"],
+    ["Acer", "acer", "Taiwan"],
+    ["ASUS", "asus", "Taiwan"],
+    ["ASUS ROG", "asus-rog", "Taiwan"],
+    ["Apple", "apple", "USA"],
+    ["MSI", "msi", "Taiwan"],
+    ["Razer", "razer", "USA"],
+    ["Gigabyte", "gigabyte", "Taiwan"],
+    ["AMD", "amd", "USA"],
+    ["Intel", "intel", "USA"],
+    ["NVIDIA", "nvidia", "USA"],
+    ["Samsung", "samsung", "South Korea"],
+    ["Kingston", "kingston", "USA"],
+    ["Corsair", "corsair", "USA"],
+    ["Logitech", "logitech", "Switzerland"],
+    ["Anker", "anker", "China"],
+    ["Davao Tech Bargain", "davao-tech-bargain", "Philippines"]
+  ];
+  const insertBrandIgnore = db.prepare(
+    "INSERT OR IGNORE INTO brands (name, slug, country) VALUES (?, ?, ?)"
+  );
+  const existingCats = db.prepare("SELECT COUNT(*) as c FROM categories").get().c;
+  const existingProducts = db.prepare("SELECT COUNT(*) as c FROM products").get().c;
+  const catSchemaRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'categories'").get();
+  const hasOldConstraint = Boolean(catSchemaRow?.sql?.includes("COMPUTER COMPONENTS"));
+  const hasOldGroup = Boolean(
+    db.prepare("SELECT 1 FROM categories WHERE parent_group = 'COMPUTER COMPONENTS' LIMIT 1").get()
+  );
+  if ((hasOldConstraint || hasOldGroup) && existingProducts === 0) {
+    const migrateTx = db.transaction(() => {
+      if (hasOldConstraint) {
+        db.exec(`
+          DROP TABLE IF EXISTS categories;
+          CREATE TABLE categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_group TEXT NOT NULL,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            description TEXT DEFAULT '',
+            display_order INTEGER NOT NULL DEFAULT 0
+          );
+        `);
+      } else {
+        db.prepare("DELETE FROM categories").run();
+      }
+      const insertCat = db.prepare(
+        "INSERT INTO categories (parent_group, name, slug, display_order) VALUES (?, ?, ?, ?)"
+      );
+      for (const [group, name, slug, order] of categoriesSeed) {
+        insertCat.run(group, name, slug, order);
+      }
+      for (const [name, slug, country] of brandsSeed) {
+        insertBrandIgnore.run(name, slug, country);
+      }
+      db.prepare(
+        "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+      ).run();
+    });
+    migrateTx();
+    return;
+  }
+  if (existingCats > 0) {
+    const v2Done = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'cat_v2_migrated'").get();
+    if (!v2Done) {
+      db.transaction(() => {
+        db.prepare(
+          "UPDATE categories SET parent_group = 'GAMING LAPTOPS' WHERE parent_group = 'GAMING & OFFICE LAPTOPS'"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'DESKTOP PCS' WHERE parent_group = 'DESKTOP PCS & SYSTEMS'"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'PARTS & OTHERS' WHERE parent_group = 'PARTS & UPGRADES'"
+        ).run();
+        const officeCat = db.prepare("SELECT id FROM categories WHERE slug = 'office-laptops'").get();
+        if (officeCat) {
+          const gamingCat = db.prepare("SELECT id FROM categories WHERE slug = 'gaming-laptops' LIMIT 1").get();
+          if (gamingCat) {
+            db.prepare("UPDATE products SET category_id = ? WHERE category_id = ?").run(
+              gamingCat.id,
+              officeCat.id
+            );
+          }
+          db.prepare("DELETE FROM categories WHERE id = ?").run(officeCat.id);
+        }
+        const mallPullOut = db.prepare("SELECT id FROM categories WHERE slug = 'mall-pull-out-units'").get();
+        if (!mallPullOut) {
+          db.prepare(
+            "INSERT INTO categories (parent_group, name, slug, display_order) VALUES ('GAMING LAPTOPS', 'Mall Pull-Out Units', 'mall-pull-out-units', 2)"
+          ).run();
+        } else {
+          db.prepare(
+            "UPDATE categories SET parent_group = 'GAMING LAPTOPS', display_order = 2 WHERE id = ?"
+          ).run(mallPullOut.id);
+        }
+        db.prepare(
+          "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+        ).run();
+      })();
+    }
+    const v3Done = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'cat_v3_migrated'").get();
+    if (!v3Done) {
+      db.transaction(() => {
+        db.prepare(
+          "UPDATE categories SET parent_group = 'LAPTOPS' WHERE parent_group IN ('GAMING LAPTOPS', 'GAMING & OFFICE LAPTOPS')"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET parent_group = 'DESKTOP' WHERE parent_group IN ('DESKTOP PCS', 'DESKTOP PCS & SYSTEMS')"
+        ).run();
+        db.prepare(
+          "UPDATE categories SET name = 'Budget Laptops' WHERE slug = 'budget-laptops' OR name = 'Student & Budget Laptops'"
+        ).run();
+        const officeCat = db.prepare(
+          "SELECT id FROM categories WHERE slug = 'office-laptops' OR (parent_group = 'LAPTOPS' AND LOWER(name) = 'office laptops')"
+        ).get();
+        if (!officeCat) {
+          db.prepare(
+            "INSERT INTO categories (parent_group, name, slug, display_order) VALUES ('LAPTOPS', 'Office Laptops', 'office-laptops', 2)"
+          ).run();
+        } else {
+          db.prepare(
+            "UPDATE categories SET parent_group = 'LAPTOPS', name = 'Office Laptops', display_order = 2 WHERE id = ?"
+          ).run(officeCat.id);
+        }
+        db.prepare(
+          "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v3_migrated', '1')"
+        ).run();
+      })();
+    }
+    return;
+  }
+  const tx = db.transaction(() => {
+    const insertCat = db.prepare(
+      "INSERT INTO categories (parent_group, name, slug, display_order) VALUES (?, ?, ?, ?)"
+    );
+    for (const [group, name, slug, order] of categoriesSeed) {
+      insertCat.run(group, name, slug, order);
+    }
+    for (const [name, slug, country] of brandsSeed) {
+      insertBrandIgnore.run(name, slug, country);
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v2_migrated', '1')"
+    ).run();
+    db.prepare(
+      "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('cat_v3_migrated', '1')"
+    ).run();
+  });
+  tx();
+}
+
+// src/server/routes-auth.ts
+import crypto2 from "node:crypto";
+import { Router } from "express";
+
+// src/server/security.ts
+import crypto from "node:crypto";
+import fs3 from "node:fs";
+import path3 from "node:path";
+var cachedFallbackSecret = null;
+function deriveVercelFallbackSecret() {
+  try {
+    const cfgPath = path3.resolve(process.cwd(), "firebase-applet-config.json");
+    const raw = fs3.existsSync(cfgPath) ? fs3.readFileSync(cfgPath, "utf8") : "dtb-vercel-default";
+    return crypto.createHash("sha256").update(`dtb-auth-token-secret:${raw}`).digest("hex");
+  } catch {
+    return crypto.createHash("sha256").update("dtb-auth-token-secret:fallback").digest("hex");
+  }
+}
+function getFallbackSecret() {
+  if (cachedFallbackSecret) return cachedFallbackSecret;
+  const bundledSecretPath = path3.join(getBundledDataDir(), ".auth_secret");
+  const writableSecretPath = path3.join(getWritableDataDir(), ".auth_secret");
+  try {
+    for (const candidate of [writableSecretPath, bundledSecretPath]) {
+      if (fs3.existsSync(candidate)) {
+        const existing = fs3.readFileSync(candidate, "utf8").trim();
+        if (existing.length >= 32) {
+          cachedFallbackSecret = existing;
+          return existing;
+        }
+      }
+    }
+    if (IS_VERCEL) {
+      cachedFallbackSecret = deriveVercelFallbackSecret();
+      return cachedFallbackSecret;
+    }
+    fs3.mkdirSync(path3.dirname(writableSecretPath), { recursive: true });
+    const generated = crypto.randomBytes(32).toString("hex");
+    fs3.writeFileSync(writableSecretPath, generated, { mode: 384 });
+    cachedFallbackSecret = generated;
+    return generated;
+  } catch {
+    cachedFallbackSecret = IS_VERCEL ? deriveVercelFallbackSecret() : crypto.randomBytes(32).toString("hex");
+    return cachedFallbackSecret;
+  }
+}
+function getTokenSecret() {
+  return process.env.AUTH_TOKEN_SECRET?.trim() || getFallbackSecret();
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPassword(password, storedHash) {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const storedBuf = Buffer.from(keyHex, "hex");
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+function signAuthToken(payload, ttlSeconds = 60 * 60 * 12) {
+  const full = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1e3) + ttlSeconds
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString("base64url");
+  const sig = crypto.createHmac("sha256", getTokenSecret()).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+function verifyAuthToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", getTokenSecret()).update(encoded).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1e3)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function getSandboxWebhookSecret() {
+  return process.env.PAYMONGO_WEBHOOK_SECRET?.trim() || getTokenSecret();
+}
+function signPayMongoStyleWebhook(rawBody, timestamp, secret) {
+  const signedPayload = `${timestamp}.${rawBody}`;
+  const sig = crypto.createHmac("sha256", secret).update(signedPayload).digest("hex");
+  return `t=${timestamp},te=${sig},li=${sig}`;
+}
+function verifyPayMongoWebhookSignature(rawBody, signatureHeader, secret) {
+  if (!signatureHeader) return false;
+  const pairs = signatureHeader.split(",").reduce((acc, part) => {
+    const [k, v] = part.split("=");
+    if (k && v) acc[k.trim()] = v.trim();
+    return acc;
+  }, {});
+  const t = pairs.t;
+  const candidateSig = pairs.li || pairs.te;
+  if (!t || !candidateSig) return false;
+  const ts = Number(t);
+  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1e3) - ts) > 600) {
+    return false;
+  }
+  const expected = crypto.createHmac("sha256", secret).update(`${t}.${rawBody}`).digest("hex");
+  const a = Buffer.from(candidateSig, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function sanitizeText(value, maxLen = 500) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, maxLen);
+}
+function isValidHttpUrl(url) {
+  if (!url) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return null;
+  return header.slice(7).trim() || null;
+}
+function requireCustomerOrStaff(resolveUser) {
+  return (req, res, next) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    const payload = verifyAuthToken(token);
+    if (!payload) {
+      return res.status(401).json({ error: "Session expired or invalid. Please sign in again." });
+    }
+    const user = resolveUser(payload.uid, payload);
+    if (!user) {
+      return res.status(401).json({ error: "Account unavailable or suspended." });
+    }
+    req.authUser = user;
+    next();
+  };
+}
+function requirePermission(permission) {
+  return (req, res, next) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (req.authUser.role === "Customer") {
+      return res.status(403).json({ error: "Staff authorization required." });
+    }
+    if (req.authUser.role === "Super Admin" || req.authUser.permissions.includes("*") || req.authUser.permissions.includes(permission)) {
+      return next();
+    }
+    return res.status(403).json({ error: `Permission denied: requires ${permission}.` });
+  };
+}
+
+// src/server/routes-auth.ts
+var authRouter = Router();
+function normalizeUsername(raw) {
+  return sanitizeText(raw, 40).toLowerCase().replace(/^@+/, "");
+}
+function isValidUsername(username) {
+  return /^[a-z0-9._-]{3,30}$/.test(username);
+}
+function deriveUniqueUsername(seedText) {
+  const baseRaw = seedText.toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 24);
+  const base = baseRaw.length >= 3 ? baseRaw : `user_${crypto2.randomBytes(2).toString("hex")}`;
+  let candidate = base;
+  let i = 1;
+  while (db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(candidate)) {
+    candidate = `${base.slice(0, 20)}_${i++}`;
+  }
+  return candidate;
+}
+function maskEmail(email) {
+  const [local, domain] = email.split("@");
+  if (!local || !domain) return email;
+  const visible = local.length <= 2 ? local[0] : `${local.slice(0, 2)}***`;
+  return `${visible}@${domain}`;
+}
+function resolveUserById(uid, fallbackPayload) {
+  const user = db.prepare("SELECT id, email, username, full_name, phone, email_verified, status FROM users WHERE id = ?").get(uid);
+  if (!user) {
+    if (IS_VERCEL && fallbackPayload && fallbackPayload.uid === uid && fallbackPayload.role) {
+      const permRows2 = db.prepare("SELECT permission FROM role_permissions WHERE role = ?").all(fallbackPayload.role);
+      return {
+        id: uid,
+        email: fallbackPayload.email,
+        username: fallbackPayload.username || "",
+        fullName: fallbackPayload.fullName || fallbackPayload.email,
+        phone: fallbackPayload.phone || "",
+        emailVerified: fallbackPayload.emailVerified ?? true,
+        role: fallbackPayload.role,
+        permissions: permRows2.map((r) => r.permission)
+      };
+    }
+    return null;
+  }
+  if (user.status !== "active") return null;
+  const roleRow = db.prepare("SELECT role FROM user_roles WHERE user_id = ? ORDER BY id DESC LIMIT 1").get(uid);
+  const role = roleRow?.role || "Customer";
+  const permRows = db.prepare("SELECT permission FROM role_permissions WHERE role = ?").all(role);
+  const permissions = permRows.map((r) => r.permission);
+  return {
+    id: user.id,
+    email: user.email,
+    username: user.username || "",
+    fullName: user.full_name,
+    phone: user.phone || "",
+    emailVerified: Boolean(user.email_verified),
+    role,
+    permissions
+  };
+}
+function buildAuthTokenForUser(user) {
+  return signAuthToken({
+    uid: user.id,
+    email: user.email,
+    username: user.username,
+    fullName: user.fullName,
+    phone: user.phone,
+    emailVerified: user.emailVerified,
+    role: user.role
+  });
+}
+var requireAuth = requireCustomerOrStaff(resolveUserById);
+function hasSuperAdmin() {
+  const row = db.prepare("SELECT COUNT(*) as c FROM user_roles WHERE role IN ('Super Admin', 'Admin')").get();
+  return row.c > 0;
+}
+authRouter.get("/bootstrap-status", (_req, res) => {
+  const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  const superAdminClaimed = hasSuperAdmin();
+  res.json({
+    needsFirstRunSetup: !superAdminClaimed && !envPasscodeSet,
+    envPasscodeConfigured: envPasscodeSet,
+    superAdminExists: superAdminClaimed
+  });
+});
+authRouter.post("/admin/bootstrap", (req, res) => {
+  const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  if (envPasscodeSet || hasSuperAdmin()) {
+    return res.status(403).json({ error: "Admin setup is already completed and locked." });
+  }
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const rawUsername = normalizeUsername(req.body?.username);
+  const fullName = sanitizeText(req.body?.fullName, 120) || "Store Owner";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!email || !email.includes("@")) {
+    return res.status(400).json({ error: "Valid administrator email is required." });
+  }
+  if (rawUsername && !isValidUsername(rawUsername)) {
+    return res.status(400).json({
+      error: "Username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
+    });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters." });
+  }
+  const tx = db.transaction(() => {
+    if (hasSuperAdmin()) {
+      throw new Error("ALREADY_CLAIMED");
+    }
+    const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
+    if (existing) {
+      throw new Error("EMAIL_IN_USE");
+    }
+    const username = rawUsername || deriveUniqueUsername(email.split("@")[0] || "admin");
+    const existingUsername = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(username);
+    if (existingUsername) {
+      throw new Error("USERNAME_IN_USE");
+    }
+    const pwHash = hashPassword(password);
+    const uInfo = db.prepare(
+      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
+    ).run(email, username, pwHash, fullName);
+    const uid = Number(uInfo.lastInsertRowid);
+    db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'Super Admin', ?)").run(
+      uid,
+      uid
+    );
+    db.prepare(
+      `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id)
+       VALUES (?, ?, 'Super Admin', 'BOOTSTRAP_SUPER_ADMIN', 'users', ?)`
+    ).run(uid, email, String(uid));
+    return uid;
+  });
+  try {
+    const uid = tx();
+    const user = resolveUserById(uid);
+    const token = buildAuthTokenForUser(user);
+    res.status(201).json({ token, user });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg === "ALREADY_CLAIMED") {
+      return res.status(403).json({ error: "Super Admin already claimed." });
+    }
+    if (msg === "EMAIL_IN_USE") {
+      return res.status(409).json({ error: "Email is already registered." });
+    }
+    if (msg === "USERNAME_IN_USE") {
+      return res.status(409).json({ error: "Username is already taken." });
+    }
+    res.status(500).json({ error: "Failed to claim Super Admin account." });
+  }
+});
+authRouter.post("/register", (req, res) => {
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const rawUsername = normalizeUsername(req.body?.username);
+  const fullName = sanitizeText(req.body?.fullName, 120);
+  const phone = sanitizeText(req.body?.phone, 40);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const privacyConsent = Boolean(req.body?.privacyConsent);
+  if (!email || !email.includes("@")) {
+    return res.status(400).json({ error: "Please provide a valid Gmail or email address." });
+  }
+  if (rawUsername && !isValidUsername(rawUsername)) {
+    return res.status(400).json({
+      error: "Username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
+    });
+  }
+  if (!fullName || fullName.length < 2) {
+    return res.status(400).json({ error: "Full name is required." });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+  if (!privacyConsent) {
+    return res.status(400).json({
+      error: "Please accept the Data Privacy Notice (Republic Act No. 10173) to create an account."
+    });
+  }
+  const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
+  if (existing) {
+    return res.status(409).json({ error: "An account with this email already exists." });
+  }
+  const username = rawUsername || deriveUniqueUsername(email.split("@")[0] || fullName);
+  const existingUsername = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(username);
+  if (existingUsername) {
+    return res.status(409).json({ error: "This username is already taken. Please choose another." });
+  }
+  const verifyToken = crypto2.randomBytes(16).toString("hex");
+  const pwHash = hashPassword(password);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const uid = db.transaction(() => {
+    const uInfo = db.prepare(
+      `INSERT INTO users (email, username, password_hash, full_name, phone, email_verified, verification_token, status)
+         VALUES (?, ?, ?, ?, ?, 0, ?, 'active')`
+    ).run(email, username, pwHash, fullName, phone, verifyToken);
+    const userId = Number(uInfo.lastInsertRowid);
+    db.prepare("INSERT INTO user_roles (user_id, role) VALUES (?, 'Customer')").run(userId);
+    db.prepare("INSERT INTO customer_profiles (user_id, privacy_consent_at) VALUES (?, ?)").run(
+      userId,
+      now
+    );
+    db.prepare("INSERT INTO wishlists (user_id) VALUES (?)").run(userId);
+    db.prepare(
+      `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+       VALUES (?, 'customer', 'Welcome to Davao Tech Bargain', 'Track orders and manage your hardware preferences anytime.', 'info', '/track')`
+    ).run(userId);
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'New Customer Registered', ?, 'info', '/admin?tab=customers')`
+    ).run(`${fullName} (@${username} \xB7 ${email}) created a customer account.`);
+    return userId;
+  })();
+  const user = resolveUserById(uid);
+  const token = buildAuthTokenForUser(user);
+  res.status(201).json({
+    token,
+    user,
+    verificationTokenPreview: verifyToken
+  });
+});
+authRouter.post("/staff/register", (req, res) => {
+  const fullName = sanitizeText(req.body?.fullName, 120);
+  const rawUsername = normalizeUsername(req.body?.username);
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const role = "Staff";
+  if (!fullName || fullName.length < 2) {
+    return res.status(400).json({ error: "Staff full name is required." });
+  }
+  if (!rawUsername || !isValidUsername(rawUsername)) {
+    return res.status(400).json({
+      error: "Staff username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
+    });
+  }
+  if (!email || !email.includes("@")) {
+    return res.status(400).json({ error: "Please provide a valid Gmail or email address." });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+  const existingEmail = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
+  if (existingEmail) {
+    return res.status(409).json({ error: "An account with this email already exists." });
+  }
+  const existingUsername = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(rawUsername);
+  if (existingUsername) {
+    return res.status(409).json({ error: "This username is already taken. Please choose another." });
+  }
+  const pwHash = hashPassword(password);
+  const uid = db.transaction(() => {
+    const uInfo = db.prepare(
+      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
+    ).run(email, rawUsername, pwHash, fullName);
+    const userId = Number(uInfo.lastInsertRowid);
+    db.prepare("INSERT INTO user_roles (user_id, role) VALUES (?, ?)").run(userId, role);
+    db.prepare(
+      `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id, details_json)
+       VALUES (?, ?, ?, 'STAFF_REGISTER', 'users', ?, ?)`
+    ).run(userId, email, role, String(userId), JSON.stringify({ username: rawUsername, role }));
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'New Staff Account Created', ?, 'info', '/admin?tab=staff')`
+    ).run(`${fullName} (@${rawUsername}) registered via the Staff Login portal.`);
+    return userId;
+  })();
+  const user = resolveUserById(uid);
+  const token = buildAuthTokenForUser(user);
+  res.status(201).json({ token, user });
+});
+authRouter.post("/login", (req, res) => {
+  const identifier = sanitizeText(
+    req.body?.identifier ?? req.body?.email ?? req.body?.username,
+    160
+  ).toLowerCase().replace(/^@+/, "");
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const portal = req.body?.portal === "admin" ? "admin" : req.body?.portal === "staff" ? "staff" : "customer";
+  if (!identifier || !password) {
+    return res.status(400).json({ error: "Username or Gmail/email and password are required." });
+  }
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+  if (portal === "admin" && envPasscode && password === envPasscode) {
+    const existingAdmin = db.prepare(
+      "SELECT u.id, u.email, u.username, u.status FROM users u JOIN user_roles ur ON ur.user_id = u.id WHERE ur.role IN ('Super Admin', 'Admin') ORDER BY u.id ASC LIMIT 1"
+    ).get();
+    const matchesExistingAdmin = existingAdmin && (existingAdmin.email.toLowerCase() === identifier || existingAdmin.username && existingAdmin.username.toLowerCase() === identifier);
+    if (existingAdmin && !matchesExistingAdmin) {
+      return res.status(403).json({
+        error: "Single-admin policy is active: only 1 Admin account is permitted."
+      });
+    }
+    let targetAdminId = existingAdmin?.id;
+    if (!targetAdminId) {
+      if (!identifier.includes("@")) {
+        return res.status(400).json({
+          error: "Please enter a valid Gmail or email address for initial Admin login."
+        });
+      }
+      const existingUser = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(identifier);
+      if (existingUser) {
+        return res.status(403).json({
+          error: "Customer accounts cannot access the private Admin Dashboard."
+        });
+      }
+      targetAdminId = db.transaction(() => {
+        if (hasSuperAdmin()) {
+          throw new Error("SINGLE_ADMIN_EXISTS");
+        }
+        const username = deriveUniqueUsername(identifier.split("@")[0] || "admin");
+        const uInfo = db.prepare(
+          "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, 'Store Admin', 1, 'active')"
+        ).run(identifier, username, hashPassword(password));
+        const newId = Number(uInfo.lastInsertRowid);
+        db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'Super Admin', ?)").run(
+          newId,
+          newId
+        );
+        return newId;
+      })();
+    }
+    const resolved = resolveUserById(targetAdminId);
+    if (resolved && resolved.role !== "Customer") {
+      const token2 = buildAuthTokenForUser(resolved);
+      return res.json({ token: token2, user: resolved });
+    }
+  }
+  const row = db.prepare("SELECT id, password_hash, status FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  if (!row || !verifyPassword(password, row.password_hash)) {
+    return res.status(401).json({ error: "Invalid username/email or password." });
+  }
+  if (row.status !== "active") {
+    return res.status(403).json({ error: "This account has been suspended. Contact store support." });
+  }
+  const user = resolveUserById(row.id);
+  if (!user) {
+    return res.status(403).json({ error: "Account unavailable." });
+  }
+  if (portal === "admin") {
+    if (user.role === "Customer") {
+      return res.status(403).json({
+        error: "Customer accounts cannot access the private Admin Dashboard."
+      });
+    }
+    if (user.role !== "Super Admin" && user.role !== "Admin") {
+      return res.status(403).json({
+        error: "Staff accounts must sign in using the dedicated Staff Portal (/staff/login)."
+      });
+    }
+  }
+  if (portal === "staff") {
+    if (user.role === "Customer") {
+      return res.status(403).json({
+        error: "Customer accounts cannot access the Staff Operations Portal."
+      });
+    }
+    if (user.role === "Super Admin" || user.role === "Admin") {
+      return res.status(403).json({
+        error: "Please sign in to the Store Admin Console via /admin/login."
+      });
+    }
+  }
+  const token = buildAuthTokenForUser(user);
+  if (portal === "admin" || portal === "staff") {
+    db.prepare(
+      `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id)
+       VALUES (?, ?, ?, ?, 'users', ?)`
+    ).run(
+      user.id,
+      user.email,
+      user.role,
+      portal === "admin" ? "ADMIN_LOGIN" : "STAFF_LOGIN",
+      String(user.id)
+    );
+  }
+  res.json({ token, user });
+});
+authRouter.get("/me", requireAuth, (req, res) => {
+  const user = resolveUserById(req.authUser.id) || req.authUser;
+  const profile = db.prepare("SELECT preferred_payment_method, newsletter_opt_in, loyalty_points, privacy_consent_at FROM customer_profiles WHERE user_id = ?").get(req.authUser.id);
+  const rawToken = db.prepare("SELECT verification_token FROM users WHERE id = ?").get(req.authUser.id);
+  res.json({
+    user,
+    profile: profile || null,
+    pendingVerificationToken: user?.emailVerified ? null : rawToken?.verification_token || null
+  });
+});
+authRouter.put("/profile", requireAuth, (req, res) => {
+  const fullName = sanitizeText(req.body?.fullName, 120);
+  const rawUsername = normalizeUsername(req.body?.username);
+  const phone = sanitizeText(req.body?.phone, 40);
+  const preferredPayment = sanitizeText(req.body?.preferredPaymentMethod, 40) || "GCash";
+  const newsletter = req.body?.newsletterOptIn ? 1 : 0;
+  if (!fullName || fullName.length < 2) {
+    return res.status(400).json({ error: "Full name is required." });
+  }
+  if (rawUsername) {
+    if (!isValidUsername(rawUsername)) {
+      return res.status(400).json({
+        error: "Username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
+      });
+    }
+    const conflict = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?").get(rawUsername, req.authUser.id);
+    if (conflict) {
+      return res.status(409).json({ error: "That username is already taken." });
+    }
+  }
+  db.transaction(() => {
+    if (rawUsername) {
+      db.prepare("UPDATE users SET full_name = ?, username = ?, phone = ?, updated_at = datetime('now') WHERE id = ?").run(
+        fullName,
+        rawUsername,
+        phone,
+        req.authUser.id
+      );
+    } else {
+      db.prepare("UPDATE users SET full_name = ?, phone = ?, updated_at = datetime('now') WHERE id = ?").run(
+        fullName,
+        phone,
+        req.authUser.id
+      );
+    }
+    if (req.authUser.role === "Customer") {
+      db.prepare(
+        `INSERT INTO customer_profiles (user_id, preferred_payment_method, newsletter_opt_in)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           preferred_payment_method = excluded.preferred_payment_method,
+           newsletter_opt_in = excluded.newsletter_opt_in,
+           updated_at = datetime('now')`
+      ).run(req.authUser.id, preferredPayment, newsletter);
+    }
+  })();
+  res.json({ user: resolveUserById(req.authUser.id) });
+});
+authRouter.post("/change-password", requireAuth, (req, res) => {
+  const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
+  const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: "New password must be at least 8 characters." });
+  }
+  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.authUser.id);
+  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+    return res.status(400).json({ error: "Current password is incorrect." });
+  }
+  db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(
+    hashPassword(newPassword),
+    req.authUser.id
+  );
+  res.json({ message: "Password updated successfully." });
+});
+authRouter.post("/verify-email", (req, res) => {
+  const token = sanitizeText(req.body?.token, 120);
+  if (!token) {
+    return res.status(400).json({ error: "Verification token is required." });
+  }
+  const row = db.prepare("SELECT id FROM users WHERE verification_token = ?").get(token);
+  if (!row) {
+    return res.status(400).json({ error: "Invalid or already used verification token." });
+  }
+  db.prepare(
+    "UPDATE users SET email_verified = 1, verification_token = NULL, updated_at = datetime('now') WHERE id = ?"
+  ).run(row.id);
+  res.json({ message: "Email verified successfully.", user: resolveUserById(row.id) });
+});
+authRouter.post("/forgot-password", (req, res) => {
+  const identifier = sanitizeText(
+    req.body?.identifier ?? req.body?.email ?? req.body?.username,
+    160
+  ).toLowerCase().replace(/^@+/, "");
+  if (!identifier) {
+    return res.status(400).json({ error: "Please enter your username or Gmail/email address." });
+  }
+  const row = db.prepare("SELECT id, email FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  if (!row) {
+    return res.json({
+      message: "If that username or Gmail/email exists, a password reset code has been generated."
+    });
+  }
+  const resetToken = crypto2.randomBytes(4).toString("hex").toUpperCase();
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1e3).toISOString();
+  db.prepare("UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?").run(
+    resetToken,
+    expiresAt,
+    row.id
+  );
+  res.json({
+    message: `Password reset code generated for ${maskEmail(row.email)} (valid for 15 minutes).`,
+    maskedEmail: maskEmail(row.email),
+    sandboxResetCode: process.env.NODE_ENV === "production" ? void 0 : resetToken
+  });
+});
+authRouter.post("/reset-password", (req, res) => {
+  const identifier = sanitizeText(
+    req.body?.identifier ?? req.body?.email ?? req.body?.username,
+    160
+  ).toLowerCase().replace(/^@+/, "");
+  const code = sanitizeText(req.body?.code, 40).toUpperCase();
+  const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  if (!identifier) {
+    return res.status(400).json({ error: "Username or Gmail/email is required." });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: "New password must be at least 8 characters." });
+  }
+  const row = db.prepare("SELECT id, email, reset_token, reset_token_expires FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  if (!row || !row.reset_token || row.reset_token !== code || !row.reset_token_expires || new Date(row.reset_token_expires).getTime() < Date.now()) {
+    return res.status(400).json({ error: "Invalid or expired reset code." });
+  }
+  db.prepare(
+    "UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, updated_at = datetime('now') WHERE id = ?"
+  ).run(hashPassword(newPassword), row.id);
+  const user = resolveUserById(row.id);
+  if (user && user.role !== "Customer") {
+    const actionLabel = user.role === "Super Admin" || user.role === "Admin" ? "ADMIN_PASSWORD_RESET" : "STAFF_PASSWORD_RESET";
+    db.prepare(
+      `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id)
+       VALUES (?, ?, ?, ?, 'users', ?)`
+    ).run(user.id, user.email, user.role, actionLabel, String(user.id));
+  }
+  res.json({ message: "Password reset completed. You can now sign in with your new password." });
+});
+
+// src/server/routes-store.ts
+import crypto4 from "node:crypto";
+import { Router as Router2 } from "express";
+
+// src/server/paymongo.ts
+import crypto3 from "node:crypto";
+
+// src/server/push.ts
+import * as webpush from "web-push";
+var cachedVapid = null;
+function ensureVapidKeys() {
+  if (cachedVapid) return cachedVapid;
+  const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
+  if (envPublic && envPrivate) {
+    cachedVapid = { publicKey: envPublic, privateKey: envPrivate };
+  } else {
+    const pubRow = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'vapid_public_key'").get();
+    const privRow = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'vapid_private_key'").get();
+    if (pubRow?.setting_value && privRow?.setting_value) {
+      cachedVapid = {
+        publicKey: pubRow.setting_value,
+        privateKey: privRow.setting_value
+      };
+    } else {
+      const generated = webpush.generateVAPIDKeys();
+      const upsert = db.prepare(
+        `INSERT INTO store_settings (setting_key, setting_value, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(setting_key) DO UPDATE SET
+           setting_value = excluded.setting_value,
+           updated_at = datetime('now')`
+      );
+      db.transaction(() => {
+        upsert.run("vapid_public_key", generated.publicKey);
+        upsert.run("vapid_private_key", generated.privateKey);
+      })();
+      cachedVapid = generated;
+    }
+  }
+  const subject = process.env.VAPID_SUBJECT?.trim() || "mailto:support@davaotechbargain.local";
+  webpush.setVapidDetails(subject, cachedVapid.publicKey, cachedVapid.privateKey);
+  return cachedVapid;
+}
+function getVapidPublicKey() {
+  return ensureVapidKeys().publicKey;
+}
+function upsertPushSubscription(params) {
+  db.prepare(
+    `INSERT INTO push_subscriptions (endpoint, p256dh, auth, audience, user_id, order_number, user_agent, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(endpoint) DO UPDATE SET
+       p256dh = excluded.p256dh,
+       auth = excluded.auth,
+       audience = excluded.audience,
+       user_id = COALESCE(excluded.user_id, push_subscriptions.user_id),
+       order_number = CASE
+         WHEN excluded.order_number != '' THEN excluded.order_number
+         ELSE push_subscriptions.order_number
+       END,
+       user_agent = excluded.user_agent,
+       updated_at = datetime('now')`
+  ).run(
+    params.endpoint,
+    params.p256dh,
+    params.auth,
+    params.audience,
+    params.userId ?? null,
+    (params.orderNumber || "").trim().toUpperCase(),
+    (params.userAgent || "").slice(0, 240)
+  );
+}
+function removePushSubscription(endpoint) {
+  db.prepare("DELETE FROM push_subscriptions WHERE endpoint = ?").run(endpoint);
+}
+function getPushStats() {
+  const rows = db.prepare("SELECT audience, COUNT(*) as c FROM push_subscriptions GROUP BY audience").all();
+  const counts = { customer: 0, admin: 0, staff: 0, total: 0 };
+  for (const r of rows) {
+    if (r.audience === "customer") counts.customer = Number(r.c);
+    if (r.audience === "admin") counts.admin = Number(r.c);
+    if (r.audience === "staff") counts.staff = Number(r.c);
+    counts.total += Number(r.c);
+  }
+  return counts;
+}
+async function deliverToRows(rows, payload) {
+  if (rows.length === 0) return { sent: 0, failed: 0 };
+  ensureVapidKeys();
+  const uniqueRows = /* @__PURE__ */ new Map();
+  for (const r of rows) uniqueRows.set(r.endpoint, r);
+  const encoded = JSON.stringify({
+    title: payload.title,
+    body: payload.body,
+    url: payload.url || "/",
+    tag: payload.tag || "dtb-notification",
+    icon: payload.icon || "/pwa-192x192.png",
+    badge: "/pwa-192x192.png"
+  });
+  let sent = 0;
+  let failed = 0;
+  await Promise.all(
+    Array.from(uniqueRows.values()).map(async (sub) => {
+      try {
+        await webpush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.p256dh, auth: sub.auth }
+          },
+          encoded,
+          { TTL: 60 * 60 * 12 }
+        );
+        sent += 1;
+      } catch (err) {
+        failed += 1;
+        const statusCode = typeof err === "object" && err !== null && "statusCode" in err ? Number(err.statusCode) : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          try {
+            removePushSubscription(sub.endpoint);
+          } catch {
+          }
+        }
+      }
+    })
+  );
+  return { sent, failed };
+}
+async function sendPushNotification(options) {
+  try {
+    const audiences = Array.isArray(options.audience) ? options.audience : [options.audience];
+    const rows = [];
+    for (const aud of audiences) {
+      if (aud === "customer" && (options.userId || options.orderNumber)) {
+        const ord = (options.orderNumber || "").trim().toUpperCase();
+        if (options.userId && ord) {
+          rows.push(
+            ...db.prepare(
+              "SELECT id, endpoint, p256dh, auth, audience, user_id, order_number FROM push_subscriptions WHERE audience = 'customer' AND (user_id = ? OR UPPER(order_number) = ?)"
+            ).all(options.userId, ord)
+          );
+        } else if (options.userId) {
+          rows.push(
+            ...db.prepare(
+              "SELECT id, endpoint, p256dh, auth, audience, user_id, order_number FROM push_subscriptions WHERE audience = 'customer' AND user_id = ?"
+            ).all(options.userId)
+          );
+        } else if (ord) {
+          rows.push(
+            ...db.prepare(
+              "SELECT id, endpoint, p256dh, auth, audience, user_id, order_number FROM push_subscriptions WHERE audience = 'customer' AND UPPER(order_number) = ?"
+            ).all(ord)
+          );
+        }
+      } else {
+        rows.push(
+          ...db.prepare(
+            "SELECT id, endpoint, p256dh, auth, audience, user_id, order_number FROM push_subscriptions WHERE audience = ?"
+          ).all(aud)
+        );
+      }
+    }
+    return await deliverToRows(rows, {
+      title: options.title,
+      body: options.body,
+      url: options.url || "/",
+      tag: options.tag || "dtb-update"
+    });
+  } catch {
+    return { sent: 0, failed: 0 };
+  }
+}
+async function sendPushTestToEndpoint(endpoint, audienceLabel) {
+  const row = db.prepare(
+    "SELECT id, endpoint, p256dh, auth, audience, user_id, order_number FROM push_subscriptions WHERE endpoint = ?"
+  ).get(endpoint);
+  if (!row) return { sent: 0, failed: 0 };
+  const targetUrl = audienceLabel === "admin" ? "/admin" : audienceLabel === "staff" ? "/staff" : "/track";
+  return deliverToRows([row], {
+    title: "DAVAO TECH BARGAIN Alerts Active",
+    body: audienceLabel === "admin" ? "Admin real-time push alerts are active on this device." : audienceLabel === "staff" ? "Staff operations push alerts are active on this device." : "You will now receive real-time order & store updates here.",
+    url: targetUrl,
+    tag: `dtb-test-${audienceLabel}`
+  });
+}
+
+// src/server/paymongo.ts
+var PAYMONGO_API_BASE = "https://api.paymongo.com/v1";
+function isPayMongoConfigured() {
+  return Boolean(process.env.PAYMONGO_SECRET_KEY && process.env.PAYMONGO_SECRET_KEY.trim().length > 10);
+}
+function getPayMongoAuthHeader() {
+  const secret = process.env.PAYMONGO_SECRET_KEY?.trim() || "";
+  return "Basic " + Buffer.from(`${secret}:`).toString("base64");
+}
+function mapMethodToPayMongoType(method) {
+  switch (method) {
+    case "GCash":
+      return ["gcash"];
+    case "Maya":
+      return ["paymaya"];
+    case "Credit Card":
+    case "Debit Card":
+      return ["card"];
+    case "QR Ph":
+      return ["qrph"];
+    default:
+      return ["gcash", "paymaya", "card", "qrph"];
+  }
+}
+async function createPayMongoCheckoutSession(params) {
+  if (isPayMongoConfigured()) {
+    const response = await fetch(`${PAYMONGO_API_BASE}/checkout_sessions`, {
+      method: "POST",
+      headers: {
+        Authorization: getPayMongoAuthHeader(),
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({
+        data: {
+          attributes: {
+            billing: {
+              name: params.customerName,
+              email: params.customerEmail,
+              phone: params.customerPhone
+            },
+            send_email_receipt: true,
+            show_description: true,
+            show_line_items: true,
+            description: `DAVAO TECH BARGAIN Order ${params.orderNumber}`,
+            reference_number: params.orderNumber,
+            payment_method_types: mapMethodToPayMongoType(params.paymentMethod),
+            line_items: params.lineItems.map((item) => ({
+              currency: "PHP",
+              amount: item.amountCentavos,
+              name: item.name,
+              quantity: item.quantity
+            })),
+            success_url: `${params.appBaseUrl}/order-confirmation/${encodeURIComponent(params.orderNumber)}?status=returned`,
+            cancel_url: `${params.appBaseUrl}/order-confirmation/${encodeURIComponent(params.orderNumber)}?status=cancelled`,
+            metadata: {
+              order_number: params.orderNumber,
+              preferred_method: params.paymentMethod
+            }
+          }
+        }
+      })
+    });
+    if (!response.ok) {
+      const errText = await response.text();
+      console.error("PayMongo checkout session error:", response.status, errText);
+      throw new Error("Failed to create PayMongo checkout session.");
+    }
+    const payload = await response.json();
+    return {
+      checkoutSessionId: payload.data.id,
+      checkoutUrl: payload.data.attributes.checkout_url,
+      isSimulated: false
+    };
+  }
+  const sessionId = `cs_sim_${crypto3.randomBytes(8).toString("hex")}`;
+  return {
+    checkoutSessionId: sessionId,
+    checkoutUrl: `/paymongo-sandbox/${encodeURIComponent(sessionId)}`,
+    isSimulated: true
+  };
+}
+async function verifyCheckoutSessionWithProvider(checkoutSessionId) {
+  if (checkoutSessionId.startsWith("cs_sim_") || !isPayMongoConfigured()) {
+    const payment = db.prepare("SELECT status, payment_intent_id, amount_centavos FROM payments WHERE checkout_session_id = ?").get(checkoutSessionId);
+    if (!payment) {
+      return { providerStatus: "failed", isSimulated: true };
+    }
+    const mapped = payment.status === "Paid" ? "paid" : payment.status === "Failed" ? "failed" : payment.status === "Cancelled" ? "cancelled" : "pending";
+    return {
+      providerStatus: mapped,
+      paymentIntentId: payment.payment_intent_id || void 0,
+      amountCentavos: payment.amount_centavos,
+      isSimulated: true
+    };
+  }
+  const response = await fetch(`${PAYMONGO_API_BASE}/checkout_sessions/${encodeURIComponent(checkoutSessionId)}`, {
+    method: "GET",
+    headers: {
+      Authorization: getPayMongoAuthHeader(),
+      Accept: "application/json"
+    }
+  });
+  if (!response.ok) {
+    throw new Error("Unable to verify PayMongo checkout session status.");
+  }
+  const payload = await response.json();
+  const paymentsList = payload.data.attributes.payments || [];
+  const pi = payload.data.attributes.payment_intent;
+  const paidPayment = paymentsList.find((p) => p.attributes?.status === "paid");
+  const failedPayment = paymentsList.find((p) => p.attributes?.status === "failed");
+  if (paidPayment || pi?.attributes?.status === "succeeded") {
+    return {
+      providerStatus: "paid",
+      paymentIntentId: pi?.id,
+      amountCentavos: paidPayment?.attributes?.amount ?? pi?.attributes?.amount,
+      isSimulated: false
+    };
+  }
+  if (failedPayment) {
+    return { providerStatus: "failed", paymentIntentId: pi?.id, isSimulated: false };
+  }
+  return { providerStatus: "pending", paymentIntentId: pi?.id, isSimulated: false };
+}
+async function processPayMongoRefund(params) {
+  if (!params.isSimulated && isPayMongoConfigured() && params.paymentId) {
+    const response = await fetch(`${PAYMONGO_API_BASE}/refunds`, {
+      method: "POST",
+      headers: {
+        Authorization: getPayMongoAuthHeader(),
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({
+        data: {
+          attributes: {
+            amount: params.amountCentavos,
+            payment_id: params.paymentId,
+            reason: "requested_by_customer",
+            notes: params.reason
+          }
+        }
+      })
+    });
+    if (!response.ok) {
+      const err = await response.text();
+      console.error("PayMongo refund error:", err);
+      throw new Error("PayMongo rejected the refund request.");
+    }
+    const json = await response.json();
+    return {
+      refundRef: json.data.id,
+      status: json.data.attributes.status === "succeeded" ? "Succeeded" : "Pending",
+      isSimulated: false
+    };
+  }
+  return {
+    refundRef: `rfnd_sim_${crypto3.randomBytes(6).toString("hex")}`,
+    status: "Succeeded",
+    isSimulated: true
+  };
+}
+function applyVerifiedPaymentOutcome(params) {
+  const tx = db.transaction(() => {
+    if (params.eventId) {
+      const existingEvent = db.prepare("SELECT id, processed FROM payment_webhook_events WHERE event_id = ?").get(params.eventId);
+      if (existingEvent && existingEvent.processed === 1) {
+        return {
+          result: { ok: true, message: "Event already processed (idempotent)." },
+          pendingPushEvents: []
+        };
+      }
+    }
+    const payment = params.checkoutSessionId ? db.prepare(
+      `SELECT p.*, o.order_number, o.user_id, o.total_centavos, o.customer_name, o.order_status
+             FROM payments p JOIN orders o ON o.id = p.order_id
+             WHERE p.checkout_session_id = ?`
+    ).get(params.checkoutSessionId) : db.prepare(
+      `SELECT p.*, o.order_number, o.user_id, o.total_centavos, o.customer_name, o.order_status
+             FROM payments p JOIN orders o ON o.id = p.order_id
+             WHERE o.order_number = ?`
+    ).get(params.orderNumber || "");
+    if (!payment) {
+      return {
+        result: { ok: false, message: "Referenced payment/order record not found." },
+        pendingPushEvents: []
+      };
+    }
+    if (typeof params.reportedAmountCentavos === "number" && params.reportedAmountCentavos !== payment.total_centavos) {
+      return {
+        result: {
+          ok: false,
+          message: `Amount mismatch: expected ${payment.total_centavos}, got ${params.reportedAmountCentavos}.`
+        },
+        pendingPushEvents: []
+      };
+    }
+    if (payment.status === "Paid" && params.outcome === "paid") {
+      return {
+        result: { ok: true, message: "Payment already verified as Paid.", orderNumber: payment.order_number },
+        pendingPushEvents: []
+      };
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const pendingPushEvents = [];
+    if (params.outcome === "paid") {
+      const alreadyDeducted = Boolean(
+        db.prepare("SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1").get(payment.order_id)
+      );
+      if (!alreadyDeducted) {
+        const items = db.prepare("SELECT product_id, product_name, quantity FROM order_items WHERE order_id = ?").all(payment.order_id);
+        for (const item of items) {
+          const inv = db.prepare("SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?").get(item.product_id);
+          if (!inv || inv.stock_qty < item.quantity) {
+            throw new Error(`Insufficient inventory for ${item.product_name} during payment capture.`);
+          }
+          const newStock = inv.stock_qty - item.quantity;
+          db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
+            newStock,
+            now,
+            item.product_id
+          );
+          if (newStock === 0) {
+            db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = ? WHERE id = ?").run(
+              now,
+              item.product_id
+            );
+            const msg = `${item.product_name} reached 0 stock after order ${payment.order_number}.`;
+            db.prepare(
+              `INSERT INTO notifications (target_audience, title, message, type, link_url)
+               VALUES ('admin', 'Out of Stock Alert', ?, 'warning', '/admin?tab=inventory')`
+            ).run(msg);
+            pendingPushEvents.push({
+              audience: ["admin", "staff"],
+              title: "Out of Stock Alert",
+              body: msg,
+              url: "/admin?tab=inventory",
+              tag: `dtb-stock-${item.product_id}`
+            });
+          } else if (newStock <= inv.low_stock_threshold) {
+            const msg = `${item.product_name} is down to ${newStock} units.`;
+            db.prepare(
+              `INSERT INTO notifications (target_audience, title, message, type, link_url)
+               VALUES ('admin', 'Low Stock Alert', ?, 'warning', '/admin?tab=inventory')`
+            ).run(msg);
+            pendingPushEvents.push({
+              audience: ["admin", "staff"],
+              title: "Low Stock Alert",
+              body: msg,
+              url: "/admin?tab=inventory",
+              tag: `dtb-stock-${item.product_id}`
+            });
+          }
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            item.product_id,
+            inv.stock_qty,
+            newStock,
+            -item.quantity,
+            `Order Payment Verified (${payment.order_number})`,
+            payment.order_id
+          );
+        }
+      }
+      let existingMeta = {};
+      try {
+        existingMeta = JSON.parse(payment.raw_metadata_json || "{}");
+      } catch {
+        existingMeta = {};
+      }
+      const mergedMeta = { ...existingMeta, ...params.rawMetadata || {} };
+      db.prepare(
+        `UPDATE payments SET status = 'Paid', payment_intent_id = COALESCE(?, payment_intent_id),
+         verified_at = ?, raw_metadata_json = ?, updated_at = ? WHERE id = ?`
+      ).run(
+        params.paymentIntentId || null,
+        now,
+        JSON.stringify(mergedMeta),
+        now,
+        payment.id
+      );
+      const nextOrderStatus = payment.order_status === "Pending Payment" ? "Paid" : payment.order_status;
+      db.prepare(
+        `UPDATE orders SET payment_status = 'Paid', order_status = ?, updated_at = ? WHERE id = ?`
+      ).run(nextOrderStatus, now, payment.order_id);
+      const custMsg = `Payment for order ${payment.order_number} via ${payment.payment_method} has been verified.`;
+      if (payment.user_id) {
+        db.prepare(
+          `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+           VALUES (?, 'customer', 'Payment Confirmed', ?, 'success', ?)`
+        ).run(payment.user_id, custMsg, `/track/${payment.order_number}`);
+      }
+      pendingPushEvents.push({
+        audience: "customer",
+        userId: payment.user_id,
+        orderNumber: payment.order_number,
+        title: "Payment Confirmed",
+        body: custMsg,
+        url: `/track/${payment.order_number}`,
+        tag: `dtb-order-${payment.order_number}`
+      });
+      const adminMsg = `Order ${payment.order_number} (${payment.customer_name}) paid \u20B1${(payment.amount_centavos / 100).toLocaleString("en-PH", { minimumFractionDigits: 2 })}${payment.is_simulated ? " [Simulated]" : ""}.`;
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', 'New Paid Order', ?, 'success', '/admin?tab=orders')`
+      ).run(adminMsg);
+      pendingPushEvents.push({
+        audience: ["admin", "staff"],
+        title: "New Paid Order",
+        body: adminMsg,
+        url: "/admin?tab=orders",
+        tag: `dtb-paid-${payment.order_number}`
+      });
+    } else if (params.outcome === "failed" || params.outcome === "cancelled") {
+      const nextPayStatus = params.outcome === "failed" ? "Failed" : "Cancelled";
+      const nextOrdStatus = params.outcome === "cancelled" ? "Cancelled" : "Pending Payment";
+      db.prepare("UPDATE payments SET status = ?, updated_at = ? WHERE id = ?").run(
+        nextPayStatus,
+        now,
+        payment.id
+      );
+      db.prepare("UPDATE orders SET payment_status = ?, order_status = ?, updated_at = ? WHERE id = ?").run(
+        nextPayStatus,
+        nextOrdStatus,
+        now,
+        payment.order_id
+      );
+      const custMsg = `Your payment attempt for order ${payment.order_number} was ${nextPayStatus.toLowerCase()}.`;
+      if (payment.user_id) {
+        db.prepare(
+          `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+           VALUES (?, 'customer', ?, ?, 'error', ?)`
+        ).run(
+          payment.user_id,
+          `Payment ${nextPayStatus}`,
+          custMsg,
+          `/track/${payment.order_number}`
+        );
+      }
+      pendingPushEvents.push({
+        audience: "customer",
+        userId: payment.user_id,
+        orderNumber: payment.order_number,
+        title: `Payment ${nextPayStatus}`,
+        body: custMsg,
+        url: `/track/${payment.order_number}`,
+        tag: `dtb-order-${payment.order_number}`
+      });
+      const adminMsg = `Payment for order ${payment.order_number} (${payment.payment_method}) ${nextPayStatus.toLowerCase()}.`;
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', ?, ?, 'error', '/admin?tab=payments')`
+      ).run(`Payment ${nextPayStatus}`, adminMsg);
+      pendingPushEvents.push({
+        audience: ["admin", "staff"],
+        title: `Payment ${nextPayStatus}`,
+        body: adminMsg,
+        url: "/admin?tab=payments",
+        tag: `dtb-pay-${payment.order_number}`
+      });
+    }
+    if (params.eventId) {
+      db.prepare("UPDATE payment_webhook_events SET processed = 1, processed_at = ? WHERE event_id = ?").run(
+        now,
+        params.eventId
+      );
+    }
+    return {
+      result: { ok: true, message: `Payment updated to ${params.outcome}.`, orderNumber: payment.order_number },
+      pendingPushEvents
+    };
+  });
+  const outcome = tx();
+  for (const evt of outcome.pendingPushEvents) {
+    void sendPushNotification(evt);
+  }
+  return outcome.result;
+}
+function buildSignedSandboxWebhookPayload(params) {
+  const eventType = params.outcome === "paid" ? "checkout_session.payment.paid" : params.outcome === "failed" ? "payment.failed" : "checkout_session.cancelled";
+  const bodyObj = {
+    data: {
+      id: `evt_sim_${crypto3.randomBytes(8).toString("hex")}`,
+      type: "event",
+      attributes: {
+        type: eventType,
+        data: {
+          id: params.checkoutSessionId,
+          type: "checkout_session",
+          attributes: {
+            reference_number: params.orderNumber,
+            amount: params.amountCentavos,
+            payment_intent: {
+              id: `pi_sim_${crypto3.randomBytes(6).toString("hex")}`,
+              attributes: {
+                amount: params.amountCentavos,
+                status: params.outcome === "paid" ? "succeeded" : params.outcome
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  const rawBody = JSON.stringify(bodyObj);
+  const ts = Math.floor(Date.now() / 1e3);
+  const signature = signPayMongoStyleWebhook(rawBody, ts, getSandboxWebhookSecret());
+  return { rawBody, signature };
+}
+
+// src/shared/shipping.ts
+var STORE_ORIGIN = {
+  name: "DAVAO TECH BARGAIN Hub",
+  city: "Davao City",
+  province: "Davao del Sur",
+  lat: 7.0731,
+  lng: 125.6128
+};
+var DAVAO_DISTRICTS = {
+  poblacion: { lat: 7.0644, lng: 125.6078, zone: "davao_city", label: "Poblacion, Davao City", roadFactor: 1.2 },
+  roxas: { lat: 7.0706, lng: 125.6138, zone: "davao_city", label: "Roxas Ave, Davao City", roadFactor: 1.2 },
+  bajada: { lat: 7.0888, lng: 125.6123, zone: "davao_city", label: "Bajada, Davao City", roadFactor: 1.2 },
+  obrero: { lat: 7.0853, lng: 125.6152, zone: "davao_city", label: "Obrero, Davao City", roadFactor: 1.2 },
+  agdao: { lat: 7.0815, lng: 125.6272, zone: "davao_city", label: "Agdao, Davao City", roadFactor: 1.2 },
+  lanang: { lat: 7.1052, lng: 125.6435, zone: "davao_city", label: "Lanang, Davao City", roadFactor: 1.2 },
+  sasa: { lat: 7.1255, lng: 125.6548, zone: "davao_city", label: "Sasa, Davao City", roadFactor: 1.2 },
+  panacan: { lat: 7.1575, lng: 125.6612, zone: "davao_city", label: "Panacan, Davao City", roadFactor: 1.2 },
+  tibungco: { lat: 7.1947, lng: 125.6512, zone: "davao_city", label: "Tibungco, Davao City", roadFactor: 1.2 },
+  bunawan: { lat: 7.2323, lng: 125.6435, zone: "davao_city", label: "Bunawan, Davao City", roadFactor: 1.2 },
+  lasang: { lat: 7.2692, lng: 125.6525, zone: "davao_city", label: "Lasang, Davao City", roadFactor: 1.2 },
+  buhangin: { lat: 7.1144, lng: 125.6164, zone: "davao_city", label: "Buhangin, Davao City", roadFactor: 1.2 },
+  cabantian: { lat: 7.1332, lng: 125.6182, zone: "davao_city", label: "Cabantian, Davao City", roadFactor: 1.2 },
+  indangan: { lat: 7.1525, lng: 125.5965, zone: "davao_city", label: "Indangan, Davao City", roadFactor: 1.2 },
+  matina: { lat: 7.0566, lng: 125.5818, zone: "davao_city", label: "Matina, Davao City", roadFactor: 1.2 },
+  ecoland: { lat: 7.0512, lng: 125.5988, zone: "davao_city", label: "Ecoland, Davao City", roadFactor: 1.2 },
+  maa: { lat: 7.0785, lng: 125.5742, zone: "davao_city", label: "Maa, Davao City", roadFactor: 1.2 },
+  bangkal: { lat: 7.0562, lng: 125.5572, zone: "davao_city", label: "Bangkal, Davao City", roadFactor: 1.2 },
+  talomo: { lat: 7.0488, lng: 125.5458, zone: "davao_city", label: "Talomo, Davao City", roadFactor: 1.2 },
+  catalunan: { lat: 7.0748, lng: 125.5342, zone: "davao_city", label: "Catalunan, Davao City", roadFactor: 1.2 },
+  toril: { lat: 7.0185, lng: 125.4972, zone: "davao_city", label: "Toril, Davao City", roadFactor: 1.2 },
+  mintal: { lat: 7.0894, lng: 125.4998, zone: "davao_city", label: "Mintal, Davao City", roadFactor: 1.2 },
+  tugbok: { lat: 7.1015, lng: 125.5055, zone: "davao_city", label: "Tugbok, Davao City", roadFactor: 1.2 },
+  calinan: { lat: 7.1886, lng: 125.4518, zone: "davao_city", label: "Calinan, Davao City", roadFactor: 1.2 }
+};
+var PH_CITIES = {
+  "davao city": { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+  davao: { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+  // Davao Region
+  samal: { lat: 7.0752, lng: 125.7089, zone: "davao_region", label: "Island Garden City of Samal", roadFactor: 1.35 },
+  igacos: { lat: 7.0752, lng: 125.7089, zone: "davao_region", label: "Island Garden City of Samal", roadFactor: 1.35 },
+  panabo: { lat: 7.3081, lng: 125.6836, zone: "davao_region", label: "Panabo City, Davao del Norte", roadFactor: 1.22 },
+  carmen: { lat: 7.3622, lng: 125.7072, zone: "davao_region", label: "Carmen, Davao del Norte", roadFactor: 1.22 },
+  tagum: { lat: 7.4479, lng: 125.8078, zone: "davao_region", label: "Tagum City, Davao del Norte", roadFactor: 1.22 },
+  "santo tomas": { lat: 7.5285, lng: 125.6221, zone: "davao_region", label: "Santo Tomas, Davao del Norte", roadFactor: 1.25 },
+  "sto tomas": { lat: 7.5285, lng: 125.6221, zone: "davao_region", label: "Santo Tomas, Davao del Norte", roadFactor: 1.25 },
+  kapalong: { lat: 7.5858, lng: 125.7048, zone: "davao_region", label: "Kapalong, Davao del Norte", roadFactor: 1.25 },
+  "sta cruz": { lat: 6.8351, lng: 125.4143, zone: "davao_region", label: "Santa Cruz, Davao del Sur", roadFactor: 1.22 },
+  "santa cruz": { lat: 6.8351, lng: 125.4143, zone: "davao_region", label: "Santa Cruz, Davao del Sur", roadFactor: 1.22 },
+  digos: { lat: 6.7496, lng: 125.3572, zone: "davao_region", label: "Digos City, Davao del Sur", roadFactor: 1.22 },
+  bansalan: { lat: 6.7861, lng: 125.2145, zone: "davao_region", label: "Bansalan, Davao del Sur", roadFactor: 1.25 },
+  hagonoy: { lat: 6.6889, lng: 125.3239, zone: "davao_region", label: "Hagonoy, Davao del Sur", roadFactor: 1.25 },
+  padada: { lat: 6.6442, lng: 125.3442, zone: "davao_region", label: "Padada, Davao del Sur", roadFactor: 1.25 },
+  sulop: { lat: 6.6012, lng: 125.3458, zone: "davao_region", label: "Sulop, Davao del Sur", roadFactor: 1.25 },
+  malita: { lat: 6.4083, lng: 125.6164, zone: "davao_region", label: "Malita, Davao Occidental", roadFactor: 1.3 },
+  maco: { lat: 7.3592, lng: 125.8555, zone: "davao_region", label: "Maco, Davao de Oro", roadFactor: 1.25 },
+  nabunturan: { lat: 7.6054, lng: 125.9669, zone: "davao_region", label: "Nabunturan, Davao de Oro", roadFactor: 1.25 },
+  monkayo: { lat: 7.8195, lng: 126.0531, zone: "davao_region", label: "Monkayo, Davao de Oro", roadFactor: 1.25 },
+  pantukan: { lat: 7.1322, lng: 125.8975, zone: "davao_region", label: "Pantukan, Davao de Oro", roadFactor: 1.28 },
+  mati: { lat: 6.9551, lng: 126.2166, zone: "davao_region", label: "Mati City, Davao Oriental", roadFactor: 1.35 },
+  lupon: { lat: 6.8981, lng: 126.0112, zone: "davao_region", label: "Lupon, Davao Oriental", roadFactor: 1.32 },
+  banaybanay: { lat: 6.9682, lng: 126.0118, zone: "davao_region", label: "Banaybanay, Davao Oriental", roadFactor: 1.32 },
+  // Wider Mindanao
+  "general santos": { lat: 6.1164, lng: 125.1716, zone: "mindanao", label: "General Santos City", roadFactor: 1.25 },
+  gensan: { lat: 6.1164, lng: 125.1716, zone: "mindanao", label: "General Santos City", roadFactor: 1.25 },
+  polomolok: { lat: 6.2211, lng: 125.0631, zone: "mindanao", label: "Polomolok, South Cotabato", roadFactor: 1.25 },
+  koronadal: { lat: 6.5031, lng: 124.8469, zone: "mindanao", label: "Koronadal City, South Cotabato", roadFactor: 1.28 },
+  marbel: { lat: 6.5031, lng: 124.8469, zone: "mindanao", label: "Koronadal City, South Cotabato", roadFactor: 1.28 },
+  tacurong: { lat: 6.6928, lng: 124.6764, zone: "mindanao", label: "Tacurong City, Sultan Kudarat", roadFactor: 1.28 },
+  isulan: { lat: 6.6295, lng: 124.6056, zone: "mindanao", label: "Isulan, Sultan Kudarat", roadFactor: 1.28 },
+  kidapawan: { lat: 7.0083, lng: 125.0894, zone: "mindanao", label: "Kidapawan City, Cotabato", roadFactor: 1.28 },
+  kabacan: { lat: 7.1061, lng: 124.8286, zone: "mindanao", label: "Kabacan, Cotabato", roadFactor: 1.28 },
+  midsayap: { lat: 7.1903, lng: 124.5331, zone: "mindanao", label: "Midsayap, Cotabato", roadFactor: 1.28 },
+  "cotabato city": { lat: 7.2236, lng: 124.2464, zone: "mindanao", label: "Cotabato City", roadFactor: 1.3 },
+  cotabato: { lat: 7.2236, lng: 124.2464, zone: "mindanao", label: "Cotabato City", roadFactor: 1.3 },
+  "cagayan de oro": { lat: 8.4542, lng: 124.6319, zone: "mindanao", label: "Cagayan de Oro City", roadFactor: 1.35 },
+  cdo: { lat: 8.4542, lng: 124.6319, zone: "mindanao", label: "Cagayan de Oro City", roadFactor: 1.35 },
+  malaybalay: { lat: 8.1575, lng: 125.1278, zone: "mindanao", label: "Malaybalay City, Bukidnon", roadFactor: 1.35 },
+  valencia: { lat: 7.9064, lng: 125.0942, zone: "mindanao", label: "Valencia City, Bukidnon", roadFactor: 1.35 },
+  iligan: { lat: 8.228, lng: 124.2452, zone: "mindanao", label: "Iligan City", roadFactor: 1.35 },
+  marawi: { lat: 7.9986, lng: 124.2928, zone: "mindanao", label: "Marawi City", roadFactor: 1.35 },
+  butuan: { lat: 8.9475, lng: 125.5406, zone: "mindanao", label: "Butuan City", roadFactor: 1.28 },
+  cabadbaran: { lat: 9.1233, lng: 125.5347, zone: "mindanao", label: "Cabadbaran City, Agusan del Norte", roadFactor: 1.28 },
+  bayugan: { lat: 8.7167, lng: 125.75, zone: "mindanao", label: "Bayugan City, Agusan del Sur", roadFactor: 1.25 },
+  "san francisco": { lat: 8.5042, lng: 125.9781, zone: "mindanao", label: "San Francisco, Agusan del Sur", roadFactor: 1.25 },
+  bislig: { lat: 8.2117, lng: 126.3208, zone: "mindanao", label: "Bislig City, Surigao del Sur", roadFactor: 1.32 },
+  tandag: { lat: 9.0781, lng: 126.1972, zone: "mindanao", label: "Tandag City, Surigao del Sur", roadFactor: 1.32 },
+  surigao: { lat: 9.789, lng: 125.495, zone: "mindanao", label: "Surigao City", roadFactor: 1.3 },
+  ozamiz: { lat: 8.1481, lng: 123.8406, zone: "mindanao", label: "Ozamiz City", roadFactor: 1.35 },
+  oroquieta: { lat: 8.4858, lng: 123.8047, zone: "mindanao", label: "Oroquieta City", roadFactor: 1.35 },
+  pagadian: { lat: 7.8257, lng: 123.437, zone: "mindanao", label: "Pagadian City", roadFactor: 1.35 },
+  dipolog: { lat: 8.5872, lng: 123.3408, zone: "mindanao", label: "Dipolog City", roadFactor: 1.35 },
+  zamboanga: { lat: 6.9214, lng: 122.079, zone: "mindanao", label: "Zamboanga City", roadFactor: 1.32 },
+  // Visayas
+  cebu: { lat: 10.3157, lng: 123.8854, zone: "visayas", label: "Cebu City", roadFactor: 1.05 },
+  "cebu city": { lat: 10.3157, lng: 123.8854, zone: "visayas", label: "Cebu City", roadFactor: 1.05 },
+  mandaue: { lat: 10.3236, lng: 123.9223, zone: "visayas", label: "Mandaue City, Cebu", roadFactor: 1.05 },
+  "lapu lapu": { lat: 10.3103, lng: 123.9494, zone: "visayas", label: "Lapu-Lapu City, Cebu", roadFactor: 1.05 },
+  talisay: { lat: 10.2447, lng: 123.8494, zone: "visayas", label: "Talisay City, Cebu", roadFactor: 1.05 },
+  toledo: { lat: 10.3772, lng: 123.6386, zone: "visayas", label: "Toledo City, Cebu", roadFactor: 1.05 },
+  tagbilaran: { lat: 9.6475, lng: 123.8533, zone: "visayas", label: "Tagbilaran City, Bohol", roadFactor: 1.05 },
+  dumaguete: { lat: 9.3068, lng: 123.3054, zone: "visayas", label: "Dumaguete City", roadFactor: 1.05 },
+  iloilo: { lat: 10.7202, lng: 122.5621, zone: "visayas", label: "Iloilo City", roadFactor: 1.05 },
+  bacolod: { lat: 10.6765, lng: 122.9509, zone: "visayas", label: "Bacolod City", roadFactor: 1.05 },
+  roxas: { lat: 11.5853, lng: 122.7511, zone: "visayas", label: "Roxas City, Capiz", roadFactor: 1.05 },
+  kalibo: { lat: 11.7061, lng: 122.3649, zone: "visayas", label: "Kalibo, Aklan", roadFactor: 1.05 },
+  tacloban: { lat: 11.2543, lng: 125.0048, zone: "visayas", label: "Tacloban City", roadFactor: 1.05 },
+  ormoc: { lat: 11.005, lng: 124.6075, zone: "visayas", label: "Ormoc City", roadFactor: 1.05 },
+  catbalogan: { lat: 11.7753, lng: 124.8861, zone: "visayas", label: "Catbalogan City, Samar", roadFactor: 1.05 },
+  // Metro Manila & Luzon
+  manila: { lat: 14.5995, lng: 120.9842, zone: "ncr_luzon", label: "City of Manila, Metro Manila", roadFactor: 1.02 },
+  "quezon city": { lat: 14.676, lng: 121.0437, zone: "ncr_luzon", label: "Quezon City, Metro Manila", roadFactor: 1.02 },
+  makati: { lat: 14.5547, lng: 121.0244, zone: "ncr_luzon", label: "Makati City, Metro Manila", roadFactor: 1.02 },
+  taguig: { lat: 14.5176, lng: 121.0509, zone: "ncr_luzon", label: "Taguig City, Metro Manila", roadFactor: 1.02 },
+  pasig: { lat: 14.5764, lng: 121.0851, zone: "ncr_luzon", label: "Pasig City, Metro Manila", roadFactor: 1.02 },
+  mandaluyong: { lat: 14.5794, lng: 121.0359, zone: "ncr_luzon", label: "Mandaluyong City, Metro Manila", roadFactor: 1.02 },
+  pasay: { lat: 14.5378, lng: 121.0014, zone: "ncr_luzon", label: "Pasay City, Metro Manila", roadFactor: 1.02 },
+  paranaque: { lat: 14.4793, lng: 121.0198, zone: "ncr_luzon", label: "Para\xF1aque City, Metro Manila", roadFactor: 1.02 },
+  "las pinas": { lat: 14.4445, lng: 120.9939, zone: "ncr_luzon", label: "Las Pi\xF1as City, Metro Manila", roadFactor: 1.02 },
+  muntinlupa: { lat: 14.4081, lng: 121.0415, zone: "ncr_luzon", label: "Muntinlupa City, Metro Manila", roadFactor: 1.02 },
+  caloocan: { lat: 14.6577, lng: 120.9842, zone: "ncr_luzon", label: "Caloocan City, Metro Manila", roadFactor: 1.02 },
+  marikina: { lat: 14.6507, lng: 121.1029, zone: "ncr_luzon", label: "Marikina City, Metro Manila", roadFactor: 1.02 },
+  valenzuela: { lat: 14.7011, lng: 120.983, zone: "ncr_luzon", label: "Valenzuela City, Metro Manila", roadFactor: 1.02 },
+  malabon: { lat: 14.6681, lng: 120.9658, zone: "ncr_luzon", label: "Malabon City, Metro Manila", roadFactor: 1.02 },
+  navotas: { lat: 14.6667, lng: 120.9417, zone: "ncr_luzon", label: "Navotas City, Metro Manila", roadFactor: 1.02 },
+  "san juan": { lat: 14.6019, lng: 121.0355, zone: "ncr_luzon", label: "San Juan City, Metro Manila", roadFactor: 1.02 },
+  antipolo: { lat: 14.5863, lng: 121.1753, zone: "ncr_luzon", label: "Antipolo City, Rizal", roadFactor: 1.04 },
+  bacoor: { lat: 14.459, lng: 120.9371, zone: "ncr_luzon", label: "Bacoor City, Cavite", roadFactor: 1.04 },
+  imus: { lat: 14.4297, lng: 120.9367, zone: "ncr_luzon", label: "Imus City, Cavite", roadFactor: 1.04 },
+  dasmarinas: { lat: 14.3294, lng: 120.9367, zone: "ncr_luzon", label: "Dasmari\xF1as City, Cavite", roadFactor: 1.04 },
+  tagaytay: { lat: 14.1153, lng: 120.9621, zone: "ncr_luzon", label: "Tagaytay City, Cavite", roadFactor: 1.04 },
+  "santa rosa": { lat: 14.3122, lng: 121.1114, zone: "ncr_luzon", label: "Santa Rosa, Laguna", roadFactor: 1.04 },
+  calamba: { lat: 14.2117, lng: 121.1653, zone: "ncr_luzon", label: "Calamba City, Laguna", roadFactor: 1.04 },
+  binan: { lat: 14.3422, lng: 121.0806, zone: "ncr_luzon", label: "Bi\xF1an City, Laguna", roadFactor: 1.04 },
+  lipa: { lat: 13.9411, lng: 121.1631, zone: "ncr_luzon", label: "Lipa City, Batangas", roadFactor: 1.05 },
+  batangas: { lat: 13.7565, lng: 121.0583, zone: "ncr_luzon", label: "Batangas City", roadFactor: 1.05 },
+  lucena: { lat: 13.9414, lng: 121.6234, zone: "ncr_luzon", label: "Lucena City, Quezon", roadFactor: 1.05 },
+  malolos: { lat: 14.8433, lng: 120.8114, zone: "ncr_luzon", label: "Malolos City, Bulacan", roadFactor: 1.04 },
+  meycauayan: { lat: 14.7369, lng: 120.9608, zone: "ncr_luzon", label: "Meycauayan, Bulacan", roadFactor: 1.04 },
+  "san fernando": { lat: 15.0286, lng: 120.6898, zone: "ncr_luzon", label: "San Fernando, Pampanga", roadFactor: 1.05 },
+  angeles: { lat: 15.145, lng: 120.5887, zone: "ncr_luzon", label: "Angeles City, Pampanga", roadFactor: 1.05 },
+  tarlac: { lat: 15.4802, lng: 120.5979, zone: "ncr_luzon", label: "Tarlac City", roadFactor: 1.05 },
+  cabanatuan: { lat: 15.4865, lng: 120.9665, zone: "ncr_luzon", label: "Cabanatuan City, Nueva Ecija", roadFactor: 1.05 },
+  olongapo: { lat: 14.8386, lng: 120.2842, zone: "ncr_luzon", label: "Olongapo City", roadFactor: 1.05 },
+  dagupan: { lat: 16.0433, lng: 120.3333, zone: "ncr_luzon", label: "Dagupan City, Pangasinan", roadFactor: 1.06 },
+  baguio: { lat: 16.4023, lng: 120.596, zone: "ncr_luzon", label: "Baguio City, Benguet", roadFactor: 1.06 },
+  vigan: { lat: 17.5747, lng: 120.3869, zone: "ncr_luzon", label: "Vigan City, Ilocos Sur", roadFactor: 1.06 },
+  laoag: { lat: 18.1987, lng: 120.5936, zone: "ncr_luzon", label: "Laoag City, Ilocos Norte", roadFactor: 1.06 },
+  tuguegarao: { lat: 17.6132, lng: 121.727, zone: "ncr_luzon", label: "Tuguegarao City, Cagayan", roadFactor: 1.06 },
+  naga: { lat: 13.6218, lng: 123.1948, zone: "ncr_luzon", label: "Naga City, Camarines Sur", roadFactor: 1.05 },
+  legazpi: { lat: 13.1391, lng: 123.7438, zone: "ncr_luzon", label: "Legazpi City, Albay", roadFactor: 1.05 },
+  "puerto princesa": { lat: 9.7392, lng: 118.7353, zone: "ncr_luzon", label: "Puerto Princesa, Palawan", roadFactor: 1.05 }
+};
+var PH_PROVINCES = {
+  "davao del sur": { lat: 6.77, lng: 125.35, zone: "davao_region", label: "Davao del Sur", roadFactor: 1.22 },
+  "davao del norte": { lat: 7.4479, lng: 125.8078, zone: "davao_region", label: "Davao del Norte", roadFactor: 1.22 },
+  "davao de oro": { lat: 7.6054, lng: 125.9669, zone: "davao_region", label: "Davao de Oro", roadFactor: 1.25 },
+  "compostela valley": { lat: 7.6054, lng: 125.9669, zone: "davao_region", label: "Davao de Oro", roadFactor: 1.25 },
+  "davao oriental": { lat: 6.9551, lng: 126.2166, zone: "davao_region", label: "Davao Oriental", roadFactor: 1.35 },
+  "davao occidental": { lat: 6.4083, lng: 125.6164, zone: "davao_region", label: "Davao Occidental", roadFactor: 1.3 },
+  "south cotabato": { lat: 6.38, lng: 124.95, zone: "mindanao", label: "South Cotabato", roadFactor: 1.28 },
+  sarangani: { lat: 6.08, lng: 125.29, zone: "mindanao", label: "Sarangani", roadFactor: 1.28 },
+  "sultan kudarat": { lat: 6.57, lng: 124.42, zone: "mindanao", label: "Sultan Kudarat", roadFactor: 1.28 },
+  cotabato: { lat: 7.12, lng: 124.85, zone: "mindanao", label: "Cotabato Province", roadFactor: 1.28 },
+  "north cotabato": { lat: 7.12, lng: 124.85, zone: "mindanao", label: "Cotabato Province", roadFactor: 1.28 },
+  maguindanao: { lat: 7.15, lng: 124.28, zone: "mindanao", label: "Maguindanao", roadFactor: 1.3 },
+  bukidnon: { lat: 8.05, lng: 125.09, zone: "mindanao", label: "Bukidnon", roadFactor: 1.35 },
+  "misamis oriental": { lat: 8.5, lng: 124.75, zone: "mindanao", label: "Misamis Oriental", roadFactor: 1.35 },
+  "misamis occidental": { lat: 8.33, lng: 123.72, zone: "mindanao", label: "Misamis Occidental", roadFactor: 1.35 },
+  "lanao del norte": { lat: 8.15, lng: 124.1, zone: "mindanao", label: "Lanao del Norte", roadFactor: 1.35 },
+  "lanao del sur": { lat: 7.9, lng: 124.3, zone: "mindanao", label: "Lanao del Sur", roadFactor: 1.35 },
+  "agusan del norte": { lat: 8.95, lng: 125.54, zone: "mindanao", label: "Agusan del Norte", roadFactor: 1.28 },
+  "agusan del sur": { lat: 8.55, lng: 125.88, zone: "mindanao", label: "Agusan del Sur", roadFactor: 1.28 },
+  "surigao del norte": { lat: 9.75, lng: 125.5, zone: "mindanao", label: "Surigao del Norte", roadFactor: 1.3 },
+  "surigao del sur": { lat: 8.75, lng: 126.15, zone: "mindanao", label: "Surigao del Sur", roadFactor: 1.32 },
+  "dinagat islands": { lat: 10.13, lng: 125.6, zone: "mindanao", label: "Dinagat Islands", roadFactor: 1.3 },
+  camiguin: { lat: 9.17, lng: 124.72, zone: "mindanao", label: "Camiguin", roadFactor: 1.25 },
+  "zamboanga del sur": { lat: 7.82, lng: 123.38, zone: "mindanao", label: "Zamboanga del Sur", roadFactor: 1.35 },
+  "zamboanga del norte": { lat: 8.35, lng: 123.15, zone: "mindanao", label: "Zamboanga del Norte", roadFactor: 1.35 },
+  "zamboanga sibugay": { lat: 7.8, lng: 122.65, zone: "mindanao", label: "Zamboanga Sibugay", roadFactor: 1.35 },
+  basilan: { lat: 6.6, lng: 122.05, zone: "mindanao", label: "Basilan", roadFactor: 1.3 },
+  sulu: { lat: 6, lng: 121, zone: "mindanao", label: "Sulu", roadFactor: 1.2 },
+  "tawi tawi": { lat: 5.15, lng: 120.1, zone: "mindanao", label: "Tawi-Tawi", roadFactor: 1.2 },
+  cebu: { lat: 10.3157, lng: 123.8854, zone: "visayas", label: "Cebu", roadFactor: 1.05 },
+  bohol: { lat: 9.85, lng: 124.14, zone: "visayas", label: "Bohol", roadFactor: 1.05 },
+  "negros oriental": { lat: 9.55, lng: 123.1, zone: "visayas", label: "Negros Oriental", roadFactor: 1.05 },
+  "negros occidental": { lat: 10.45, lng: 122.95, zone: "visayas", label: "Negros Occidental", roadFactor: 1.05 },
+  iloilo: { lat: 10.7202, lng: 122.5621, zone: "visayas", label: "Iloilo", roadFactor: 1.05 },
+  capiz: { lat: 11.45, lng: 122.68, zone: "visayas", label: "Capiz", roadFactor: 1.05 },
+  aklan: { lat: 11.65, lng: 122.35, zone: "visayas", label: "Aklan", roadFactor: 1.05 },
+  antique: { lat: 11, lng: 122.1, zone: "visayas", label: "Antique", roadFactor: 1.05 },
+  guimaras: { lat: 10.57, lng: 122.6, zone: "visayas", label: "Guimaras", roadFactor: 1.05 },
+  siquijor: { lat: 9.21, lng: 123.51, zone: "visayas", label: "Siquijor", roadFactor: 1.05 },
+  leyte: { lat: 11.1, lng: 124.85, zone: "visayas", label: "Leyte", roadFactor: 1.05 },
+  "southern leyte": { lat: 10.35, lng: 125.05, zone: "visayas", label: "Southern Leyte", roadFactor: 1.05 },
+  samar: { lat: 11.8, lng: 125, zone: "visayas", label: "Samar", roadFactor: 1.05 },
+  "eastern samar": { lat: 11.65, lng: 125.45, zone: "visayas", label: "Eastern Samar", roadFactor: 1.05 },
+  "northern samar": { lat: 12.45, lng: 124.65, zone: "visayas", label: "Northern Samar", roadFactor: 1.05 },
+  biliran: { lat: 11.58, lng: 124.48, zone: "visayas", label: "Biliran", roadFactor: 1.05 },
+  "metro manila": { lat: 14.5995, lng: 120.9842, zone: "ncr_luzon", label: "Metro Manila (NCR)", roadFactor: 1.02 },
+  ncr: { lat: 14.5995, lng: 120.9842, zone: "ncr_luzon", label: "Metro Manila (NCR)", roadFactor: 1.02 },
+  rizal: { lat: 14.6, lng: 121.22, zone: "ncr_luzon", label: "Rizal", roadFactor: 1.04 },
+  cavite: { lat: 14.3, lng: 120.9, zone: "ncr_luzon", label: "Cavite", roadFactor: 1.04 },
+  laguna: { lat: 14.22, lng: 121.3, zone: "ncr_luzon", label: "Laguna", roadFactor: 1.04 },
+  batangas: { lat: 13.85, lng: 121.1, zone: "ncr_luzon", label: "Batangas", roadFactor: 1.05 },
+  quezon: { lat: 14, lng: 121.9, zone: "ncr_luzon", label: "Quezon", roadFactor: 1.05 },
+  bulacan: { lat: 14.9, lng: 120.95, zone: "ncr_luzon", label: "Bulacan", roadFactor: 1.04 },
+  pampanga: { lat: 15.08, lng: 120.66, zone: "ncr_luzon", label: "Pampanga", roadFactor: 1.05 },
+  bataan: { lat: 14.68, lng: 120.45, zone: "ncr_luzon", label: "Bataan", roadFactor: 1.05 },
+  zambales: { lat: 15.25, lng: 120.1, zone: "ncr_luzon", label: "Zambales", roadFactor: 1.05 },
+  tarlac: { lat: 15.5, lng: 120.55, zone: "ncr_luzon", label: "Tarlac", roadFactor: 1.05 },
+  "nueva ecija": { lat: 15.58, lng: 121.05, zone: "ncr_luzon", label: "Nueva Ecija", roadFactor: 1.05 },
+  aurora: { lat: 15.75, lng: 121.55, zone: "ncr_luzon", label: "Aurora", roadFactor: 1.05 },
+  pangasinan: { lat: 15.95, lng: 120.33, zone: "ncr_luzon", label: "Pangasinan", roadFactor: 1.06 },
+  "la union": { lat: 16.6, lng: 120.33, zone: "ncr_luzon", label: "La Union", roadFactor: 1.06 },
+  benguet: { lat: 16.45, lng: 120.62, zone: "ncr_luzon", label: "Benguet", roadFactor: 1.06 },
+  "ilocos sur": { lat: 17.35, lng: 120.48, zone: "ncr_luzon", label: "Ilocos Sur", roadFactor: 1.06 },
+  "ilocos norte": { lat: 18.18, lng: 120.68, zone: "ncr_luzon", label: "Ilocos Norte", roadFactor: 1.06 },
+  cagayan: { lat: 17.9, lng: 121.75, zone: "ncr_luzon", label: "Cagayan", roadFactor: 1.06 },
+  isabela: { lat: 16.95, lng: 121.85, zone: "ncr_luzon", label: "Isabela", roadFactor: 1.06 },
+  "nueva vizcaya": { lat: 16.48, lng: 121.15, zone: "ncr_luzon", label: "Nueva Vizcaya", roadFactor: 1.06 },
+  quirino: { lat: 16.3, lng: 121.55, zone: "ncr_luzon", label: "Quirino", roadFactor: 1.06 },
+  abra: { lat: 17.58, lng: 120.65, zone: "ncr_luzon", label: "Abra", roadFactor: 1.06 },
+  ifugao: { lat: 16.82, lng: 121.18, zone: "ncr_luzon", label: "Ifugao", roadFactor: 1.06 },
+  kalinga: { lat: 17.45, lng: 121.35, zone: "ncr_luzon", label: "Kalinga", roadFactor: 1.06 },
+  "mountain province": { lat: 17.08, lng: 121.05, zone: "ncr_luzon", label: "Mountain Province", roadFactor: 1.06 },
+  apayao: { lat: 18.1, lng: 121.15, zone: "ncr_luzon", label: "Apayao", roadFactor: 1.06 },
+  "camarines norte": { lat: 14.12, lng: 122.75, zone: "ncr_luzon", label: "Camarines Norte", roadFactor: 1.05 },
+  "camarines sur": { lat: 13.62, lng: 123.2, zone: "ncr_luzon", label: "Camarines Sur", roadFactor: 1.05 },
+  albay: { lat: 13.18, lng: 123.68, zone: "ncr_luzon", label: "Albay", roadFactor: 1.05 },
+  sorsogon: { lat: 12.97, lng: 124, zone: "ncr_luzon", label: "Sorsogon", roadFactor: 1.05 },
+  catanduanes: { lat: 13.7, lng: 124.22, zone: "ncr_luzon", label: "Catanduanes", roadFactor: 1.05 },
+  masbate: { lat: 12.35, lng: 123.62, zone: "ncr_luzon", label: "Masbate", roadFactor: 1.05 },
+  palawan: { lat: 9.75, lng: 118.75, zone: "ncr_luzon", label: "Palawan", roadFactor: 1.05 },
+  "oriental mindoro": { lat: 13.1, lng: 121.25, zone: "ncr_luzon", label: "Oriental Mindoro", roadFactor: 1.05 },
+  "occidental mindoro": { lat: 13, lng: 120.85, zone: "ncr_luzon", label: "Occidental Mindoro", roadFactor: 1.05 },
+  marinduque: { lat: 13.4, lng: 121.95, zone: "ncr_luzon", label: "Marinduque", roadFactor: 1.05 },
+  romblon: { lat: 12.55, lng: 122.27, zone: "ncr_luzon", label: "Romblon", roadFactor: 1.05 },
+  batanes: { lat: 20.45, lng: 121.97, zone: "ncr_luzon", label: "Batanes", roadFactor: 1.05 }
+};
+function normalizeLoc(value) {
+  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[.,-]+/g, " ").replace(/\b(city of|city|municipality of|municipality|province of|brgy|barangay)\b/g, " ").replace(/\s+/g, " ").trim();
+}
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => deg * Math.PI / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+function roundToNearestFivePesos(pesos) {
+  return Math.max(0, Math.round(pesos / 5) * 5);
+}
+function resolveFromPostalCode(postalRaw) {
+  const digits = postalRaw.replace(/\D/g, "");
+  if (digits.length < 4) return null;
+  const zip = Number(digits.slice(0, 4));
+  if (!Number.isFinite(zip)) return null;
+  if (zip >= 8e3 && zip <= 8001) {
+    return { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City (ZIP 8000)", roadFactor: 1.15 };
+  }
+  if (zip >= 8002 && zip <= 8099) {
+    return { lat: 6.75, lng: 125.35, zone: "davao_region", label: "Davao del Sur / Occidental", roadFactor: 1.25 };
+  }
+  if (zip >= 8100 && zip <= 8299) {
+    return { lat: 7.38, lng: 125.85, zone: "davao_region", label: "Davao del Norte / Oriental / de Oro", roadFactor: 1.28 };
+  }
+  if (zip >= 8300 && zip <= 8999) {
+    return { lat: 8.85, lng: 125.65, zone: "mindanao", label: "Caraga / Eastern Mindanao", roadFactor: 1.3 };
+  }
+  if (zip >= 9500 && zip <= 9599) {
+    return { lat: 6.18, lng: 125.05, zone: "mindanao", label: "South Cotabato / Sarangani", roadFactor: 1.26 };
+  }
+  if (zip >= 9e3 && zip <= 9899) {
+    return { lat: 8.15, lng: 124.65, zone: "mindanao", label: "Northern / Central Mindanao", roadFactor: 1.32 };
+  }
+  if (zip >= 7e3 && zip <= 7399) {
+    return { lat: 7.45, lng: 122.8, zone: "mindanao", label: "Zamboanga Peninsula", roadFactor: 1.35 };
+  }
+  if (zip >= 5300 && zip <= 5399) {
+    return { lat: 9.74, lng: 118.74, zone: "ncr_luzon", label: "Palawan (MIMAROPA)", roadFactor: 1.05 };
+  }
+  if (zip >= 5e3 && zip <= 6999) {
+    return { lat: 10.45, lng: 123.6, zone: "visayas", label: "Visayas", roadFactor: 1.05 };
+  }
+  if (zip >= 400 && zip <= 1999) {
+    return { lat: 14.5995, lng: 120.9842, zone: "ncr_luzon", label: "Metro Manila (NCR)", roadFactor: 1.02 };
+  }
+  if (zip >= 2e3 && zip <= 4999) {
+    return { lat: 14.9, lng: 120.85, zone: "ncr_luzon", label: "Luzon", roadFactor: 1.05 };
+  }
+  return null;
+}
+function resolveGeoPoint(addressInput) {
+  const streetNorm = normalizeLoc(addressInput.shippingAddress || "");
+  const cityRaw = (addressInput.city || "").trim();
+  const cityNorm = normalizeLoc(cityRaw);
+  const provRaw = (addressInput.province || "").trim();
+  const provNorm = normalizeLoc(provRaw);
+  const postal = (addressInput.postalCode || "").trim();
+  if (cityNorm === "davao" || cityNorm.includes("davao") || postal.startsWith("8000")) {
+    for (const [key, pt] of Object.entries(DAVAO_DISTRICTS)) {
+      if (streetNorm.includes(key) || cityNorm.includes(key)) {
+        return { point: pt, isEstimated: false };
+      }
+    }
+    return {
+      point: { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+      isEstimated: false
+    };
+  }
+  for (const [key, pt] of Object.entries(DAVAO_DISTRICTS)) {
+    if (cityNorm === key || provNorm.includes("davao del sur") && streetNorm.includes(key)) {
+      return { point: pt, isEstimated: false };
+    }
+  }
+  let cityMatch = null;
+  if (cityNorm) {
+    if (PH_CITIES[cityNorm]) {
+      cityMatch = PH_CITIES[cityNorm];
+    } else if (PH_CITIES[cityRaw.toLowerCase().trim()]) {
+      cityMatch = PH_CITIES[cityRaw.toLowerCase().trim()];
+    } else {
+      for (const [key, pt] of Object.entries(PH_CITIES)) {
+        if (cityNorm.includes(key) || key.includes(cityNorm)) {
+          cityMatch = pt;
+          break;
+        }
+      }
+    }
+  }
+  let provMatch = null;
+  if (provNorm) {
+    if (PH_PROVINCES[provNorm]) {
+      provMatch = PH_PROVINCES[provNorm];
+    } else if (PH_PROVINCES[provRaw.toLowerCase().trim()]) {
+      provMatch = PH_PROVINCES[provRaw.toLowerCase().trim()];
+    } else {
+      for (const [key, pt] of Object.entries(PH_PROVINCES)) {
+        if (provNorm.includes(key) || key.includes(provNorm)) {
+          provMatch = pt;
+          break;
+        }
+      }
+    }
+  }
+  if (cityMatch && (!provMatch || cityMatch.zone === provMatch.zone)) {
+    return { point: cityMatch, isEstimated: false };
+  }
+  if (provMatch) {
+    return { point: provMatch, isEstimated: false };
+  }
+  if (cityMatch) {
+    return { point: cityMatch, isEstimated: false };
+  }
+  const zipPoint = resolveFromPostalCode(postal);
+  if (zipPoint) {
+    return { point: zipPoint, isEstimated: false };
+  }
+  return { point: null, isEstimated: true };
+}
+function resolveFallbackLocationPoint(addressInput) {
+  const { point, isEstimated } = resolveGeoPoint(addressInput);
+  if (point) {
+    return { lat: point.lat, lng: point.lng, label: point.label, isEstimated };
+  }
+  return {
+    lat: STORE_ORIGIN.lat,
+    lng: STORE_ORIGIN.lng,
+    label: [addressInput.city, addressInput.province].filter(Boolean).join(", ") || STORE_ORIGIN.city,
+    isEstimated: true
+  };
+}
+function inferZoneFromCoords(lat, lng) {
+  const dist = haversineKm(STORE_ORIGIN.lat, STORE_ORIGIN.lng, lat, lng);
+  if (dist <= 28) return "davao_city";
+  if (dist <= 135 && lat <= 8.1 && lng >= 125) return "davao_region";
+  if (lat < 9.95 && lng >= 121.5) return "mindanao";
+  if (lat >= 9 && lat < 12.6 && lng >= 121.8 && lng <= 126) return "visayas";
+  return "ncr_luzon";
+}
+function calculateShippingQuote(params) {
+  const rawMode = params.config?.mode;
+  const mode = rawMode === "flat" ? "flat" : rawMode === "distance" ? "distance" : "free";
+  const baseFeeCentavos = Math.max(0, Number(params.config?.baseFeeCentavos ?? 0));
+  const flatFeeCentavos = Math.max(0, Number(params.config?.flatFeeCentavos ?? 0));
+  const freeThresholdCentavos = Math.max(0, Number(params.config?.freeThresholdCentavos ?? 0));
+  if (params.fulfillmentMethod === "pickup") {
+    return {
+      zoneId: "pickup",
+      zoneLabel: "Store Pick Up",
+      courierName: "DAVAO TECH BARGAIN Counter",
+      etaText: "Ready within 1\u20132 hrs after confirmation",
+      distanceKm: 0,
+      matchedLocationLabel: "Davao City Store Counter",
+      isEstimated: false,
+      freeShippingApplied: true,
+      originalFeeCentavos: 0,
+      shippingFeeCentavos: 0
+    };
+  }
+  if (mode === "free") {
+    return {
+      zoneId: "davao_city",
+      zoneLabel: "No Shipping Fee",
+      courierName: "Direct Store Delivery / Courier",
+      etaText: "Standard Delivery",
+      distanceKm: 0,
+      matchedLocationLabel: [params.city, params.province].filter(Boolean).join(", ") || "Philippines",
+      isEstimated: false,
+      freeShippingApplied: true,
+      originalFeeCentavos: 0,
+      shippingFeeCentavos: 0
+    };
+  }
+  const qualifiesFree = freeThresholdCentavos > 0 && params.subtotalCentavos >= freeThresholdCentavos;
+  if (mode === "flat") {
+    return {
+      zoneId: "davao_region",
+      zoneLabel: "Standard Flat Rate Delivery",
+      courierName: "Standard Partner Courier",
+      etaText: "2\u20135 Days Nationwide",
+      distanceKm: 0,
+      matchedLocationLabel: [params.city, params.province].filter(Boolean).join(", ") || "Philippines",
+      isEstimated: !params.city && !params.province,
+      freeShippingApplied: qualifiesFree,
+      originalFeeCentavos: flatFeeCentavos,
+      shippingFeeCentavos: qualifiesFree ? 0 : flatFeeCentavos
+    };
+  }
+  const hasValidCoords = typeof params.customerLat === "number" && typeof params.customerLng === "number" && Number.isFinite(params.customerLat) && Number.isFinite(params.customerLng) && Math.abs(params.customerLat) <= 90 && Math.abs(params.customerLng) <= 180;
+  const resolved = resolveGeoPoint({
+    shippingAddress: params.shippingAddress,
+    city: params.city,
+    province: params.province,
+    postalCode: params.postalCode
+  });
+  const point = hasValidCoords ? {
+    lat: params.customerLat,
+    lng: params.customerLng,
+    zone: resolved.point?.zone ?? inferZoneFromCoords(params.customerLat, params.customerLng),
+    label: [params.city, params.province].filter(Boolean).join(", ") || resolved.point?.label || "Pinned GPS Location",
+    roadFactor: resolved.point?.roadFactor ?? 1.18
+  } : resolved.point;
+  const isEstimated = hasValidCoords ? false : resolved.isEstimated;
+  if (!point) {
+    const startingPesos = roundToNearestFivePesos(baseFeeCentavos / 100 + 10);
+    const startingCentavos = startingPesos * 100;
+    return {
+      zoneId: "davao_city",
+      zoneLabel: "Distance-Based Auto Rate",
+      courierName: "Auto-assigned by location",
+      etaText: "1\u20138 Days depending on distance",
+      distanceKm: 8,
+      matchedLocationLabel: "Enter City & Province to compute",
+      isEstimated: true,
+      freeShippingApplied: qualifiesFree,
+      originalFeeCentavos: startingCentavos,
+      shippingFeeCentavos: qualifiesFree ? 0 : startingCentavos
+    };
+  }
+  const rawKm = haversineKm(STORE_ORIGIN.lat, STORE_ORIGIN.lng, point.lat, point.lng);
+  const adjustedKm = Math.max(
+    point.zone === "davao_city" ? hasValidCoords ? 1 : 5 : 25,
+    Math.round(rawKm * (point.roadFactor ?? 1.15))
+  );
+  const basePesos = baseFeeCentavos / 100;
+  let computedPesos = basePesos;
+  let zoneLabel = "Davao City Metro";
+  let courierName = "Davao Express Rider";
+  let etaText = "Same Day \u2013 1 Day";
+  switch (point.zone) {
+    case "davao_city": {
+      computedPesos = basePesos + roundToNearestFivePesos(Math.min(35, adjustedKm * 1.25));
+      zoneLabel = "Within Davao City";
+      courierName = "Davao Express Rider / J&T Local";
+      etaText = adjustedKm <= 15 ? "Same Day \u2013 1 Day" : "1\u20132 Days";
+      break;
+    }
+    case "davao_region": {
+      computedPesos = basePesos + 25 + roundToNearestFivePesos(adjustedKm * 0.45);
+      zoneLabel = "Davao Region (Nearby Province)";
+      courierName = "J&T Express / Davao Courier";
+      etaText = "1\u20133 Days";
+      break;
+    }
+    case "mindanao": {
+      computedPesos = basePesos + 55 + roundToNearestFivePesos(adjustedKm * 0.16);
+      zoneLabel = "Mindanao Regional";
+      courierName = "J&T Express / Flash Express";
+      etaText = "2\u20134 Days";
+      break;
+    }
+    case "visayas": {
+      computedPesos = basePesos + 115 + roundToNearestFivePesos(adjustedKm * 0.06);
+      zoneLabel = "Visayas Inter-Island (Air/Sea)";
+      courierName = "J&T / LBC Inter-Island";
+      etaText = "4\u20136 Days";
+      break;
+    }
+    case "ncr_luzon": {
+      computedPesos = basePesos + 150 + roundToNearestFivePesos(adjustedKm * 0.05);
+      zoneLabel = "Metro Manila & Luzon (Air Cargo)";
+      courierName = "LBC Express / J&T Air Cargo";
+      etaText = "5\u20138 Days";
+      break;
+    }
+  }
+  const originalFeeCentavos = Math.max(0, Math.round(computedPesos) * 100);
+  return {
+    zoneId: point.zone,
+    zoneLabel,
+    courierName,
+    etaText,
+    distanceKm: adjustedKm,
+    matchedLocationLabel: point.label,
+    isEstimated,
+    freeShippingApplied: qualifiesFree,
+    originalFeeCentavos,
+    shippingFeeCentavos: qualifiesFree ? 0 : originalFeeCentavos
+  };
+}
+
+// src/server/realtime.ts
+var clients = /* @__PURE__ */ new Set();
+function registerSseClient(req, res) {
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+  if (IS_VERCEL) {
+    res.write("retry: 10000\n");
+    res.write(`event: connected
+data: ${JSON.stringify({ ts: Date.now() })}
+
+`);
+    res.end();
+    return;
+  }
+  res.write("retry: 3000\n");
+  res.write(`event: connected
+data: ${JSON.stringify({ ts: Date.now() })}
+
+`);
+  clients.add(res);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}
+
+`);
+    } catch {
+      clearInterval(heartbeat);
+      clients.delete(res);
+    }
+  }, 25e3);
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    clients.delete(res);
+  });
+}
+function emitLiveSync(topics, meta = {}) {
+  if (clients.size === 0 || topics.length === 0) return;
+  const payload = {
+    topics,
+    ts: Date.now(),
+    ...meta
+  };
+  const frame = `event: sync
+data: ${JSON.stringify(payload)}
+
+`;
+  for (const res of clients) {
+    try {
+      res.write(frame);
+    } catch {
+      clients.delete(res);
+    }
+  }
+}
+
+// src/server/routes-store.ts
+function parseOptionalCoord(rawLat, rawLng) {
+  if (rawLat === void 0 || rawLat === null || rawLat === "" || rawLng === void 0 || rawLng === null || rawLng === "") {
+    return null;
+  }
+  const lat = Number(rawLat);
+  const lng = Number(rawLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+function getMapsRestApiKey() {
+  return process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim() || "";
+}
+function parseGeocodeResult(result) {
+  const comps = result.address_components || [];
+  const pick = (...types) => comps.find((c) => types.some((t) => c.types.includes(t)))?.long_name || "";
+  const streetNumber = pick("street_number");
+  const route = pick("route");
+  const sublocality = pick("sublocality_level_1", "sublocality", "neighborhood");
+  const city = pick("locality") || pick("administrative_area_level_2");
+  const province = pick("administrative_area_level_1") || pick("administrative_area_level_2");
+  const postalCode = pick("postal_code");
+  const streetParts = [[streetNumber, route].filter(Boolean).join(" "), sublocality].filter(Boolean);
+  const formatted = result.formatted_address || "";
+  const streetAddress = streetParts.join(", ") || formatted.split(",").slice(0, 2).join(",").trim();
+  return {
+    formattedAddress: formatted,
+    streetAddress,
+    city: city || (formatted.includes("Davao") ? "Davao City" : ""),
+    province: province || (formatted.includes("Davao") ? "Davao del Sur" : ""),
+    postalCode: postalCode || "",
+    lat: Number(result.geometry?.location?.lat),
+    lng: Number(result.geometry?.location?.lng)
+  };
+}
+var storeRouter = Router2();
+function optionalAuth(req) {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const payload = verifyAuthToken(token);
+  if (!payload) return null;
+  return resolveUserById(payload.uid);
+}
+function hydrateProducts(rows) {
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => Number(r.id));
+  const placeholders = ids.map(() => "?").join(",");
+  const images = db.prepare(`SELECT id, product_id, image_url, alt_text, is_primary FROM product_images WHERE product_id IN (${placeholders}) ORDER BY is_primary DESC, sort_order ASC`).all(...ids);
+  const variants = db.prepare(`SELECT id, product_id, variant_name, sku_suffix, price_delta_centavos FROM product_variants WHERE product_id IN (${placeholders})`).all(...ids);
+  const catLinks = db.prepare(
+    `SELECT pc.product_id, c.id, c.name, c.slug, c.parent_group
+       FROM product_categories pc
+       JOIN categories c ON c.id = pc.category_id
+       WHERE pc.product_id IN (${placeholders})
+       ORDER BY c.display_order ASC, c.id ASC`
+  ).all(...ids);
+  return rows.map((r) => {
+    let specs = {};
+    let compatibility = {};
+    try {
+      specs = JSON.parse(String(r.specs_json || "{}"));
+    } catch {
+      specs = {};
+    }
+    try {
+      compatibility = JSON.parse(String(r.compatibility_json || "{}"));
+    } catch {
+      compatibility = {};
+    }
+    const pid = Number(r.id);
+    const prodCats = catLinks.filter((cl) => cl.product_id === pid).map(({ id, name, slug, parent_group }) => ({ id, name, slug, parent_group }));
+    const categoryIds = prodCats.length > 0 ? prodCats.map((c) => c.id) : [Number(r.category_id)];
+    const categoryName = prodCats.length > 0 ? prodCats.map((c) => c.name).join(", ") : String(r.category_name);
+    return {
+      id: pid,
+      sku: String(r.sku),
+      name: String(r.name),
+      slug: String(r.slug),
+      brand_id: Number(r.brand_id),
+      brand_name: String(r.brand_name),
+      category_id: Number(r.category_id),
+      category_ids: categoryIds,
+      category_name: categoryName,
+      category_slug: String(r.category_slug),
+      parent_group: String(r.parent_group),
+      categories: prodCats,
+      model: String(r.model || ""),
+      description: String(r.description || ""),
+      specs,
+      compatibility,
+      price_centavos: Number(r.price_centavos),
+      sale_price_centavos: r.sale_price_centavos !== null ? Number(r.sale_price_centavos) : null,
+      warranty_info: String(r.warranty_info || ""),
+      status: r.status,
+      is_featured: Number(r.is_featured),
+      is_bestseller: Number(r.is_bestseller),
+      is_new_arrival: Number(r.is_new_arrival),
+      rating_avg: Number(r.rating_avg),
+      review_count: Number(r.review_count),
+      stock_qty: Number(r.stock_qty ?? 0),
+      reserved_qty: Number(r.reserved_qty ?? 0),
+      low_stock_threshold: Number(r.low_stock_threshold ?? 5),
+      warehouse_location: String(r.warehouse_location || "Main Hub"),
+      images: images.filter((i) => i.product_id === pid),
+      variants: variants.filter((v) => v.product_id === pid)
+    };
+  });
+}
+storeRouter.get("/store/settings", (_req, res) => {
+  const rows = db.prepare("SELECT setting_key, setting_value FROM store_settings WHERE setting_key NOT IN ('vapid_private_key')").all();
+  const map = {};
+  for (const r of rows) map[r.setting_key] = r.setting_value;
+  map.paymongo_configured = isPayMongoConfigured() ? "1" : "0";
+  res.json(map);
+});
+storeRouter.get("/categories", (_req, res) => {
+  const rows = db.prepare(
+    `SELECT c.*, COUNT(DISTINCT p.id) as product_count
+       FROM categories c
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       LEFT JOIN products p ON p.id = pc.product_id AND p.status != 'Inactive'
+       GROUP BY c.id
+       ORDER BY c.display_order ASC`
+  ).all();
+  res.json(rows);
+});
+storeRouter.get("/brands", (_req, res) => {
+  const rows = db.prepare("SELECT * FROM brands ORDER BY name ASC").all();
+  res.json(rows);
+});
+storeRouter.get("/promotions", (_req, res) => {
+  const promos = db.prepare("SELECT * FROM promotions WHERE is_active = 1 AND ends_at >= datetime('now') ORDER BY id DESC").all();
+  const coupons = db.prepare("SELECT code, discount_type, discount_value, min_order_centavos, expires_at FROM coupons WHERE is_active = 1 AND expires_at >= datetime('now')").all();
+  res.json({ promotions: promos, coupons });
+});
+storeRouter.get("/products", (req, res) => {
+  const q = sanitizeText(req.query.q, 120);
+  const category = sanitizeText(req.query.category, 80);
+  const parentGroup = sanitizeText(req.query.group, 80);
+  const brand = sanitizeText(req.query.brand, 80);
+  const minPrice = Number(req.query.minPrice) || 0;
+  const maxPrice = Number(req.query.maxPrice) || 0;
+  const featured = req.query.featured === "1";
+  const bestseller = req.query.bestseller === "1";
+  const newArrival = req.query.newArrival === "1";
+  const onSale = req.query.onSale === "1";
+  const inStock = req.query.inStock === "1";
+  const sort = sanitizeText(req.query.sort, 40);
+  const clauses = ["p.status != 'Inactive'"];
+  const params = [];
+  if (q) {
+    clauses.push(
+      "(p.name LIKE ? OR p.sku LIKE ? OR b.name LIKE ? OR c.name LIKE ? OR EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.name LIKE ?))"
+    );
+    const like = `%${q}%`;
+    params.push(like, like, like, like, like);
+  }
+  if (category) {
+    clauses.push(
+      "EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.slug = ?)"
+    );
+    params.push(category);
+  }
+  if (parentGroup) {
+    clauses.push(
+      "EXISTS (SELECT 1 FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id AND c2.parent_group = ?)"
+    );
+    params.push(parentGroup);
+  }
+  if (brand) {
+    clauses.push("b.slug = ?");
+    params.push(brand);
+  }
+  if (minPrice > 0) {
+    clauses.push("COALESCE(p.sale_price_centavos, p.price_centavos) >= ?");
+    params.push(minPrice * 100);
+  }
+  if (maxPrice > 0) {
+    clauses.push("COALESCE(p.sale_price_centavos, p.price_centavos) <= ?");
+    params.push(maxPrice * 100);
+  }
+  if (featured) clauses.push("p.is_featured = 1");
+  if (bestseller) clauses.push("p.is_bestseller = 1");
+  if (newArrival) clauses.push("p.is_new_arrival = 1");
+  if (onSale) clauses.push("p.sale_price_centavos IS NOT NULL AND p.sale_price_centavos < p.price_centavos");
+  if (inStock) clauses.push("COALESCE(i.stock_qty, 0) > 0 AND p.status = 'Active'");
+  let orderBy = "p.is_featured DESC, p.id DESC";
+  if (sort === "price_asc") orderBy = "COALESCE(p.sale_price_centavos, p.price_centavos) ASC";
+  else if (sort === "price_desc") orderBy = "COALESCE(p.sale_price_centavos, p.price_centavos) DESC";
+  else if (sort === "newest") orderBy = "p.created_at DESC, p.id DESC";
+  else if (sort === "bestseller") orderBy = "p.is_bestseller DESC, p.review_count DESC";
+  else if (sort === "rating") orderBy = "p.rating_avg DESC, p.review_count DESC";
+  const sql = `
+    SELECT p.*, b.name as brand_name, c.name as category_name, c.slug as category_slug, c.parent_group,
+           i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location
+    FROM products p
+    JOIN brands b ON b.id = p.brand_id
+    JOIN categories c ON c.id = p.category_id
+    LEFT JOIN inventory i ON i.product_id = p.id
+    WHERE ${clauses.join(" AND ")}
+    ORDER BY ${orderBy}
+  `;
+  const rows = db.prepare(sql).all(...params);
+  res.json(hydrateProducts(rows));
+});
+storeRouter.get("/products/:slug", (req, res) => {
+  const slug = sanitizeText(req.params.slug, 140);
+  const row = db.prepare(
+    `SELECT p.*, b.name as brand_name, c.name as category_name, c.slug as category_slug, c.parent_group,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location
+       FROM products p
+       JOIN brands b ON b.id = p.brand_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN inventory i ON i.product_id = p.id
+       WHERE p.slug = ? AND p.status != 'Inactive'`
+  ).get(slug);
+  if (!row) {
+    return res.status(404).json({ error: "Product not found." });
+  }
+  const [product] = hydrateProducts([row]);
+  const reviews = db.prepare("SELECT * FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC, id DESC").all(product.id);
+  const relatedRows = db.prepare(
+    `SELECT p.*, b.name as brand_name, c.name as category_name, c.slug as category_slug, c.parent_group,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location
+       FROM products p
+       JOIN brands b ON b.id = p.brand_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN inventory i ON i.product_id = p.id
+       WHERE p.id != ? AND p.status != 'Inactive' AND (
+         p.category_id = ?
+         OR c.parent_group = ?
+         OR EXISTS (
+           SELECT 1 FROM product_categories pc1
+           JOIN product_categories pc2 ON pc2.category_id = pc1.category_id
+           WHERE pc1.product_id = ? AND pc2.product_id = p.id
+         )
+       )
+       ORDER BY p.is_featured DESC LIMIT 4`
+  ).all(product.id, product.category_id, product.parent_group, product.id);
+  res.json({ product, reviews, related: hydrateProducts(relatedRows) });
+});
+storeRouter.post("/products/:id/reviews", (req, res) => {
+  const authUser = optionalAuth(req);
+  const productId = Number(req.params.id);
+  const rating = Math.min(5, Math.max(1, Number(req.body?.rating) || 5));
+  const title = sanitizeText(req.body?.title, 120);
+  const comment = sanitizeText(req.body?.comment, 1e3);
+  const authorName = sanitizeText(req.body?.authorName, 80) || authUser?.fullName || "Verified Shopper";
+  if (!comment || comment.length < 5) {
+    return res.status(400).json({ error: "Review comment must be at least 5 characters." });
+  }
+  const verifiedOrder = authUser ? db.prepare(
+    `SELECT o.id FROM orders o
+           JOIN order_items oi ON oi.order_id = o.id
+           WHERE o.user_id = ? AND oi.product_id = ? AND o.payment_status = 'Paid' LIMIT 1`
+  ).get(authUser.id, productId) : null;
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO product_reviews (product_id, user_id, author_name, rating, title, comment, is_verified_purchase)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      productId,
+      authUser?.id ?? null,
+      authorName,
+      rating,
+      title,
+      comment,
+      verifiedOrder ? 1 : 0
+    );
+    const stats = db.prepare("SELECT AVG(rating) as avg_r, COUNT(*) as cnt FROM product_reviews WHERE product_id = ?").get(productId);
+    db.prepare("UPDATE products SET rating_avg = ?, review_count = ? WHERE id = ?").run(
+      Math.round((stats.avg_r || 0) * 10) / 10,
+      stats.cnt,
+      productId
+    );
+  })();
+  emitLiveSync(["products"], { source: "store", productId });
+  res.status(201).json({ message: "Review published." });
+});
+storeRouter.post("/coupons/validate", (req, res) => {
+  const code = sanitizeText(req.body?.code, 40).toUpperCase();
+  const subtotalCentavos = Number(req.body?.subtotalCentavos) || 0;
+  if (!code) return res.status(400).json({ error: "Enter a coupon code." });
+  const coupon = db.prepare("SELECT * FROM coupons WHERE code = ? AND is_active = 1").get(code);
+  if (!coupon) {
+    return res.status(404).json({ error: "Coupon code not found or inactive." });
+  }
+  if (new Date(coupon.expires_at).getTime() < Date.now()) {
+    return res.status(400).json({ error: "This coupon has expired." });
+  }
+  if (coupon.used_count >= coupon.max_uses) {
+    return res.status(400).json({ error: "This coupon has reached its redemption limit." });
+  }
+  if (subtotalCentavos < coupon.min_order_centavos) {
+    return res.status(400).json({
+      error: `Minimum order of \u20B1${(coupon.min_order_centavos / 100).toLocaleString("en-PH")} required for this code.`
+    });
+  }
+  const discountCentavos = coupon.discount_type === "percentage" ? Math.round(subtotalCentavos * coupon.discount_value / 100) : Math.min(subtotalCentavos, coupon.discount_value);
+  res.json({
+    code: coupon.code,
+    discountType: coupon.discount_type,
+    discountValue: coupon.discount_value,
+    discountCentavos
+  });
+});
+storeRouter.post("/maps/reverse-geocode", async (req, res) => {
+  const coords = parseOptionalCoord(req.body?.lat, req.body?.lng);
+  if (!coords) {
+    return res.status(400).json({ error: "Valid latitude and longitude coordinates are required." });
+  }
+  const apiKey = getMapsRestApiKey();
+  if (!apiKey) {
+    return res.status(503).json({ error: "Google Maps API key is not configured on the server." });
+  }
+  try {
+    const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url);
+    const data = await response.json();
+    if (response.status === 429 || data.status === "OVER_QUERY_LIMIT" || data.status === "OVER_DAILY_LIMIT") {
+      return res.status(429).json({
+        error: data.error_message || "Google Maps Geocoding quota exceeded.",
+        quotaExceeded: true
+      });
+    }
+    if (data.status === "OK" && data.results && data.results.length > 0) {
+      const parsed = parseGeocodeResult(data.results[0]);
+      return res.json({
+        ...parsed,
+        lat: coords.lat,
+        lng: coords.lng
+      });
+    }
+    return res.json({
+      lat: coords.lat,
+      lng: coords.lng,
+      formattedAddress: `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`,
+      streetAddress: "",
+      city: "",
+      province: "",
+      postalCode: "",
+      fallbackNotice: data.error_message || data.status || "ZERO_RESULTS"
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : "Unable to reverse-geocode location."
+    });
+  }
+});
+storeRouter.post("/maps/geocode", async (req, res) => {
+  const address = sanitizeText(req.body?.address, 300);
+  if (!address) {
+    return res.status(400).json({ error: "Delivery address query is required." });
+  }
+  const apiKey = getMapsRestApiKey();
+  if (!apiKey) {
+    return res.status(503).json({ error: "Google Maps API key is not configured on the server." });
+  }
+  try {
+    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url);
+    const data = await response.json();
+    if (response.status === 429 || data.status === "OVER_QUERY_LIMIT" || data.status === "OVER_DAILY_LIMIT") {
+      return res.status(429).json({
+        error: data.error_message || "Google Maps Geocoding quota exceeded.",
+        quotaExceeded: true
+      });
+    }
+    if (data.status === "OK" && data.results && data.results.length > 0) {
+      const parsed = parseGeocodeResult(data.results[0]);
+      return res.json(parsed);
+    }
+    const fallback = resolveFallbackLocationPoint({
+      shippingAddress: address,
+      city: address,
+      province: address,
+      postalCode: ""
+    });
+    if (!fallback.isEstimated || address.toLowerCase().includes("davao")) {
+      return res.json({
+        formattedAddress: `${fallback.label}, Philippines`,
+        streetAddress: address,
+        city: fallback.label,
+        province: "",
+        postalCode: "",
+        lat: fallback.lat,
+        lng: fallback.lng,
+        isApproximate: fallback.isEstimated
+      });
+    }
+    if (data.status && data.status !== "ZERO_RESULTS" && data.status !== "OK") {
+      return res.status(502).json({
+        error: data.error_message || `Geocoding failed (${data.status}).`
+      });
+    }
+    return res.status(404).json({ error: "No matching map coordinates found for this address." });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : "Unable to geocode address."
+    });
+  }
+});
+storeRouter.post("/shipping/quote", (req, res) => {
+  const fulfillmentMethod = req.body?.fulfillmentMethod === "pickup" ? "pickup" : "delivery";
+  const subtotalCentavos = Math.max(0, Math.round(Number(req.body?.subtotalCentavos) || 0));
+  const shippingAddress = sanitizeText(req.body?.shippingAddress, 240);
+  const city = sanitizeText(req.body?.city, 80);
+  const province = sanitizeText(req.body?.province, 80);
+  const postalCode = sanitizeText(req.body?.postalCode, 20);
+  const customerCoords = parseOptionalCoord(req.body?.customerLat, req.body?.customerLng);
+  const settingsRows = db.prepare("SELECT setting_key, setting_value FROM store_settings").all();
+  const settingsMap = {};
+  for (const s of settingsRows) settingsMap[s.setting_key] = s.setting_value;
+  const quote = calculateShippingQuote({
+    fulfillmentMethod,
+    subtotalCentavos,
+    shippingAddress,
+    city,
+    province,
+    postalCode,
+    customerLat: customerCoords?.lat ?? null,
+    customerLng: customerCoords?.lng ?? null,
+    config: {
+      mode: settingsMap.shipping_mode || "free",
+      baseFeeCentavos: Number(settingsMap.shipping_base_fee_centavos ?? "0"),
+      flatFeeCentavos: Number(settingsMap.shipping_flat_fee_centavos ?? "0"),
+      freeThresholdCentavos: Number(settingsMap.free_shipping_threshold_centavos ?? "0")
+    }
+  });
+  res.json(quote);
+});
+storeRouter.post("/checkout", async (req, res) => {
+  const authUser = optionalAuth(req);
+  const fulfillmentMethod = req.body?.fulfillmentMethod === "pickup" ? "pickup" : "delivery";
+  const customerName = sanitizeText(req.body?.customerName, 120);
+  const customerEmail = sanitizeText(req.body?.customerEmail, 160).toLowerCase();
+  const customerPhone = sanitizeText(req.body?.customerPhone, 40);
+  const shippingAddress = fulfillmentMethod === "pickup" ? "STORE PICK UP \u2014 DAVAO TECH BARGAIN" : sanitizeText(req.body?.shippingAddress, 240);
+  const city = fulfillmentMethod === "pickup" ? "Davao City" : sanitizeText(req.body?.city, 80);
+  const province = fulfillmentMethod === "pickup" ? "Davao del Sur" : sanitizeText(req.body?.province, 80);
+  const postalCode = fulfillmentMethod === "pickup" ? "8000" : sanitizeText(req.body?.postalCode, 20);
+  const orderNotes = sanitizeText(req.body?.orderNotes, 500);
+  const couponCode = sanitizeText(req.body?.couponCode, 40).toUpperCase();
+  const paymentMethod = req.body?.paymentMethod || "GCash";
+  const paymentReference = sanitizeText(req.body?.paymentReference, 120);
+  const customerCoords = fulfillmentMethod === "delivery" ? parseOptionalCoord(req.body?.customerLat, req.body?.customerLng) : null;
+  const itemsInput = Array.isArray(req.body?.items) ? req.body.items : [];
+  const validMethods = [
+    "GCash",
+    "BPI",
+    "Cash on Delivery",
+    "Cash Payment",
+    "Maya",
+    "Credit Card",
+    "Debit Card",
+    "QR Ph"
+  ];
+  if (!validMethods.includes(paymentMethod)) {
+    return res.status(400).json({ error: "Unsupported payment method." });
+  }
+  if (paymentMethod === "Cash on Delivery" && fulfillmentMethod === "pickup") {
+    return res.status(400).json({
+      error: "Cash on Delivery is only for Door-to-Door Delivery. Please choose Cash Payment for Store Pick Up."
+    });
+  }
+  if (!customerName || !customerEmail.includes("@") || !customerPhone) {
+    return res.status(400).json({ error: "Full name, valid email/Gmail, and contact number are required." });
+  }
+  if (fulfillmentMethod === "delivery" && (!shippingAddress || !city || !province || !postalCode)) {
+    return res.status(400).json({ error: "Please complete all delivery address fields (street, city, province, postal code)." });
+  }
+  if (itemsInput.length === 0) {
+    return res.status(400).json({ error: "Your cart is empty." });
+  }
+  const settingsRows = db.prepare("SELECT setting_key, setting_value FROM store_settings").all();
+  const settingsMap = {};
+  for (const s of settingsRows) settingsMap[s.setting_key] = s.setting_value;
+  if (paymentMethod === "GCash" && settingsMap.gcash_enabled === "0") {
+    return res.status(400).json({ error: "GCash payment method is currently disabled." });
+  }
+  if (paymentMethod === "BPI" && settingsMap.bpi_enabled === "0") {
+    return res.status(400).json({ error: "BPI payment method is currently disabled." });
+  }
+  if (paymentMethod === "Cash on Delivery" && settingsMap.cod_enabled === "0") {
+    return res.status(400).json({ error: "Cash on Delivery is currently disabled." });
+  }
+  if (paymentMethod === "Cash Payment" && settingsMap.cash_payment_enabled === "0") {
+    return res.status(400).json({ error: "Cash Payment is currently disabled." });
+  }
+  const usePayMongoForGcash = paymentMethod === "GCash" && settingsMap.gcash_mode === "paymongo" && isPayMongoConfigured();
+  const isPayMongoMethod = ["Maya", "Credit Card", "Debit Card", "QR Ph"].includes(paymentMethod) || usePayMongoForGcash;
+  const isCashMethod = paymentMethod === "Cash on Delivery" || paymentMethod === "Cash Payment";
+  const shippingConfig = {
+    mode: settingsMap.shipping_mode || "free",
+    baseFeeCentavos: Number(settingsMap.shipping_base_fee_centavos ?? "0"),
+    flatFeeCentavos: Number(settingsMap.shipping_flat_fee_centavos ?? "0"),
+    freeThresholdCentavos: Number(settingsMap.free_shipping_threshold_centavos ?? "0")
+  };
+  let preparedOrder;
+  try {
+    preparedOrder = db.transaction(() => {
+      let subtotalCentavos = 0;
+      const lineItems = [];
+      for (const rawItem of itemsInput) {
+        const pid = Number(rawItem?.productId);
+        const vid = rawItem?.variantId ? Number(rawItem.variantId) : null;
+        const qty = Math.max(1, Math.floor(Number(rawItem?.quantity) || 1));
+        const prod = db.prepare(
+          `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
+             FROM products p JOIN inventory i ON i.product_id = p.id WHERE p.id = ?`
+        ).get(pid);
+        if (!prod || prod.status !== "Active") {
+          throw new Error(`Product ID ${pid} is unavailable.`);
+        }
+        if (prod.stock_qty < qty) {
+          throw new Error(`Insufficient stock for ${prod.name}. Only ${prod.stock_qty} available.`);
+        }
+        let unitPrice = prod.sale_price_centavos ?? prod.price_centavos;
+        let fullSku = prod.sku;
+        let fullName = prod.name;
+        if (vid) {
+          const variant = db.prepare("SELECT id, variant_name, sku_suffix, price_delta_centavos FROM product_variants WHERE id = ? AND product_id = ?").get(vid, pid);
+          if (variant) {
+            unitPrice += variant.price_delta_centavos;
+            fullSku = `${prod.sku}-${variant.sku_suffix}`;
+            fullName = `${prod.name} (${variant.variant_name})`;
+          }
+        }
+        const lineTotal = unitPrice * qty;
+        subtotalCentavos += lineTotal;
+        lineItems.push({
+          productId: prod.id,
+          variantId: vid,
+          name: fullName,
+          sku: fullSku,
+          unitPriceCentavos: unitPrice,
+          quantity: qty,
+          lineTotalCentavos: lineTotal
+        });
+      }
+      let discountCentavos = 0;
+      let appliedCoupon = null;
+      if (couponCode) {
+        const coupon = db.prepare("SELECT * FROM coupons WHERE code = ? AND is_active = 1").get(couponCode);
+        if (coupon && new Date(coupon.expires_at).getTime() >= Date.now() && coupon.used_count < coupon.max_uses && subtotalCentavos >= coupon.min_order_centavos) {
+          discountCentavos = coupon.discount_type === "percentage" ? Math.round(subtotalCentavos * coupon.discount_value / 100) : Math.min(subtotalCentavos, coupon.discount_value);
+          appliedCoupon = coupon.code;
+          db.prepare("UPDATE coupons SET used_count = used_count + 1 WHERE id = ?").run(coupon.id);
+        }
+      }
+      const afterDiscount = Math.max(0, subtotalCentavos - discountCentavos);
+      const shippingQuote = calculateShippingQuote({
+        fulfillmentMethod,
+        subtotalCentavos: afterDiscount,
+        shippingAddress,
+        city,
+        province,
+        postalCode,
+        customerLat: customerCoords?.lat ?? null,
+        customerLng: customerCoords?.lng ?? null,
+        config: shippingConfig
+      });
+      const shippingFeeCentavos = shippingQuote.shippingFeeCentavos;
+      const totalCentavos = afterDiscount + shippingFeeCentavos;
+      const orderNumber = `DTB-${(/* @__PURE__ */ new Date()).getFullYear()}-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`;
+      const isSim = isPayMongoMethod && !isPayMongoConfigured() ? 1 : 0;
+      const initialOrderStatus = isCashMethod ? "Processing" : "Pending Payment";
+      const orderInfo = db.prepare(
+        `INSERT INTO orders (
+             order_number, user_id, customer_name, customer_email, customer_phone,
+             shipping_address, city, province, postal_code, order_notes,
+             subtotal_centavos, discount_centavos, shipping_fee_centavos, tax_centavos, total_centavos,
+             coupon_code, payment_status, order_status, is_simulated
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Pending', ?, ?)`
+      ).run(
+        orderNumber,
+        authUser?.id ?? null,
+        customerName,
+        customerEmail,
+        customerPhone,
+        shippingAddress,
+        city,
+        province,
+        postalCode,
+        orderNotes,
+        subtotalCentavos,
+        discountCentavos,
+        shippingFeeCentavos,
+        totalCentavos,
+        appliedCoupon,
+        initialOrderStatus,
+        isSim
+      );
+      const orderId = Number(orderInfo.lastInsertRowid);
+      const insItem = db.prepare(
+        `INSERT INTO order_items (order_id, product_id, variant_id, product_name, sku, unit_price_centavos, quantity, line_total_centavos)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const li of lineItems) {
+        insItem.run(orderId, li.productId, li.variantId, li.name, li.sku, li.unitPriceCentavos, li.quantity, li.lineTotalCentavos);
+      }
+      if (isCashMethod) {
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        for (const li of lineItems) {
+          const inv = db.prepare("SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?").get(li.productId);
+          const nextStock = inv.stock_qty - li.quantity;
+          db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
+            nextStock,
+            now,
+            li.productId
+          );
+          if (nextStock === 0) {
+            db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = ? WHERE id = ?").run(
+              now,
+              li.productId
+            );
+          }
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            li.productId,
+            inv.stock_qty,
+            nextStock,
+            -li.quantity,
+            `Order Placed (${paymentMethod} - ${orderNumber})`,
+            orderId
+          );
+        }
+      }
+      db.prepare(
+        `INSERT INTO shipping (
+           order_id, carrier, shipping_method, estimated_delivery, customer_lat, customer_lng
+         ) VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
+        orderId,
+        fulfillmentMethod === "pickup" ? "Store Counter" : shippingQuote.courierName,
+        fulfillmentMethod === "pickup" ? "Store Pick Up" : shippingConfig.mode === "free" ? "Door-to-Door Delivery" : `Door-to-Door (${shippingQuote.zoneLabel})`,
+        fulfillmentMethod === "pickup" ? shippingQuote.etaText : shippingConfig.mode === "free" ? shippingQuote.etaText : `${shippingQuote.etaText} (~${shippingQuote.distanceKm} km from Davao Hub)`,
+        customerCoords?.lat ?? null,
+        customerCoords?.lng ?? null
+      );
+      if (authUser?.id) {
+        db.prepare(
+          `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+           VALUES (?, 'customer', 'Order Created', ?, 'info', ?)`
+        ).run(
+          authUser.id,
+          isCashMethod ? `Order ${orderNumber} confirmed via ${paymentMethod}.` : `Order ${orderNumber} created. Payment via ${paymentMethod}.`,
+          `/track/${orderNumber}`
+        );
+      }
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', 'New Order Placed', ?, 'info', '/admin?tab=orders')`
+      ).run(
+        `Order ${orderNumber} by ${customerName} (${paymentMethod} \xB7 \u20B1${(totalCentavos / 100).toLocaleString("en-PH", { minimumFractionDigits: 2 })}).`
+      );
+      const paymongoItems = lineItems.map((l) => ({
+        name: l.name,
+        amountCentavos: l.unitPriceCentavos,
+        quantity: l.quantity
+      }));
+      if (shippingFeeCentavos > 0) {
+        paymongoItems.push({
+          name: `Shipping (${shippingQuote.zoneLabel} \xB7 ~${shippingQuote.distanceKm} km)`,
+          amountCentavos: shippingFeeCentavos,
+          quantity: 1
+        });
+      }
+      return {
+        orderId,
+        orderNumber,
+        totalCentavos,
+        lineItems: paymongoItems
+      };
+    })();
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : "Checkout validation failed." });
+  }
+  if (!isPayMongoMethod) {
+    const txnRef = `TXN-${crypto4.randomBytes(4).toString("hex").toUpperCase()}`;
+    const providerLabel = isCashMethod ? paymentMethod : "Store Direct QR";
+    const metaPayload = isCashMethod ? { mode: "cash", fulfillmentMethod } : {
+      mode: "direct_qr",
+      paymentReference: paymentReference || "",
+      accountName: paymentMethod === "GCash" ? settingsMap.gcash_account_name || "" : settingsMap.bpi_account_name || "",
+      accountNumber: paymentMethod === "GCash" ? settingsMap.gcash_account_number || "" : settingsMap.bpi_account_number || ""
+    };
+    db.prepare(
+      `INSERT INTO payments (
+         order_id, transaction_ref, provider, checkout_session_id,
+         payment_method, amount_centavos, currency, status, is_simulated, raw_metadata_json
+       ) VALUES (?, ?, ?, NULL, ?, ?, 'PHP', 'Pending', 0, ?)`
+    ).run(
+      preparedOrder.orderId,
+      txnRef,
+      providerLabel,
+      paymentMethod,
+      preparedOrder.totalCentavos,
+      JSON.stringify(metaPayload)
+    );
+    void sendPushNotification({
+      audience: ["admin", "staff"],
+      title: "New Order Placed",
+      body: `Order ${preparedOrder.orderNumber} (${paymentMethod}) by ${customerName} \u2014 \u20B1${(preparedOrder.totalCentavos / 100).toLocaleString("en-PH", { minimumFractionDigits: 2 })}.`,
+      url: "/admin?tab=orders",
+      tag: `dtb-new-order-${preparedOrder.orderNumber}`
+    });
+    emitLiveSync(["orders", "payments", "inventory", "products"], { source: "store" });
+    return res.status(201).json({
+      orderNumber: preparedOrder.orderNumber,
+      transactionRef: txnRef,
+      checkoutSessionId: "",
+      checkoutUrl: `/order-confirmation/${encodeURIComponent(preparedOrder.orderNumber)}`,
+      isSimulated: false,
+      directPayment: true,
+      paymentMethod
+    });
+  }
+  try {
+    const appBaseUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get("host") || "localhost:3000"}`;
+    const session = await createPayMongoCheckoutSession({
+      orderNumber: preparedOrder.orderNumber,
+      customerName,
+      customerEmail,
+      customerPhone,
+      paymentMethod,
+      lineItems: preparedOrder.lineItems,
+      totalCentavos: preparedOrder.totalCentavos,
+      appBaseUrl
+    });
+    const txnRef = `TXN-${crypto4.randomBytes(4).toString("hex").toUpperCase()}`;
+    db.prepare(
+      `INSERT INTO payments (
+         order_id, transaction_ref, provider, checkout_session_id,
+         payment_method, amount_centavos, currency, status, is_simulated
+       ) VALUES (?, ?, 'PayMongo', ?, ?, ?, 'PHP', 'Pending', ?)`
+    ).run(
+      preparedOrder.orderId,
+      txnRef,
+      session.checkoutSessionId,
+      paymentMethod,
+      preparedOrder.totalCentavos,
+      session.isSimulated ? 1 : 0
+    );
+    void sendPushNotification({
+      audience: ["admin", "staff"],
+      title: "New Order Placed",
+      body: `Order ${preparedOrder.orderNumber} by ${customerName} (\u20B1${(preparedOrder.totalCentavos / 100).toLocaleString("en-PH", { minimumFractionDigits: 2 })}).`,
+      url: "/admin?tab=orders",
+      tag: `dtb-new-order-${preparedOrder.orderNumber}`
+    });
+    emitLiveSync(["orders", "payments", "inventory", "products"], { source: "store" });
+    res.status(201).json({
+      orderNumber: preparedOrder.orderNumber,
+      transactionRef: txnRef,
+      checkoutSessionId: session.checkoutSessionId,
+      checkoutUrl: session.checkoutUrl,
+      isSimulated: session.isSimulated
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : "Unable to initialize PayMongo checkout session.",
+      orderNumber: preparedOrder.orderNumber
+    });
+  }
+});
+storeRouter.post("/payments/paymongo/webhook", (req, res) => {
+  const rawBody = req.rawBody || JSON.stringify(req.body);
+  const sigHeader = req.header("paymongo-signature");
+  const webhookSecret = process.env.PAYMONGO_WEBHOOK_SECRET?.trim() || getSandboxWebhookSecret();
+  const signatureValid = verifyPayMongoWebhookSignature(rawBody, sigHeader, webhookSecret);
+  if (!signatureValid) {
+    return res.status(401).json({ error: "Invalid PayMongo webhook signature." });
+  }
+  const eventData = req.body?.data;
+  const eventId = String(eventData?.id || "");
+  const eventType = String(eventData?.attributes?.type || "");
+  const resource = eventData?.attributes?.data;
+  const sessionId = String(resource?.id || "");
+  const orderNumber = String(resource?.attributes?.reference_number || "");
+  const reportedAmount = typeof resource?.attributes?.amount === "number" ? resource.attributes.amount : resource?.attributes?.payment_intent?.attributes?.amount;
+  const paymentIntentId = resource?.attributes?.payment_intent?.id;
+  if (!eventId || !eventType) {
+    return res.status(400).json({ error: "Malformed webhook payload." });
+  }
+  db.prepare(
+    `INSERT OR IGNORE INTO payment_webhook_events (event_id, event_type, signature_valid, payload_json, processed)
+     VALUES (?, ?, 1, ?, 0)`
+  ).run(eventId, eventType, rawBody);
+  let outcome = null;
+  if (eventType === "checkout_session.payment.paid" || eventType === "payment.paid") {
+    outcome = "paid";
+  } else if (eventType === "payment.failed") {
+    outcome = "failed";
+  } else if (eventType === "checkout_session.cancelled" || eventType === "checkout_session.expired") {
+    outcome = "cancelled";
+  }
+  if (!outcome) {
+    db.prepare("UPDATE payment_webhook_events SET processed = 1, processed_at = datetime('now') WHERE event_id = ?").run(
+      eventId
+    );
+    return res.json({ received: true, ignored: true });
+  }
+  try {
+    const result = applyVerifiedPaymentOutcome({
+      checkoutSessionId: sessionId || void 0,
+      orderNumber: orderNumber || void 0,
+      outcome,
+      reportedAmountCentavos: typeof reportedAmount === "number" ? reportedAmount : void 0,
+      paymentIntentId,
+      eventId,
+      rawMetadata: eventData
+    });
+    emitLiveSync(["payments", "orders", "inventory", "products"], { source: "store" });
+    res.json(result);
+  } catch (err) {
+    res.status(422).json({ error: err instanceof Error ? err.message : "Webhook processing failed." });
+  }
+});
+storeRouter.get("/payments/sandbox/:sessionId", (req, res) => {
+  const sessionId = sanitizeText(req.params.sessionId, 120);
+  const row = db.prepare(
+    `SELECT p.checkout_session_id, p.transaction_ref, p.payment_method, p.amount_centavos, p.status, p.is_simulated,
+              o.order_number, o.customer_name, o.customer_email,
+              o.subtotal_centavos, o.discount_centavos, o.shipping_fee_centavos,
+              s.shipping_method
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       LEFT JOIN shipping s ON s.order_id = o.id
+       WHERE p.checkout_session_id = ?`
+  ).get(sessionId);
+  if (!row) return res.status(404).json({ error: "Checkout session not found." });
+  res.json(row);
+});
+storeRouter.post("/payments/sandbox/:sessionId/complete", (req, res) => {
+  const sessionId = sanitizeText(req.params.sessionId, 120);
+  const outcome = req.body?.outcome;
+  if (!["paid", "failed", "cancelled"].includes(outcome)) {
+    return res.status(400).json({ error: "Invalid payment simulation outcome." });
+  }
+  const row = db.prepare(
+    `SELECT p.checkout_session_id, p.amount_centavos, p.is_simulated, o.order_number
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE p.checkout_session_id = ?`
+  ).get(sessionId);
+  if (!row || !row.checkout_session_id.startsWith("cs_sim_")) {
+    return res.status(403).json({ error: "Sandbox action permitted only on simulated sessions." });
+  }
+  const { rawBody, signature } = buildSignedSandboxWebhookPayload({
+    checkoutSessionId: row.checkout_session_id,
+    orderNumber: row.order_number,
+    amountCentavos: row.amount_centavos,
+    outcome
+  });
+  const sigValid = verifyPayMongoWebhookSignature(rawBody, signature, getSandboxWebhookSecret());
+  if (!sigValid) {
+    return res.status(500).json({ error: "Sandbox signature verification failed." });
+  }
+  const parsed = JSON.parse(rawBody);
+  const eventId = parsed.data.id;
+  const eventType = parsed.data.attributes.type;
+  db.prepare(
+    `INSERT OR IGNORE INTO payment_webhook_events (event_id, event_type, signature_valid, payload_json, processed)
+     VALUES (?, ?, 1, ?, 0)`
+  ).run(eventId, eventType, rawBody);
+  try {
+    const result = applyVerifiedPaymentOutcome({
+      checkoutSessionId: row.checkout_session_id,
+      orderNumber: row.order_number,
+      outcome,
+      reportedAmountCentavos: row.amount_centavos,
+      paymentIntentId: parsed.data.attributes.data.attributes.payment_intent.id,
+      eventId,
+      rawMetadata: parsed.data
+    });
+    emitLiveSync(["payments", "orders", "inventory", "products"], { source: "store" });
+    res.json({ ...result, orderNumber: row.order_number });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Unable to process sandbox payment." });
+  }
+});
+storeRouter.post("/payments/verify-order/:orderNumber", async (req, res) => {
+  const orderNumber = sanitizeText(req.params.orderNumber, 60);
+  const payment = db.prepare(
+    `SELECT p.*, o.order_number, o.total_centavos
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE o.order_number = ? ORDER BY p.id DESC LIMIT 1`
+  ).get(orderNumber);
+  if (!payment) return res.status(404).json({ error: "Order payment not found." });
+  if (!payment.checkout_session_id) {
+    const currentOrder = db.prepare("SELECT payment_status, order_status FROM orders WHERE order_number = ?").get(orderNumber);
+    return res.json(currentOrder || { status: payment.status });
+  }
+  try {
+    const check = await verifyCheckoutSessionWithProvider(payment.checkout_session_id);
+    if (check.providerStatus === "paid" && payment.status !== "Paid") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber,
+        outcome: "paid",
+        reportedAmountCentavos: check.amountCentavos,
+        paymentIntentId: check.paymentIntentId
+      });
+    } else if (check.providerStatus === "failed" && payment.status === "Pending") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber,
+        outcome: "failed"
+      });
+    }
+    const updated = db.prepare("SELECT payment_status, order_status FROM orders WHERE order_number = ?").get(orderNumber);
+    emitLiveSync(["payments", "orders", "inventory", "products"], { source: "store" });
+    res.json(updated);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "Verification error." });
+  }
+});
+storeRouter.get("/orders/track/:orderNumber", (req, res) => {
+  const orderNumber = sanitizeText(req.params.orderNumber, 60).toUpperCase();
+  const order = db.prepare(
+    `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       WHERE UPPER(o.order_number) = ?`
+  ).get(orderNumber);
+  if (!order) {
+    return res.status(404).json({ error: "Order not found. Check your order reference number." });
+  }
+  const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(Number(order.id));
+  const payment = db.prepare(
+    "SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1"
+  ).get(Number(order.id));
+  const fallbackCustomerLocation = resolveFallbackLocationPoint({
+    shippingAddress: String(order.shipping_address || ""),
+    city: String(order.city || ""),
+    province: String(order.province || ""),
+    postalCode: String(order.postal_code || "")
+  });
+  res.json({
+    order,
+    items,
+    payment,
+    storeOrigin: STORE_ORIGIN,
+    fallbackCustomerLocation
+  });
+});
+storeRouter.post("/inquiries", (req, res) => {
+  const authUser = optionalAuth(req);
+  const name = sanitizeText(req.body?.name, 120) || authUser?.fullName || "";
+  const email = sanitizeText(req.body?.email, 160).toLowerCase() || authUser?.email || "";
+  const inquiryType = sanitizeText(req.body?.inquiryType, 40) || "General";
+  const referenceCode = sanitizeText(req.body?.referenceCode, 80);
+  const subject = sanitizeText(req.body?.subject, 160);
+  const message = sanitizeText(req.body?.message, 2e3);
+  if (!name || !email.includes("@") || !subject || !message) {
+    return res.status(400).json({ error: "Name, valid email, subject, and message are required." });
+  }
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO support_inquiries (user_id, name, email, inquiry_type, reference_code, subject, message)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(authUser?.id ?? null, name, email, inquiryType, referenceCode, subject, message);
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'New Customer Inquiry', ?, 'info', '/admin?tab=settings')`
+    ).run(`${inquiryType} inquiry from ${name}: ${subject}`);
+  })();
+  void sendPushNotification({
+    audience: ["admin", "staff"],
+    title: "New Customer Inquiry",
+    body: `${inquiryType} inquiry from ${name}: ${subject}`,
+    url: "/admin?tab=settings",
+    tag: "dtb-inquiry"
+  });
+  emitLiveSync(["inquiries"], { source: "store" });
+  res.status(201).json({ message: "Inquiry submitted. Our support team will reply via email." });
+});
+storeRouter.get("/customer/orders", requireAuth, (req, res) => {
+  const orders = db.prepare(
+    `SELECT o.*, s.carrier, s.tracking_number,
+              p.payment_method, p.transaction_ref, p.checkout_session_id
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE o.user_id = ?
+       ORDER BY o.created_at DESC`
+  ).all(req.authUser.id);
+  res.json(orders);
+});
+storeRouter.get("/customer/payments", requireAuth, (req, res) => {
+  const payments = db.prepare(
+    `SELECT p.*, o.order_number
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       WHERE o.user_id = ?
+       ORDER BY p.created_at DESC`
+  ).all(req.authUser.id);
+  res.json(payments);
+});
+storeRouter.get("/customer/addresses", requireAuth, (req, res) => {
+  const rows = db.prepare("SELECT * FROM addresses WHERE user_id = ? ORDER BY is_default DESC, id DESC").all(req.authUser.id);
+  res.json(rows);
+});
+storeRouter.post("/customer/addresses", requireAuth, (req, res) => {
+  const label = sanitizeText(req.body?.label, 40) || "Home";
+  const recipientName = sanitizeText(req.body?.recipientName, 120);
+  const phone = sanitizeText(req.body?.phone, 40);
+  const streetAddress = sanitizeText(req.body?.streetAddress, 240);
+  const city = sanitizeText(req.body?.city, 80);
+  const province = sanitizeText(req.body?.province, 80);
+  const postalCode = sanitizeText(req.body?.postalCode, 20);
+  const isDefault = req.body?.isDefault ? 1 : 0;
+  if (!recipientName || !phone || !streetAddress || !city || !province || !postalCode) {
+    return res.status(400).json({ error: "All address fields are required." });
+  }
+  db.transaction(() => {
+    if (isDefault) {
+      db.prepare("UPDATE addresses SET is_default = 0 WHERE user_id = ?").run(req.authUser.id);
+    }
+    db.prepare(
+      `INSERT INTO addresses (user_id, label, recipient_name, phone, street_address, city, province, postal_code, is_default)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(req.authUser.id, label, recipientName, phone, streetAddress, city, province, postalCode, isDefault);
+  })();
+  res.status(201).json({ message: "Shipping address saved." });
+});
+storeRouter.delete("/customer/addresses/:id", requireAuth, (req, res) => {
+  db.prepare("DELETE FROM addresses WHERE id = ? AND user_id = ?").run(
+    Number(req.params.id),
+    req.authUser.id
+  );
+  res.json({ message: "Address removed." });
+});
+storeRouter.get("/customer/wishlist", requireAuth, (req, res) => {
+  const rows = db.prepare(
+    `SELECT p.*, b.name as brand_name, c.name as category_name, c.slug as category_slug, c.parent_group,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location
+       FROM wishlists w
+       JOIN wishlist_items wi ON wi.wishlist_id = w.id
+       JOIN products p ON p.id = wi.product_id
+       JOIN brands b ON b.id = p.brand_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN inventory i ON i.product_id = p.id
+       WHERE w.user_id = ?`
+  ).all(req.authUser.id);
+  res.json(hydrateProducts(rows));
+});
+storeRouter.post("/customer/wishlist/:productId", requireAuth, (req, res) => {
+  const productId = Number(req.params.productId);
+  db.prepare("INSERT OR IGNORE INTO wishlists (user_id) VALUES (?)").run(req.authUser.id);
+  const wl = db.prepare("SELECT id FROM wishlists WHERE user_id = ?").get(req.authUser.id);
+  const existing = db.prepare("SELECT id FROM wishlist_items WHERE wishlist_id = ? AND product_id = ?").get(wl.id, productId);
+  if (existing) {
+    db.prepare("DELETE FROM wishlist_items WHERE wishlist_id = ? AND product_id = ?").run(wl.id, productId);
+    return res.json({ saved: false });
+  } else {
+    db.prepare("INSERT INTO wishlist_items (wishlist_id, product_id) VALUES (?, ?)").run(wl.id, productId);
+    return res.json({ saved: true });
+  }
+});
+storeRouter.get("/customer/pc-builds", requireAuth, (req, res) => {
+  const builds = db.prepare("SELECT * FROM pc_builds WHERE user_id = ? ORDER BY updated_at DESC").all(req.authUser.id);
+  const hydrated = builds.map((b) => {
+    const items = db.prepare(
+      `SELECT pbi.slot_name, pbi.product_id, p.name as product_name, p.sku, COALESCE(p.sale_price_centavos, p.price_centavos) as price_centavos
+         FROM pc_build_items pbi JOIN products p ON p.id = pbi.product_id
+         WHERE pbi.pc_build_id = ?`
+    ).all(b.id);
+    return { ...b, items };
+  });
+  res.json(hydrated);
+});
+storeRouter.post("/customer/pc-builds", requireAuth, (req, res) => {
+  const buildName = sanitizeText(req.body?.buildName, 120) || "Custom PC Configuration";
+  const notes = sanitizeText(req.body?.notes, 400);
+  const estimatedWattage = Math.max(0, Number(req.body?.estimatedWattage) || 0);
+  const slots = req.body?.slots;
+  if (!slots || Object.keys(slots).length === 0) {
+    return res.status(400).json({ error: "Select at least one component before saving." });
+  }
+  const buildId = db.transaction(() => {
+    let totalCentavos = 0;
+    const validEntries = [];
+    for (const [slotName, pid] of Object.entries(slots)) {
+      if (!pid) continue;
+      const p = db.prepare("SELECT id, COALESCE(sale_price_centavos, price_centavos) as effective_price FROM products WHERE id = ?").get(Number(pid));
+      if (p) {
+        totalCentavos += p.effective_price;
+        validEntries.push([sanitizeText(slotName, 40), p.id]);
+      }
+    }
+    const info = db.prepare(
+      `INSERT INTO pc_builds (user_id, build_name, total_price_centavos, estimated_wattage, notes)
+         VALUES (?, ?, ?, ?, ?)`
+    ).run(req.authUser.id, buildName, totalCentavos, estimatedWattage, notes);
+    const bid = Number(info.lastInsertRowid);
+    const insItem = db.prepare("INSERT INTO pc_build_items (pc_build_id, slot_name, product_id) VALUES (?, ?, ?)");
+    for (const [s, pid] of validEntries) {
+      insItem.run(bid, s, pid);
+    }
+    return bid;
+  })();
+  res.status(201).json({ id: buildId, message: "PC build saved to your account." });
+});
+storeRouter.delete("/customer/pc-builds/:id", requireAuth, (req, res) => {
+  db.prepare("DELETE FROM pc_builds WHERE id = ? AND user_id = ?").run(
+    Number(req.params.id),
+    req.authUser.id
+  );
+  res.json({ message: "Saved build deleted." });
+});
+storeRouter.get("/notifications", requireAuth, (req, res) => {
+  const audience = req.query.audience === "admin" && req.authUser.role !== "Customer" ? "admin" : "customer";
+  const rows = audience === "admin" ? db.prepare("SELECT * FROM notifications WHERE target_audience = 'admin' ORDER BY created_at DESC, id DESC LIMIT 40").all() : db.prepare("SELECT * FROM notifications WHERE target_audience = 'customer' AND user_id = ? ORDER BY created_at DESC, id DESC LIMIT 40").all(req.authUser.id);
+  res.json(rows);
+});
+storeRouter.post("/notifications/read-all", requireAuth, (req, res) => {
+  const audience = req.body?.audience === "admin" && req.authUser.role !== "Customer" ? "admin" : "customer";
+  if (audience === "admin") {
+    db.prepare("UPDATE notifications SET is_read = 1 WHERE target_audience = 'admin'").run();
+  } else {
+    db.prepare("UPDATE notifications SET is_read = 1 WHERE target_audience = 'customer' AND user_id = ?").run(
+      req.authUser.id
+    );
+  }
+  res.json({ ok: true });
+});
+storeRouter.post("/notifications/delete", requireAuth, (req, res) => {
+  const requestedAdmin = req.body?.audience === "admin";
+  if (requestedAdmin && req.authUser.role === "Customer") {
+    return res.status(403).json({ error: "Not authorized to delete admin notifications." });
+  }
+  const audience = requestedAdmin && req.authUser.role !== "Customer" ? "admin" : "customer";
+  const deleteAll = req.body?.deleteAll === true;
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = Array.from(
+    new Set(
+      rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)
+    )
+  );
+  let deleted = 0;
+  if (deleteAll) {
+    const info = audience === "admin" ? db.prepare("DELETE FROM notifications WHERE target_audience = 'admin'").run() : db.prepare("DELETE FROM notifications WHERE target_audience = 'customer' AND user_id = ?").run(req.authUser.id);
+    deleted = info.changes;
+  } else if (ids.length > 0) {
+    const placeholders = ids.map(() => "?").join(",");
+    const info = audience === "admin" ? db.prepare(`DELETE FROM notifications WHERE target_audience = 'admin' AND id IN (${placeholders})`).run(...ids) : db.prepare(
+      `DELETE FROM notifications WHERE target_audience = 'customer' AND user_id = ? AND id IN (${placeholders})`
+    ).run(req.authUser.id, ...ids);
+    deleted = info.changes;
+  }
+  res.json({ ok: true, deleted });
+});
+storeRouter.delete("/notifications/:id", requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "Invalid notification ID." });
+  }
+  const requestedAdmin = req.query.audience === "admin";
+  if (requestedAdmin && req.authUser.role === "Customer") {
+    return res.status(403).json({ error: "Not authorized to delete admin notifications." });
+  }
+  const audience = requestedAdmin && req.authUser.role !== "Customer" ? "admin" : "customer";
+  const info = audience === "admin" ? db.prepare("DELETE FROM notifications WHERE id = ? AND target_audience = 'admin'").run(id) : db.prepare("DELETE FROM notifications WHERE id = ? AND target_audience = 'customer' AND user_id = ?").run(id, req.authUser.id);
+  if (info.changes === 0) {
+    return res.status(404).json({ error: "Notification not found." });
+  }
+  res.json({ ok: true, deleted: info.changes });
+});
+storeRouter.get("/push/vapid-public-key", (_req, res) => {
+  try {
+    res.json({ publicKey: getVapidPublicKey() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Unable to load VAPID key." });
+  }
+});
+storeRouter.post("/push/subscribe", (req, res) => {
+  const endpoint = typeof req.body?.subscription?.endpoint === "string" ? req.body.subscription.endpoint.trim() : "";
+  const p256dh = typeof req.body?.subscription?.keys?.p256dh === "string" ? req.body.subscription.keys.p256dh.trim() : "";
+  const auth = typeof req.body?.subscription?.keys?.auth === "string" ? req.body.subscription.keys.auth.trim() : "";
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.protocol !== "https:") {
+      return res.status(400).json({ error: "Invalid push subscription endpoint protocol." });
+    }
+  } catch {
+    return res.status(400).json({ error: "Invalid push subscription endpoint URL." });
+  }
+  if (!p256dh || !auth) {
+    return res.status(400).json({ error: "Push subscription keys are required." });
+  }
+  const authUser = optionalAuth(req);
+  const requestedAudience = req.body?.audience;
+  let resolvedAudience = "customer";
+  if (requestedAudience === "admin" && authUser && (authUser.role === "Super Admin" || authUser.role === "Admin")) {
+    resolvedAudience = "admin";
+  } else if (requestedAudience === "staff" && authUser && ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff", "Super Admin", "Admin"].includes(authUser.role)) {
+    resolvedAudience = "staff";
+  }
+  const orderNumber = sanitizeText(req.body?.orderNumber, 40).toUpperCase();
+  upsertPushSubscription({
+    endpoint,
+    p256dh,
+    auth,
+    audience: resolvedAudience,
+    userId: authUser?.id ?? null,
+    orderNumber,
+    userAgent: req.get("user-agent") || ""
+  });
+  res.status(201).json({ ok: true, audience: resolvedAudience });
+});
+storeRouter.post("/push/unsubscribe", (req, res) => {
+  const endpoint = typeof req.body?.endpoint === "string" ? req.body.endpoint.trim() : "";
+  if (!endpoint) {
+    return res.status(400).json({ error: "Subscription endpoint is required." });
+  }
+  removePushSubscription(endpoint);
+  res.json({ ok: true });
+});
+storeRouter.post("/push/test", async (req, res) => {
+  const endpoint = typeof req.body?.endpoint === "string" ? req.body.endpoint.trim() : "";
+  if (!endpoint) {
+    return res.status(400).json({ error: "Push endpoint is required." });
+  }
+  const authUser = optionalAuth(req);
+  const requestedAudience = req.body?.audience;
+  let resolvedAudience = "customer";
+  if (requestedAudience === "admin" && authUser && (authUser.role === "Super Admin" || authUser.role === "Admin")) {
+    resolvedAudience = "admin";
+  } else if (requestedAudience === "staff" && authUser && ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff", "Super Admin", "Admin"].includes(authUser.role)) {
+    resolvedAudience = "staff";
+  }
+  const outcome = await sendPushTestToEndpoint(endpoint, resolvedAudience);
+  if (outcome.sent === 0) {
+    return res.status(400).json({ error: "Could not deliver test push to this subscription." });
+  }
+  res.json({ ok: true, ...outcome });
+});
+
+// src/server/routes-admin.ts
+import crypto5 from "node:crypto";
+import fs4 from "node:fs";
+import path4 from "node:path";
+import { Router as Router3 } from "express";
+function resolveSafeImageUrl(raw, fallback = "") {
+  const val = sanitizeText(raw, 500);
+  if (!val) return fallback;
+  if (val.startsWith("/src/assets/images/") || val.startsWith("/uploads/products/")) {
+    return val;
+  }
+  if (isValidHttpUrl(val)) {
+    return val;
+  }
+  return fallback;
+}
+var adminRouter = Router3();
+adminRouter.use(requireAuth);
+adminRouter.use((req, res, next) => {
+  if (!req.authUser || req.authUser.role !== "Super Admin" && req.authUser.role !== "Admin") {
+    return res.status(403).json({
+      error: "Restricted to Store Admin only. Use the Staff Portal for staff operations."
+    });
+  }
+  next();
+});
+function logAudit(req, action, entityType, entityId, details = {}) {
+  db.prepare(
+    `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    req.authUser.id,
+    req.authUser.email,
+    req.authUser.role,
+    action,
+    entityType,
+    entityId,
+    JSON.stringify(details),
+    req.ip || ""
+  );
+}
+adminRouter.get("/overview", requirePermission("dashboard.view"), (_req, res) => {
+  const revenueRow = db.prepare("SELECT COALESCE(SUM(amount_centavos), 0) as total FROM payments WHERE status = 'Paid'").get();
+  const totalOrders = db.prepare("SELECT COUNT(*) as c FROM orders").get().c;
+  const totalCustomers = db.prepare("SELECT COUNT(*) as c FROM user_roles WHERE role = 'Customer'").get().c;
+  const totalProducts = db.prepare("SELECT COUNT(*) as c FROM products").get().c;
+  const totalUnitsSold = db.prepare(
+    "SELECT COALESCE(SUM(oi.quantity), 0) as qty FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.payment_status = 'Paid'"
+  ).get().qty;
+  const pendingOrders = db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status IN ('Pending Payment', 'Processing', 'Preparing Order')").get().c;
+  const pendingPayments = db.prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'Pending'").get().c;
+  const successfulPayments = db.prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'Paid'").get().c;
+  const failedPayments = db.prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'Failed'").get().c;
+  const lowStockProducts = db.prepare("SELECT COUNT(*) as c FROM inventory WHERE stock_qty <= low_stock_threshold").get().c;
+  const dailySales = db.prepare(
+    `SELECT strftime('%Y-%m-%d', created_at) as period,
+              COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END), 0) as revenue_centavos,
+              COUNT(*) as order_count
+       FROM orders
+       GROUP BY strftime('%Y-%m-%d', created_at)
+       ORDER BY period ASC
+       LIMIT 30`
+  ).all();
+  const weeklySales = db.prepare(
+    `SELECT strftime('%Y-W%W', created_at) as period,
+              COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END), 0) as revenue_centavos,
+              COUNT(*) as order_count
+       FROM orders
+       GROUP BY strftime('%Y-W%W', created_at)
+       ORDER BY period ASC
+       LIMIT 16`
+  ).all();
+  const monthlySales = db.prepare(
+    `SELECT strftime('%Y-%m', created_at) as period,
+              COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END), 0) as revenue_centavos,
+              COUNT(*) as order_count
+       FROM orders
+       GROUP BY strftime('%Y-%m', created_at)
+       ORDER BY period ASC
+       LIMIT 12`
+  ).all();
+  const yearlySales = db.prepare(
+    `SELECT strftime('%Y', created_at) as period,
+              COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END), 0) as revenue_centavos,
+              COUNT(*) as order_count
+       FROM orders
+       GROUP BY strftime('%Y', created_at)
+       ORDER BY period ASC`
+  ).all();
+  const recentOrders = db.prepare(
+    `SELECT id, order_number, customer_name, total_centavos, payment_status, order_status, is_simulated, created_at
+       FROM orders ORDER BY created_at DESC, id DESC LIMIT 8`
+  ).all();
+  const recentPayments = db.prepare(
+    `SELECT p.id, p.transaction_ref, p.payment_method, p.amount_centavos, p.status, p.is_simulated, p.created_at, o.order_number, o.customer_name
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       ORDER BY p.created_at DESC, p.id DESC LIMIT 8`
+  ).all();
+  const topProducts = db.prepare(
+    `SELECT oi.product_name, oi.sku, SUM(oi.quantity) as units_sold, SUM(oi.line_total_centavos) as revenue_centavos
+       FROM order_items oi
+       JOIN orders o ON o.id = oi.order_id
+       WHERE o.payment_status = 'Paid'
+       GROUP BY oi.product_id
+       ORDER BY units_sold DESC
+       LIMIT 6`
+  ).all();
+  const inventoryAlerts = db.prepare(
+    `SELECT p.id, p.sku, p.name, i.stock_qty, i.low_stock_threshold, p.status
+       FROM inventory i JOIN products p ON p.id = i.product_id
+       WHERE i.stock_qty <= i.low_stock_threshold
+       ORDER BY i.stock_qty ASC`
+  ).all();
+  res.json({
+    kpis: {
+      totalRevenueCentavos: revenueRow.total,
+      totalOrders,
+      totalCustomers,
+      totalProducts,
+      totalUnitsSold,
+      pendingOrders,
+      pendingPayments,
+      successfulPayments,
+      failedPayments,
+      lowStockProducts
+    },
+    charts: { dailySales, weeklySales, monthlySales, yearlySales },
+    recentOrders,
+    recentPayments,
+    topProducts,
+    inventoryAlerts
+  });
+});
+function parseCategoryIds(body) {
+  const rawList = Array.isArray(body?.categoryIds) ? body.categoryIds : body?.categoryId !== void 0 && body?.categoryId !== null ? [body.categoryId] : [];
+  const unique = [];
+  for (const item of rawList) {
+    const id = Number(item);
+    if (Number.isInteger(id) && id > 0 && !unique.includes(id)) {
+      unique.push(id);
+    }
+  }
+  return unique;
+}
+adminRouter.get("/products", requirePermission("products.manage"), (_req, res) => {
+  const rows = db.prepare(
+    `SELECT p.*, b.name as brand_name, c.name as category_name, c.parent_group,
+              i.stock_qty, i.low_stock_threshold,
+              (SELECT image_url FROM product_images WHERE product_id = p.id ORDER BY is_primary DESC, sort_order ASC, id DESC LIMIT 1) as primary_image
+       FROM products p
+       JOIN brands b ON b.id = p.brand_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN inventory i ON i.product_id = p.id
+       ORDER BY p.id DESC`
+  ).all();
+  if (rows.length === 0) {
+    return res.json([]);
+  }
+  const ids = rows.map((r) => Number(r.id));
+  const placeholders = ids.map(() => "?").join(",");
+  const catLinks = db.prepare(
+    `SELECT pc.product_id, c.id, c.name, c.slug, c.parent_group
+       FROM product_categories pc
+       JOIN categories c ON c.id = pc.category_id
+       WHERE pc.product_id IN (${placeholders})
+       ORDER BY c.display_order ASC, c.id ASC`
+  ).all(...ids);
+  const enriched = rows.map((r) => {
+    const pid = Number(r.id);
+    const cats = catLinks.filter((cl) => cl.product_id === pid).map(({ id, name, slug, parent_group }) => ({ id, name, slug, parent_group }));
+    return {
+      ...r,
+      category_ids: cats.length > 0 ? cats.map((c) => c.id) : [Number(r.category_id)],
+      category_name: cats.length > 0 ? cats.map((c) => c.name).join(", ") : String(r.category_name),
+      categories: cats
+    };
+  });
+  res.json(enriched);
+});
+adminRouter.post("/products", requirePermission("products.manage"), (req, res) => {
+  const name = sanitizeText(req.body?.name, 160);
+  const sku = sanitizeText(req.body?.sku, 60).toUpperCase();
+  const brandId = Number(req.body?.brandId);
+  const categoryIds = parseCategoryIds(req.body);
+  const model = sanitizeText(req.body?.model, 100);
+  const description = sanitizeText(req.body?.description, 2e3);
+  const priceCentavos = Math.round(Number(req.body?.pricePeso || 0) * 100);
+  const salePriceCentavos = req.body?.salePricePeso ? Math.round(Number(req.body.salePricePeso) * 100) : null;
+  const warrantyInfo = sanitizeText(req.body?.warrantyInfo, 160) || "1 Year Local Warranty";
+  const status = ["Active", "Inactive", "Out of Stock"].includes(req.body?.status) ? req.body.status : "Active";
+  const stockQty = Math.max(0, Math.floor(Number(req.body?.stockQty) || 0));
+  const isFeatured = req.body?.isFeatured ? 1 : 0;
+  const imageUrl = resolveSafeImageUrl(
+    req.body?.imageUrl,
+    "/src/assets/images/pc_chassis_airflow_1796350821547.jpg"
+  );
+  const specsObj = typeof req.body?.specs === "object" && req.body.specs ? req.body.specs : {};
+  if (!name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
+    return res.status(400).json({ error: "Name, SKU, brand, at least one category, and positive price are required." });
+  }
+  const catPlaceholders = categoryIds.map(() => "?").join(",");
+  const validCats = db.prepare(`SELECT id FROM categories WHERE id IN (${catPlaceholders})`).all(...categoryIds);
+  if (validCats.length !== categoryIds.length) {
+    return res.status(400).json({ error: "Please select valid store categories." });
+  }
+  const categoryId = categoryIds[0];
+  const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${crypto5.randomBytes(2).toString("hex")}`;
+  try {
+    const pid = db.transaction(() => {
+      const info = db.prepare(
+        `INSERT INTO products (
+             sku, name, slug, brand_id, category_id, model, description,
+             specs_json, price_centavos, sale_price_centavos, warranty_info,
+             status, is_featured, is_new_arrival
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+      ).run(
+        sku,
+        name,
+        slug,
+        brandId,
+        categoryId,
+        model,
+        description,
+        JSON.stringify(specsObj),
+        priceCentavos,
+        salePriceCentavos,
+        warrantyInfo,
+        stockQty === 0 && status === "Active" ? "Out of Stock" : status,
+        isFeatured
+      );
+      const newId = Number(info.lastInsertRowid);
+      const insertProdCat = db.prepare(
+        "INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)"
+      );
+      for (const cid of categoryIds) {
+        insertProdCat.run(newId, cid);
+      }
+      db.prepare("INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)").run(
+        newId,
+        imageUrl,
+        name
+      );
+      db.prepare("INSERT INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)").run(
+        newId,
+        stockQty
+      );
+      db.prepare(
+        `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+         VALUES (?, 0, ?, ?, 'Initial Product Creation', ?)`
+      ).run(newId, stockQty, stockQty, req.authUser.id);
+      return newId;
+    })();
+    logAudit(req, "CREATE_PRODUCT", "products", String(pid), { sku, name, categoryIds });
+    emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
+    res.status(201).json({ id: pid, message: "Product created." });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "SKU or slug conflict." });
+  }
+});
+adminRouter.put("/products/:id", requirePermission("products.manage"), (req, res) => {
+  const pid = Number(req.params.id);
+  const name = sanitizeText(req.body?.name, 160);
+  const sku = sanitizeText(req.body?.sku, 60).toUpperCase();
+  const brandId = Number(req.body?.brandId);
+  const categoryIds = parseCategoryIds(req.body);
+  const model = sanitizeText(req.body?.model, 100);
+  const description = sanitizeText(req.body?.description, 2e3);
+  const priceCentavos = Math.round(Number(req.body?.pricePeso || 0) * 100);
+  const salePriceCentavos = req.body?.salePricePeso ? Math.round(Number(req.body.salePricePeso) * 100) : null;
+  const warrantyInfo = sanitizeText(req.body?.warrantyInfo, 160);
+  const status = ["Active", "Inactive", "Out of Stock"].includes(req.body?.status) ? req.body.status : "Active";
+  const isFeatured = req.body?.isFeatured ? 1 : 0;
+  const imageUrl = resolveSafeImageUrl(req.body?.imageUrl, "");
+  const hasStockQty = req.body?.stockQty !== void 0 && req.body?.stockQty !== null && req.body?.stockQty !== "";
+  const parsedStockQty = hasStockQty ? Math.floor(Number(req.body.stockQty)) : null;
+  if (!Number.isInteger(pid) || pid <= 0 || !name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
+    return res.status(400).json({ error: "Valid product ID, name, SKU, brand, at least one category, and positive price are required." });
+  }
+  const catPlaceholders = categoryIds.map(() => "?").join(",");
+  const validCats = db.prepare(`SELECT id FROM categories WHERE id IN (${catPlaceholders})`).all(...categoryIds);
+  if (validCats.length !== categoryIds.length) {
+    return res.status(400).json({ error: "Please select valid store categories." });
+  }
+  const categoryId = categoryIds[0];
+  if (hasStockQty && (parsedStockQty === null || !Number.isFinite(parsedStockQty) || parsedStockQty < 0)) {
+    return res.status(400).json({ error: "Stock quantity must be 0 or higher." });
+  }
+  const existing = db.prepare("SELECT id FROM products WHERE id = ?").get(pid);
+  if (!existing) {
+    return res.status(404).json({ error: "Product not found." });
+  }
+  const effectiveStatus = hasStockQty && parsedStockQty !== null ? parsedStockQty === 0 && status === "Active" ? "Out of Stock" : parsedStockQty > 0 && status === "Out of Stock" ? "Active" : status : status;
+  try {
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE products SET sku = ?, name = ?, brand_id = ?, category_id = ?, model = ?, description = ?,
+         price_centavos = ?, sale_price_centavos = ?, warranty_info = ?, status = ?, is_featured = ?,
+         updated_at = datetime('now') WHERE id = ?`
+      ).run(
+        sku,
+        name,
+        brandId,
+        categoryId,
+        model,
+        description,
+        priceCentavos,
+        salePriceCentavos,
+        warrantyInfo,
+        effectiveStatus,
+        isFeatured,
+        pid
+      );
+      db.prepare("DELETE FROM product_categories WHERE product_id = ?").run(pid);
+      const insertProdCat = db.prepare(
+        "INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)"
+      );
+      for (const cid of categoryIds) {
+        insertProdCat.run(pid, cid);
+      }
+      if (hasStockQty && parsedStockQty !== null) {
+        const inv = db.prepare("SELECT stock_qty FROM inventory WHERE product_id = ?").get(pid);
+        if (!inv) {
+          db.prepare("INSERT INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)").run(
+            pid,
+            parsedStockQty
+          );
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+             VALUES (?, 0, ?, ?, 'Direct Stock Update', ?)`
+          ).run(pid, parsedStockQty, parsedStockQty, req.authUser.id);
+        } else if (inv.stock_qty !== parsedStockQty) {
+          db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+            parsedStockQty,
+            pid
+          );
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+             VALUES (?, ?, ?, ?, 'Direct Stock Update', ?)`
+          ).run(pid, inv.stock_qty, parsedStockQty, parsedStockQty - inv.stock_qty, req.authUser.id);
+        }
+      }
+      if (imageUrl) {
+        const upd = db.prepare("UPDATE product_images SET image_url = ?, alt_text = ? WHERE product_id = ? AND is_primary = 1").run(imageUrl, name, pid);
+        if (upd.changes === 0) {
+          const existingImg = db.prepare("SELECT id FROM product_images WHERE product_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1").get(pid);
+          if (existingImg) {
+            db.prepare("UPDATE product_images SET image_url = ?, alt_text = ?, is_primary = 1 WHERE id = ?").run(
+              imageUrl,
+              name,
+              existingImg.id
+            );
+          } else {
+            db.prepare(
+              "INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)"
+            ).run(pid, imageUrl, name);
+          }
+        }
+      }
+    })();
+    logAudit(req, "UPDATE_PRODUCT", "products", String(pid), {
+      sku,
+      status: effectiveStatus,
+      stockQty: parsedStockQty,
+      imageUpdated: Boolean(imageUrl)
+    });
+    emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
+    res.json({ message: "Product updated.", imageUrl });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Unable to update product." });
+  }
+});
+adminRouter.post("/upload-image", requirePermission("products.manage"), (req, res) => {
+  const dataUrl = typeof req.body?.dataUrl === "string" ? req.body.dataUrl.trim() : "";
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif)(?:;charset=[^;]+)?;base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    return res.status(400).json({
+      error: "Invalid image format. Please upload a PNG, JPG, WEBP, or GIF file."
+    });
+  }
+  const rawExt = match[1].toLowerCase();
+  const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+  const mimeType = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+  const cleanedBase64 = match[2].replace(/\s+/g, "");
+  const buffer = Buffer.from(cleanedBase64, "base64");
+  const maxBytes = 5 * 1024 * 1024;
+  if (buffer.length === 0 || buffer.length > maxBytes) {
+    return res.status(400).json({
+      error: "Image file size must be under 5 MB."
+    });
+  }
+  const uploadDir = path4.join(getUploadsRootDir(), "products");
+  fs4.mkdirSync(uploadDir, { recursive: true });
+  const fileName = `${crypto5.randomBytes(12).toString("hex")}.${ext}`;
+  const resolvedPath = path4.resolve(uploadDir, fileName);
+  if (!resolvedPath.startsWith(uploadDir + path4.sep)) {
+    return res.status(400).json({ error: "Invalid upload destination." });
+  }
+  fs4.writeFileSync(resolvedPath, buffer);
+  db.prepare(
+    "INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)"
+  ).run(fileName, mimeType, buffer);
+  const imageUrl = `/uploads/products/${fileName}`;
+  logAudit(req, "UPLOAD_PRODUCT_IMAGE", "product_images", fileName, { bytes: buffer.length });
+  res.status(201).json({ imageUrl });
+});
+adminRouter.delete("/products/:id", requirePermission("products.manage"), (req, res) => {
+  const pid = Number(req.params.id);
+  const hasOrderItems = db.prepare("SELECT id FROM order_items WHERE product_id = ? LIMIT 1").get(pid);
+  if (hasOrderItems) {
+    db.prepare("UPDATE products SET status = 'Inactive', updated_at = datetime('now') WHERE id = ?").run(pid);
+    logAudit(req, "ARCHIVE_PRODUCT", "products", String(pid));
+    emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
+    return res.json({ message: "Product had historical orders and was marked Inactive." });
+  }
+  db.prepare("DELETE FROM products WHERE id = ?").run(pid);
+  logAudit(req, "DELETE_PRODUCT", "products", String(pid));
+  emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
+  res.json({ message: "Product deleted." });
+});
+adminRouter.post("/brands", requirePermission("products.manage"), (req, res) => {
+  const name = sanitizeText(req.body?.name, 80);
+  const country = sanitizeText(req.body?.country, 60);
+  if (!name) return res.status(400).json({ error: "Brand name required." });
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  try {
+    const info = db.prepare("INSERT INTO brands (name, slug, country) VALUES (?, ?, ?)").run(name, slug, country);
+    logAudit(req, "CREATE_BRAND", "brands", String(info.lastInsertRowid), { name });
+    emitLiveSync(["products"], { source: "admin" });
+    res.status(201).json({ id: Number(info.lastInsertRowid), name, slug });
+  } catch {
+    res.status(409).json({ error: "Brand already exists." });
+  }
+});
+var OFFICIAL_CATEGORY_GROUPS = [
+  "LAPTOPS",
+  "DESKTOP",
+  "PARTS & OTHERS",
+  "MONITORS & ACCESSORIES"
+];
+adminRouter.get("/categories", requirePermission("products.manage"), (_req, res) => {
+  const rows = db.prepare(
+    `SELECT c.*, COUNT(DISTINCT pc.product_id) as product_count
+       FROM categories c
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       GROUP BY c.id
+       ORDER BY c.display_order ASC, c.id ASC`
+  ).all();
+  res.json(rows);
+});
+adminRouter.post("/categories", requirePermission("products.manage"), (req, res) => {
+  const name = sanitizeText(req.body?.name, 80);
+  const parentGroup = sanitizeText(req.body?.parentGroup, 60).toUpperCase();
+  if (!name) {
+    return res.status(400).json({ error: "Category name is required." });
+  }
+  if (!OFFICIAL_CATEGORY_GROUPS.includes(parentGroup)) {
+    return res.status(400).json({ error: "Please select a valid category group." });
+  }
+  const dup = db.prepare("SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND parent_group = ?").get(name, parentGroup);
+  if (dup) {
+    return res.status(409).json({ error: "Category already exists in this group." });
+  }
+  const baseSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "category";
+  let slug = baseSlug;
+  let suffix = 1;
+  while (db.prepare("SELECT id FROM categories WHERE slug = ?").get(slug)) {
+    slug = `${baseSlug}-${suffix++}`;
+  }
+  const maxOrderRow = db.prepare("SELECT COALESCE(MAX(display_order), 0) as maxOrder FROM categories WHERE parent_group = ?").get(parentGroup);
+  const nextOrder = Number(maxOrderRow?.maxOrder || 0) + 1;
+  const info = db.prepare("INSERT INTO categories (parent_group, name, slug, display_order) VALUES (?, ?, ?, ?)").run(parentGroup, name, slug, nextOrder);
+  const newId = Number(info.lastInsertRowid);
+  logAudit(req, "CREATE_CATEGORY", "categories", String(newId), { name, parentGroup });
+  emitLiveSync(["products"], { source: "admin" });
+  res.status(201).json({
+    id: newId,
+    parent_group: parentGroup,
+    name,
+    slug,
+    display_order: nextOrder,
+    product_count: 0
+  });
+});
+adminRouter.put("/categories/:id", requirePermission("products.manage"), (req, res) => {
+  const cid = Number(req.params.id);
+  const name = sanitizeText(req.body?.name, 80);
+  const parentGroup = sanitizeText(req.body?.parentGroup, 60).toUpperCase();
+  if (!Number.isInteger(cid) || cid <= 0 || !name) {
+    return res.status(400).json({ error: "Valid category ID and name are required." });
+  }
+  if (!OFFICIAL_CATEGORY_GROUPS.includes(parentGroup)) {
+    return res.status(400).json({ error: "Please select a valid category group." });
+  }
+  const existing = db.prepare("SELECT * FROM categories WHERE id = ?").get(cid);
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found." });
+  }
+  const dup = db.prepare("SELECT id FROM categories WHERE LOWER(name) = LOWER(?) AND parent_group = ? AND id != ?").get(name, parentGroup, cid);
+  if (dup) {
+    return res.status(409).json({ error: "Another category with this name already exists in this group." });
+  }
+  db.prepare("UPDATE categories SET parent_group = ?, name = ? WHERE id = ?").run(parentGroup, name, cid);
+  logAudit(req, "UPDATE_CATEGORY", "categories", String(cid), { name, parentGroup });
+  emitLiveSync(["products"], { source: "admin" });
+  const updated = db.prepare(
+    `SELECT c.*, COUNT(DISTINCT pc.product_id) as product_count
+       FROM categories c
+       LEFT JOIN product_categories pc ON pc.category_id = c.id
+       WHERE c.id = ?
+       GROUP BY c.id`
+  ).get(cid);
+  res.json(updated);
+});
+adminRouter.delete("/categories/:id", requirePermission("products.manage"), (req, res) => {
+  const cid = Number(req.params.id);
+  if (!Number.isInteger(cid) || cid <= 0) {
+    return res.status(400).json({ error: "Invalid category ID." });
+  }
+  const existing = db.prepare("SELECT id, name FROM categories WHERE id = ?").get(cid);
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found." });
+  }
+  const used = db.prepare(
+    `SELECT COUNT(DISTINCT p_id) as cnt FROM (
+         SELECT id as p_id FROM products WHERE category_id = ?
+         UNION
+         SELECT product_id as p_id FROM product_categories WHERE category_id = ?
+       )`
+  ).get(cid, cid);
+  if (used.cnt > 0) {
+    return res.status(400).json({
+      error: `Cannot delete "${existing.name}" because ${used.cnt} product(s) still use it. Change their categories first.`
+    });
+  }
+  db.prepare("DELETE FROM categories WHERE id = ?").run(cid);
+  logAudit(req, "DELETE_CATEGORY", "categories", String(cid), { name: existing.name });
+  emitLiveSync(["products"], { source: "admin" });
+  res.json({ message: "Category deleted." });
+});
+adminRouter.get("/inventory", requirePermission("inventory.manage"), (_req, res) => {
+  const stockList = db.prepare(
+    `SELECT p.id, p.sku, p.name, p.status,
+              COALESCE(NULLIF((SELECT GROUP_CONCAT(c2.name, ', ') FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id), ''), c.name) as category_name,
+              b.name as brand_name,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
+       FROM inventory i
+       JOIN products p ON p.id = i.product_id
+       JOIN categories c ON c.id = p.category_id
+       JOIN brands b ON b.id = p.brand_id
+       ORDER BY i.stock_qty ASC, p.name ASC`
+  ).all();
+  const logs = db.prepare(
+    `SELECT l.*, p.name as product_name, p.sku, u.full_name as staff_name
+       FROM inventory_logs l
+       JOIN products p ON p.id = l.product_id
+       LEFT JOIN users u ON u.id = l.staff_user_id
+       ORDER BY l.created_at DESC, l.id DESC LIMIT 60`
+  ).all();
+  res.json({ stockList, logs });
+});
+adminRouter.post("/inventory/adjust", requirePermission("inventory.manage"), (req, res) => {
+  const productId = Number(req.body?.productId);
+  const actionType = req.body?.actionType;
+  const rawQty = Number(req.body?.quantity);
+  const qty = Number.isFinite(rawQty) ? Math.floor(rawQty) : NaN;
+  const reason = sanitizeText(req.body?.reason, 200) || (actionType === "in" ? "Stock In" : actionType === "out" ? "Stock Out" : "Direct Stock Update");
+  if (!productId || !["in", "out", "set"].includes(actionType) || !Number.isFinite(qty) || qty < 0 || (actionType === "in" || actionType === "out") && qty <= 0) {
+    return res.status(400).json({ error: "Invalid inventory adjustment parameters." });
+  }
+  try {
+    const result = db.transaction(() => {
+      const inv = db.prepare("SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?").get(productId);
+      const prod = db.prepare("SELECT name, status FROM products WHERE id = ?").get(productId);
+      if (!inv || !prod) throw new Error("Product inventory record not found.");
+      let nextStock = inv.stock_qty;
+      if (actionType === "in") nextStock = inv.stock_qty + qty;
+      else if (actionType === "out") nextStock = inv.stock_qty - qty;
+      else nextStock = qty;
+      if (nextStock < 0) {
+        throw new Error(`Cannot reduce stock below 0 (current stock: ${inv.stock_qty}).`);
+      }
+      db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+        nextStock,
+        productId
+      );
+      if (nextStock === 0 && prod.status === "Active") {
+        db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = datetime('now') WHERE id = ?").run(
+          productId
+        );
+      } else if (nextStock > 0 && prod.status === "Out of Stock") {
+        db.prepare("UPDATE products SET status = 'Active', updated_at = datetime('now') WHERE id = ?").run(productId);
+      }
+      db.prepare(
+        `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(productId, inv.stock_qty, nextStock, nextStock - inv.stock_qty, reason, req.authUser.id);
+      if (nextStock <= inv.low_stock_threshold) {
+        db.prepare(
+          `INSERT INTO notifications (target_audience, title, message, type, link_url)
+           VALUES ('admin', ?, ?, 'warning', '/admin?tab=inventory')`
+        ).run(
+          nextStock === 0 ? "Out of Stock Alert" : "Low Stock Alert",
+          `${prod.name} stock adjusted to ${nextStock} units.`
+        );
+      }
+      return { previousStock: inv.stock_qty, newStock: nextStock };
+    })();
+    logAudit(req, "ADJUST_INVENTORY", "inventory", String(productId), { actionType, qty, ...result });
+    emitLiveSync(["inventory", "products"], { source: "admin", productId });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Inventory adjustment failed." });
+  }
+});
+adminRouter.get("/orders", requirePermission("orders.manage"), (_req, res) => {
+  const orders = db.prepare(
+    `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at,
+              p.payment_method, p.transaction_ref, p.id as payment_id
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       LEFT JOIN payments p ON p.order_id = o.id
+       ORDER BY o.created_at DESC, o.id DESC`
+  ).all();
+  const items = db.prepare("SELECT * FROM order_items").all();
+  const enriched = orders.map((o) => ({
+    ...o,
+    items: items.filter((i) => i.order_id === Number(o.id))
+  }));
+  res.json(enriched);
+});
+adminRouter.put("/orders/:id/status", requirePermission("orders.manage"), (req, res) => {
+  const oid = Number(req.params.id);
+  const nextStatus = req.body?.orderStatus;
+  const allowed = [
+    "Pending Payment",
+    "Paid",
+    "Processing",
+    "Preparing Order",
+    "Ready for Pickup",
+    "Shipped",
+    "Out for Delivery",
+    "Delivered",
+    "Cancelled",
+    "Refunded"
+  ];
+  if (!allowed.includes(nextStatus)) {
+    return res.status(400).json({ error: "Invalid order status." });
+  }
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(oid);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  db.transaction(() => {
+    const hadStockDeduction = Boolean(
+      db.prepare("SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1").get(oid)
+    );
+    if (nextStatus === "Cancelled" && (order.payment_status === "Paid" || hadStockDeduction) && order.order_status !== "Cancelled") {
+      const items = db.prepare("SELECT product_id, quantity FROM order_items WHERE order_id = ?").all(oid);
+      for (const item of items) {
+        const inv = db.prepare("SELECT stock_qty FROM inventory WHERE product_id = ?").get(item.product_id);
+        const restored = inv.stock_qty + item.quantity;
+        db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
+          restored,
+          now,
+          item.product_id
+        );
+        db.prepare("UPDATE products SET status = 'Active', updated_at = ? WHERE id = ? AND status = 'Out of Stock'").run(
+          now,
+          item.product_id
+        );
+        db.prepare(
+          `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id, reference_order_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          item.product_id,
+          inv.stock_qty,
+          restored,
+          item.quantity,
+          `Order Cancelled (${order.order_number})`,
+          req.authUser.id,
+          oid
+        );
+      }
+    }
+    db.prepare("UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?").run(nextStatus, now, oid);
+    if (nextStatus === "Shipped") {
+      db.prepare("UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?").run(
+        now,
+        now,
+        oid
+      );
+    } else if (nextStatus === "Delivered") {
+      db.prepare("UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?").run(
+        now,
+        now,
+        oid
+      );
+    }
+    if (order.user_id) {
+      db.prepare(
+        `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+         VALUES (?, 'customer', ?, ?, 'info', ?)`
+      ).run(
+        order.user_id,
+        `Order ${nextStatus}`,
+        `Order ${order.order_number} status updated to ${nextStatus}.`,
+        `/track/${order.order_number}`
+      );
+    }
+  })();
+  void sendPushNotification({
+    audience: "customer",
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Order ${nextStatus}`,
+    body: `Order ${order.order_number} status updated to ${nextStatus}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-order-${order.order_number}`
+  });
+  logAudit(req, "UPDATE_ORDER_STATUS", "orders", String(oid), {
+    orderNumber: order.order_number,
+    from: order.order_status,
+    to: nextStatus
+  });
+  emitLiveSync(
+    nextStatus === "Cancelled" ? ["orders", "inventory", "products"] : ["orders"],
+    { source: "admin", orderId: oid }
+  );
+  res.json({ message: `Order updated to ${nextStatus}.` });
+});
+adminRouter.put("/orders/:id/shipping", requirePermission("orders.manage"), (req, res) => {
+  const oid = Number(req.params.id);
+  const carrier = sanitizeText(req.body?.carrier, 80);
+  const trackingNumber = sanitizeText(req.body?.trackingNumber, 120);
+  const estimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 80);
+  const order = db.prepare("SELECT id, order_number, user_id FROM orders WHERE id = ?").get(oid);
+  db.prepare(
+    `INSERT INTO shipping (order_id, carrier, tracking_number, estimated_delivery, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(order_id) DO UPDATE SET
+       carrier = excluded.carrier,
+       tracking_number = excluded.tracking_number,
+       estimated_delivery = excluded.estimated_delivery,
+       updated_at = datetime('now')`
+  ).run(oid, carrier, trackingNumber, estimatedDelivery);
+  if (order) {
+    void sendPushNotification({
+      audience: "customer",
+      userId: order.user_id,
+      orderNumber: order.order_number,
+      title: `Shipping Update (${order.order_number})`,
+      body: trackingNumber ? `Courier: ${carrier || "Assigned"} \xB7 Tracking #${trackingNumber}` : `Delivery details updated for order ${order.order_number}.`,
+      url: `/track/${order.order_number}`,
+      tag: `dtb-ship-${order.order_number}`
+    });
+  }
+  logAudit(req, "UPDATE_SHIPPING", "shipping", String(oid), { carrier, trackingNumber });
+  emitLiveSync(["orders"], { source: "admin", orderId: oid });
+  res.json({ message: "Shipping tracking details updated." });
+});
+adminRouter.get("/payments", requirePermission("payments.view"), (_req, res) => {
+  const transactions = db.prepare(
+    `SELECT p.*, o.order_number, o.customer_name, o.customer_email, o.order_status
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       ORDER BY p.created_at DESC, p.id DESC`
+  ).all();
+  const refunds = db.prepare(
+    `SELECT r.*, o.order_number, u.full_name as processed_by_name
+       FROM refunds r
+       JOIN orders o ON o.id = r.order_id
+       LEFT JOIN users u ON u.id = r.processed_by
+       ORDER BY r.created_at DESC`
+  ).all();
+  const methodBreakdown = db.prepare(
+    `SELECT payment_method,
+              COUNT(*) as tx_count,
+              COALESCE(SUM(CASE WHEN status = 'Paid' THEN amount_centavos ELSE 0 END), 0) as paid_centavos
+       FROM payments
+       GROUP BY payment_method`
+  ).all();
+  res.json({ transactions, refunds, methodBreakdown, paymongoConfigured: isPayMongoConfigured() });
+});
+adminRouter.post("/payments/:id/verify", requirePermission("payments.verify"), async (req, res) => {
+  const pid = Number(req.params.id);
+  const payment = db.prepare(
+    `SELECT p.*, o.order_number
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE p.id = ?`
+  ).get(pid);
+  if (!payment) return res.status(404).json({ error: "Payment record not found." });
+  if (!payment.checkout_session_id) {
+    if (payment.status === "Paid") {
+      return res.json({
+        providerStatus: "paid",
+        isSimulated: false,
+        message: "Payment is already marked as Paid."
+      });
+    }
+    try {
+      const outcome = applyVerifiedPaymentOutcome({
+        orderNumber: payment.order_number,
+        outcome: "paid",
+        rawMetadata: { verifiedByAdmin: req.authUser.email }
+      });
+      if (!outcome.ok) {
+        return res.status(400).json({ error: outcome.message });
+      }
+      logAudit(req, "VERIFY_DIRECT_PAYMENT", "payments", String(pid), {
+        paymentMethod: payment.payment_method,
+        orderNumber: payment.order_number
+      });
+      emitLiveSync(["payments", "orders", "inventory", "products"], { source: "admin" });
+      return res.json({
+        providerStatus: "paid",
+        isSimulated: false,
+        message: `${payment.payment_method} payment confirmed & marked Paid.`
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Unable to confirm direct payment."
+      });
+    }
+  }
+  try {
+    const verification = await verifyCheckoutSessionWithProvider(payment.checkout_session_id);
+    if (verification.providerStatus === "paid" && payment.status !== "Paid") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: "paid",
+        reportedAmountCentavos: verification.amountCentavos,
+        paymentIntentId: verification.paymentIntentId
+      });
+    } else if (verification.providerStatus === "failed" && payment.status === "Pending") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: "failed"
+      });
+    }
+    logAudit(req, "VERIFY_PAYMENT", "payments", String(pid), {
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated
+    });
+    emitLiveSync(["payments", "orders", "inventory", "products"], { source: "admin" });
+    res.json({
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated,
+      message: `Verified against ${verification.isSimulated ? "Sandbox Gateway" : "PayMongo API"}: ${verification.providerStatus}`
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "PayMongo verification failed." });
+  }
+});
+adminRouter.post("/payments/:id/refund", requirePermission("payments.refund"), async (req, res) => {
+  const pid = Number(req.params.id);
+  const reason = sanitizeText(req.body?.reason, 240) || "Customer requested refund";
+  const amountCentavosInput = req.body?.amountPeso ? Math.round(Number(req.body.amountPeso) * 100) : null;
+  const payment = db.prepare(
+    `SELECT p.*, o.order_number, o.user_id
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE p.id = ?`
+  ).get(pid);
+  if (!payment) return res.status(404).json({ error: "Payment not found." });
+  if (payment.status !== "Paid" && payment.status !== "Partially Refunded") {
+    return res.status(400).json({ error: "Only Paid or Partially Refunded transactions are eligible for refund." });
+  }
+  const alreadyRefunded = db.prepare("SELECT COALESCE(SUM(amount_centavos), 0) as total FROM refunds WHERE payment_id = ? AND status = 'Succeeded'").get(pid).total;
+  const remaining = payment.amount_centavos - alreadyRefunded;
+  const refundAmount = amountCentavosInput ? Math.min(remaining, amountCentavosInput) : remaining;
+  if (refundAmount <= 0) {
+    return res.status(400).json({ error: "No refundable balance remains on this transaction." });
+  }
+  try {
+    const gatewayRefund = await processPayMongoRefund({
+      paymentId: payment.payment_intent_id,
+      amountCentavos: refundAmount,
+      reason,
+      isSimulated: Boolean(payment.is_simulated)
+    });
+    const isFullRefund = alreadyRefunded + refundAmount >= payment.amount_centavos;
+    const nextPayStatus = isFullRefund ? "Refunded" : "Partially Refunded";
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO refunds (payment_id, order_id, refund_ref, amount_centavos, reason, status, processed_by, is_simulated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        payment.id,
+        payment.order_id,
+        gatewayRefund.refundRef,
+        refundAmount,
+        reason,
+        gatewayRefund.status,
+        req.authUser.id,
+        gatewayRefund.isSimulated ? 1 : 0
+      );
+      db.prepare("UPDATE payments SET status = ?, updated_at = datetime('now') WHERE id = ?").run(
+        nextPayStatus,
+        payment.id
+      );
+      db.prepare(
+        `UPDATE orders SET payment_status = ?, order_status = CASE WHEN ? = 'Refunded' THEN 'Refunded' ELSE order_status END,
+         updated_at = datetime('now') WHERE id = ?`
+      ).run(nextPayStatus, nextPayStatus, payment.order_id);
+      if (payment.user_id) {
+        db.prepare(
+          `INSERT INTO notifications (user_id, target_audience, title, message, type, link_url)
+           VALUES (?, 'customer', 'Refund Processed', ?, 'info', ?)`
+        ).run(
+          payment.user_id,
+          `A refund of \u20B1${(refundAmount / 100).toLocaleString("en-PH", { minimumFractionDigits: 2 })} for order ${payment.order_number} has been issued (${gatewayRefund.refundRef}).`,
+          `/track/${payment.order_number}`
+        );
+      }
+    })();
+    logAudit(req, "PROCESS_REFUND", "payments", String(pid), {
+      refundRef: gatewayRefund.refundRef,
+      refundAmount,
+      reason
+    });
+    emitLiveSync(["payments", "orders"], { source: "admin" });
+    res.json({ message: "Refund processed.", refundRef: gatewayRefund.refundRef, status: nextPayStatus });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "Refund processing failed." });
+  }
+});
+adminRouter.get("/customers", requirePermission("customers.manage"), (_req, res) => {
+  const customers = db.prepare(
+    `SELECT u.id, u.email, u.full_name, u.phone, u.email_verified, u.status, u.created_at,
+              COUNT(DISTINCT o.id) as order_count,
+              COALESCE(SUM(CASE WHEN o.payment_status = 'Paid' THEN o.total_centavos ELSE 0 END), 0) as total_spent_centavos
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id AND ur.role = 'Customer'
+       LEFT JOIN orders o ON o.user_id = u.id
+       GROUP BY u.id
+       ORDER BY u.created_at DESC`
+  ).all();
+  res.json(customers);
+});
+adminRouter.get("/customers/:id/history", requirePermission("customers.manage"), (req, res) => {
+  const uid = Number(req.params.id);
+  const customer = db.prepare("SELECT id, email, full_name, phone, email_verified, status, created_at FROM users WHERE id = ?").get(uid);
+  const orders = db.prepare("SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC").all(uid);
+  const payments = db.prepare(
+    `SELECT p.*, o.order_number FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE o.user_id = ? ORDER BY p.created_at DESC`
+  ).all(uid);
+  res.json({ customer, orders, payments });
+});
+adminRouter.put("/customers/:id/status", requirePermission("customers.manage"), (req, res) => {
+  const uid = Number(req.params.id);
+  const status = req.body?.status === "suspended" ? "suspended" : "active";
+  db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, uid);
+  logAudit(req, "UPDATE_CUSTOMER_STATUS", "users", String(uid), { status });
+  res.json({ message: `Customer account marked ${status}.` });
+});
+adminRouter.get("/promotions", requirePermission("promotions.manage"), (_req, res) => {
+  const promotions = db.prepare("SELECT * FROM promotions ORDER BY id DESC").all();
+  const coupons = db.prepare("SELECT * FROM coupons ORDER BY id DESC").all();
+  res.json({ promotions, coupons });
+});
+adminRouter.post("/promotions", requirePermission("promotions.manage"), (req, res) => {
+  const title = sanitizeText(req.body?.title, 120);
+  const subtitle = sanitizeText(req.body?.subtitle, 240);
+  const badgeText = sanitizeText(req.body?.badgeText, 40) || "Offer";
+  const discountPercent = Math.max(0, Math.min(90, Number(req.body?.discountPercent) || 0));
+  const couponCode = sanitizeText(req.body?.couponCode, 40).toUpperCase() || null;
+  const endsAt = sanitizeText(req.body?.endsAt, 40) || "2027-12-31T23:59:59Z";
+  if (!title) return res.status(400).json({ error: "Promotion title required." });
+  const info = db.prepare(
+    `INSERT INTO promotions (title, subtitle, badge_text, discount_percent, coupon_code, starts_at, ends_at, is_active)
+       VALUES (?, ?, ?, ?, ?, datetime('now'), ?, 1)`
+  ).run(title, subtitle, badgeText, discountPercent, couponCode, endsAt);
+  logAudit(req, "CREATE_PROMOTION", "promotions", String(info.lastInsertRowid), { title });
+  res.status(201).json({ id: Number(info.lastInsertRowid) });
+});
+adminRouter.put("/promotions/:id/toggle", requirePermission("promotions.manage"), (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare("UPDATE promotions SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?").run(id);
+  logAudit(req, "TOGGLE_PROMOTION", "promotions", String(id));
+  res.json({ ok: true });
+});
+adminRouter.delete("/promotions/:id", requirePermission("promotions.manage"), (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare("DELETE FROM promotions WHERE id = ?").run(id);
+  logAudit(req, "DELETE_PROMOTION", "promotions", String(id));
+  res.json({ ok: true });
+});
+adminRouter.post("/coupons", requirePermission("promotions.manage"), (req, res) => {
+  const code = sanitizeText(req.body?.code, 40).toUpperCase();
+  const discountType = req.body?.discountType === "percentage" ? "percentage" : "fixed";
+  const rawVal = Number(req.body?.discountValue) || 0;
+  const discountValue = discountType === "fixed" ? Math.round(rawVal * 100) : Math.min(90, Math.round(rawVal));
+  const minOrderCentavos = Math.round((Number(req.body?.minOrderPeso) || 0) * 100);
+  const maxUses = Math.max(1, Number(req.body?.maxUses) || 100);
+  const expiresAt = sanitizeText(req.body?.expiresAt, 40) || "2027-12-31T23:59:59Z";
+  if (!code || discountValue <= 0) {
+    return res.status(400).json({ error: "Valid code and discount value required." });
+  }
+  try {
+    const info = db.prepare(
+      `INSERT INTO coupons (code, discount_type, discount_value, min_order_centavos, max_uses, expires_at, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+    ).run(code, discountType, discountValue, minOrderCentavos, maxUses, expiresAt);
+    logAudit(req, "CREATE_COUPON", "coupons", String(info.lastInsertRowid), { code });
+    res.status(201).json({ id: Number(info.lastInsertRowid) });
+  } catch {
+    res.status(409).json({ error: "Coupon code already exists." });
+  }
+});
+adminRouter.put("/coupons/:id/toggle", requirePermission("promotions.manage"), (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare("UPDATE coupons SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?").run(id);
+  logAudit(req, "TOGGLE_COUPON", "coupons", String(id));
+  res.json({ ok: true });
+});
+adminRouter.delete("/coupons/:id", requirePermission("promotions.manage"), (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare("DELETE FROM coupons WHERE id = ?").run(id);
+  logAudit(req, "DELETE_COUPON", "coupons", String(id));
+  res.json({ ok: true });
+});
+adminRouter.get("/reports", requirePermission("reports.export"), (req, res) => {
+  const type = sanitizeText(req.query.type, 40) || "daily";
+  let rows = [];
+  if (type === "daily" || type === "weekly" || type === "monthly" || type === "annual") {
+    const fmt = type === "daily" ? "%Y-%m-%d" : type === "weekly" ? "%Y-W%W" : type === "monthly" ? "%Y-%m" : "%Y";
+    rows = db.prepare(
+      `SELECT strftime('${fmt}', created_at) as Period,
+                COUNT(*) as Orders,
+                SUM(CASE WHEN payment_status = 'Paid' THEN 1 ELSE 0 END) as Paid_Orders,
+                ROUND(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END) / 100.0, 2) as Revenue_PHP
+         FROM orders GROUP BY strftime('${fmt}', created_at) ORDER BY Period DESC`
+    ).all();
+  } else if (type === "product_sales") {
+    rows = db.prepare(
+      `SELECT oi.sku as SKU, oi.product_name as Product, SUM(oi.quantity) as Units_Sold,
+                ROUND(SUM(oi.line_total_centavos) / 100.0, 2) as Revenue_PHP
+         FROM order_items oi JOIN orders o ON o.id = oi.order_id
+         WHERE o.payment_status = 'Paid'
+         GROUP BY oi.product_id ORDER BY Units_Sold DESC`
+    ).all();
+  } else if (type === "inventory") {
+    rows = db.prepare(
+      `SELECT p.sku as SKU, p.name as Product, c.name as Category, i.stock_qty as Stock,
+                i.low_stock_threshold as Alert_Threshold, p.status as Status
+         FROM inventory i JOIN products p ON p.id = i.product_id JOIN categories c ON c.id = p.category_id
+         ORDER BY i.stock_qty ASC`
+    ).all();
+  } else if (type === "customer_purchases") {
+    rows = db.prepare(
+      `SELECT customer_name as Customer, customer_email as Email, COUNT(*) as Orders,
+                ROUND(SUM(CASE WHEN payment_status = 'Paid' THEN total_centavos ELSE 0 END) / 100.0, 2) as Total_Spent_PHP
+         FROM orders GROUP BY customer_email ORDER BY Total_Spent_PHP DESC`
+    ).all();
+  } else if (type === "payments") {
+    rows = db.prepare(
+      `SELECT p.transaction_ref as Transaction_Ref, o.order_number as Order_No, o.customer_name as Customer,
+                p.payment_method as Method, ROUND(p.amount_centavos / 100.0, 2) as Amount_PHP,
+                p.status as Status, CASE WHEN p.is_simulated = 1 THEN 'Simulated' ELSE 'Live' END as Mode, p.created_at as Date
+         FROM payments p JOIN orders o ON o.id = p.order_id ORDER BY p.created_at DESC`
+    ).all();
+  } else if (type === "orders") {
+    rows = db.prepare(
+      `SELECT order_number as Order_No, customer_name as Customer, ROUND(total_centavos / 100.0, 2) as Total_PHP,
+                payment_status as Payment_Status, order_status as Order_Status, created_at as Date
+         FROM orders ORDER BY created_at DESC`
+    ).all();
+  } else if (type === "refunds") {
+    rows = db.prepare(
+      `SELECT r.refund_ref as Refund_Ref, o.order_number as Order_No,
+                ROUND(r.amount_centavos / 100.0, 2) as Amount_PHP, r.reason as Reason, r.status as Status, r.created_at as Date
+         FROM refunds r JOIN orders o ON o.id = r.order_id ORDER BY r.created_at DESC`
+    ).all();
+  }
+  res.json({ type, rows });
+});
+var ALLOWED_STAFF_ROLES = ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"];
+adminRouter.get("/staff", requirePermission("staff.manage"), (_req, res) => {
+  const staff = db.prepare(
+    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE ur.role IN ('Super Admin', 'Admin')
+       ORDER BY u.id ASC
+       LIMIT 1`
+  ).all();
+  const staffMembers = db.prepare(
+    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+       ORDER BY u.id DESC`
+  ).all();
+  const permissionsMatrix = db.prepare(
+    `SELECT role, permission, description
+       FROM role_permissions
+       WHERE role IN ('Super Admin', 'Staff')
+       ORDER BY role, permission`
+  ).all();
+  res.json({ staff, staffMembers, permissionsMatrix, singleAdminOnly: true });
+});
+adminRouter.post("/staff-members", requirePermission("staff.manage"), (req, res) => {
+  const fullName = sanitizeText(req.body?.fullName, 120);
+  const username = sanitizeText(req.body?.username, 40).toLowerCase().replace(/^@+/, "");
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const requestedRole = String(req.body?.role || "Staff");
+  const role = ALLOWED_STAFF_ROLES.includes(requestedRole) ? requestedRole : "Staff";
+  if (!fullName || fullName.length < 2) {
+    return res.status(400).json({ error: "Staff full name is required." });
+  }
+  if (!/^[a-z0-9._-]{3,30}$/.test(username)) {
+    return res.status(400).json({
+      error: "Staff username must be 3\u201330 characters (letters, numbers, dots, hyphens, or underscores)."
+    });
+  }
+  if (!email || !email.includes("@")) {
+    return res.status(400).json({ error: "Valid staff Gmail or email address is required." });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Staff password must be at least 8 characters." });
+  }
+  const emailConflict = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
+  if (emailConflict) {
+    return res.status(409).json({ error: "That email is already registered." });
+  }
+  const usernameConflict = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(username);
+  if (usernameConflict) {
+    return res.status(409).json({ error: "That username is already taken." });
+  }
+  const staffId = db.transaction(() => {
+    const info = db.prepare(
+      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
+    ).run(email, username, hashPassword(password), fullName);
+    const uid = Number(info.lastInsertRowid);
+    db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, ?, ?)").run(
+      uid,
+      role,
+      req.authUser.id
+    );
+    return uid;
+  })();
+  logAudit(req, "CREATE_STAFF_ACCOUNT", "users", String(staffId), { username, email, role });
+  res.status(201).json({ id: staffId, message: `Staff account @${username} created.` });
+});
+adminRouter.put("/staff-members/:id", requirePermission("staff.manage"), (req, res) => {
+  const sid = Number(req.params.id);
+  const existing = db.prepare(
+    `SELECT u.id, u.email, u.username, ur.role
+       FROM users u JOIN user_roles ur ON ur.user_id = u.id
+       WHERE u.id = ? AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+  ).get(sid);
+  if (!existing) {
+    return res.status(404).json({ error: "Staff account not found (Admin account cannot be altered here)." });
+  }
+  const nextRole = req.body?.role ? String(req.body.role) : existing.role;
+  if (!ALLOWED_STAFF_ROLES.includes(nextRole)) {
+    return res.status(400).json({ error: "Invalid staff role." });
+  }
+  const nextStatus = req.body?.status === "suspended" ? "suspended" : req.body?.status === "active" ? "active" : void 0;
+  const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  if (newPassword && newPassword.length < 8) {
+    return res.status(400).json({ error: "New staff password must be at least 8 characters." });
+  }
+  db.transaction(() => {
+    if (nextStatus) {
+      db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(nextStatus, sid);
+    }
+    if (newPassword) {
+      db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(
+        hashPassword(newPassword),
+        sid
+      );
+    }
+    if (nextRole !== existing.role) {
+      db.prepare("UPDATE user_roles SET role = ?, assigned_by = ? WHERE user_id = ?").run(
+        nextRole,
+        req.authUser.id,
+        sid
+      );
+    }
+  })();
+  logAudit(req, "UPDATE_STAFF_ACCOUNT", "users", String(sid), {
+    username: existing.username,
+    role: nextRole,
+    status: nextStatus,
+    passwordReset: Boolean(newPassword)
+  });
+  res.json({ message: "Staff account updated." });
+});
+adminRouter.delete("/staff-members/:id", requirePermission("staff.manage"), (req, res) => {
+  const sid = Number(req.params.id);
+  const existing = db.prepare(
+    `SELECT u.id, u.username, ur.role
+       FROM users u JOIN user_roles ur ON ur.user_id = u.id
+       WHERE u.id = ? AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+  ).get(sid);
+  if (!existing) {
+    return res.status(404).json({ error: "Staff account not found." });
+  }
+  db.prepare("DELETE FROM users WHERE id = ?").run(sid);
+  logAudit(req, "DELETE_STAFF_ACCOUNT", "users", String(sid), {
+    username: existing.username,
+    role: existing.role
+  });
+  res.json({ message: "Staff account removed." });
+});
+adminRouter.post("/staff-members/delete", requirePermission("staff.manage"), (req, res) => {
+  const deleteAll = Boolean(req.body?.deleteAll);
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = Array.from(
+    new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  );
+  if (!deleteAll && ids.length === 0) {
+    return res.status(400).json({ error: "Select at least one staff account to delete." });
+  }
+  const targetRows = deleteAll ? db.prepare(
+    `SELECT u.id, u.username, ur.role
+           FROM users u JOIN user_roles ur ON ur.user_id = u.id
+           WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+  ).all() : db.prepare(
+    `SELECT u.id, u.username, ur.role
+           FROM users u JOIN user_roles ur ON ur.user_id = u.id
+           WHERE u.id IN (${ids.map(() => "?").join(",")})
+             AND ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+  ).all(...ids);
+  if (targetRows.length === 0) {
+    return res.status(404).json({ error: "No matching staff accounts found." });
+  }
+  db.transaction(() => {
+    const delStmt = db.prepare("DELETE FROM users WHERE id = ?");
+    for (const row of targetRows) {
+      delStmt.run(row.id);
+    }
+  })();
+  logAudit(req, "BULK_DELETE_STAFF_ACCOUNTS", "users", targetRows.map((r) => r.id).join(","), {
+    count: targetRows.length,
+    usernames: targetRows.map((r) => r.username)
+  });
+  res.json({
+    deletedCount: targetRows.length,
+    message: targetRows.length === 1 ? "Staff account removed." : `Removed ${targetRows.length} staff accounts.`
+  });
+});
+adminRouter.delete("/account", requirePermission("settings.manage"), (req, res) => {
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const confirmText = sanitizeText(req.body?.confirmText, 20).toUpperCase();
+  if (confirmText !== "DELETE") {
+    return res.status(400).json({ error: "Type DELETE to confirm removing your Admin account." });
+  }
+  if (!password) {
+    return res.status(400).json({ error: "Current Admin password is required." });
+  }
+  const adminRow = db.prepare(
+    `SELECT u.id, u.email, u.username, u.password_hash, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE u.id = ? AND ur.role IN ('Super Admin', 'Admin')
+       LIMIT 1`
+  ).get(req.authUser.id);
+  if (!adminRow) {
+    return res.status(404).json({ error: "Admin account record not found." });
+  }
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+  const passwordValid = verifyPassword(password, adminRow.password_hash) || Boolean(envPasscode && password === envPasscode);
+  if (!passwordValid) {
+    return res.status(401).json({ error: "Incorrect Admin password." });
+  }
+  db.transaction(() => {
+    logAudit(req, "DELETE_ADMIN_SELF_ACCOUNT", "users", String(adminRow.id), {
+      email: adminRow.email,
+      username: adminRow.username,
+      role: adminRow.role
+    });
+    db.prepare("DELETE FROM users WHERE id = ?").run(adminRow.id);
+  })();
+  res.json({
+    ok: true,
+    message: "Admin account deleted. You can create a new Super Admin account on /admin/login."
+  });
+});
+adminRouter.post("/staff", requirePermission("staff.manage"), (_req, res) => {
+  return res.status(403).json({
+    error: "Single-admin policy is active: only 1 Admin account is permitted. Use /staff-members to create Staff accounts."
+  });
+});
+adminRouter.put("/staff/:id/role", requirePermission("staff.manage"), (_req, res) => {
+  return res.status(403).json({
+    error: "Single-admin policy is active: only 1 Admin account is permitted."
+  });
+});
+adminRouter.get("/settings", requirePermission("settings.manage"), (_req, res) => {
+  const rows = db.prepare("SELECT setting_key, setting_value FROM store_settings WHERE setting_key != 'vapid_private_key'").all();
+  const settings = {};
+  for (const r of rows) settings[r.setting_key] = r.setting_value;
+  settings.paymongo_secret_configured = isPayMongoConfigured() ? "1" : "0";
+  const auditLogs = db.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 100").all();
+  const inquiries = db.prepare("SELECT * FROM support_inquiries ORDER BY created_at DESC LIMIT 60").all();
+  const staffMembers = db.prepare(
+    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+       ORDER BY u.id DESC`
+  ).all();
+  const pushStats = getPushStats();
+  res.json({ settings, auditLogs, inquiries, staffMembers, pushStats });
+});
+adminRouter.put("/settings", requirePermission("settings.manage"), (req, res) => {
+  const allowedKeys = [
+    "store_name",
+    "store_tagline",
+    "store_email",
+    "store_phone",
+    "store_address",
+    "facebook_url",
+    "messenger_url",
+    "shipping_mode",
+    "shipping_base_fee_centavos",
+    "shipping_flat_fee_centavos",
+    "free_shipping_threshold_centavos",
+    "tax_rate_percent",
+    "paymongo_mode",
+    "notify_email_enabled",
+    "gcash_enabled",
+    "gcash_mode",
+    "gcash_account_name",
+    "gcash_account_number",
+    "gcash_qr_url",
+    "gcash_instructions",
+    "bpi_enabled",
+    "bpi_account_name",
+    "bpi_account_number",
+    "bpi_qr_url",
+    "bpi_instructions",
+    "cod_enabled",
+    "cash_payment_enabled"
+  ];
+  const payload = req.body || {};
+  if (payload.shipping_mode !== void 0) {
+    payload.shipping_mode = payload.shipping_mode === "flat" ? "flat" : payload.shipping_mode === "distance" ? "distance" : "free";
+  }
+  if (payload.gcash_mode !== void 0) {
+    payload.gcash_mode = payload.gcash_mode === "paymongo" ? "paymongo" : "direct_qr";
+  }
+  for (const boolKey of ["gcash_enabled", "bpi_enabled", "cod_enabled", "cash_payment_enabled"]) {
+    if (payload[boolKey] !== void 0) {
+      payload[boolKey] = payload[boolKey] === "0" || payload[boolKey] === false || payload[boolKey] === 0 ? "0" : "1";
+    }
+  }
+  for (const urlField of ["facebook_url", "messenger_url"]) {
+    if (payload[urlField] && !isValidHttpUrl(String(payload[urlField]))) {
+      return res.status(400).json({ error: `Invalid URL format for ${urlField}.` });
+    }
+  }
+  for (const qrField of ["gcash_qr_url", "bpi_qr_url"]) {
+    if (payload[qrField] !== void 0 && String(payload[qrField]).trim() !== "") {
+      const checked = resolveSafeImageUrl(payload[qrField], "__INVALID__");
+      if (checked === "__INVALID__") {
+        return res.status(400).json({ error: `Invalid QR code image path or URL for ${qrField}.` });
+      }
+      payload[qrField] = checked;
+    }
+  }
+  for (const numField of ["shipping_base_fee_centavos", "shipping_flat_fee_centavos", "free_shipping_threshold_centavos"]) {
+    if (payload[numField] !== void 0) {
+      const num = Number(payload[numField]);
+      if (!Number.isFinite(num) || num < 0) {
+        return res.status(400).json({ error: `Invalid non-negative value for ${numField}.` });
+      }
+      payload[numField] = String(Math.round(num));
+    }
+  }
+  const stmt = db.prepare(
+    `INSERT INTO store_settings (setting_key, setting_value, updated_by, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(setting_key) DO UPDATE SET
+       setting_value = excluded.setting_value,
+       updated_by = excluded.updated_by,
+       updated_at = datetime('now')`
+  );
+  db.transaction(() => {
+    for (const k of allowedKeys) {
+      if (payload[k] !== void 0) {
+        stmt.run(k, sanitizeText(String(payload[k]), 500), req.authUser.id);
+      }
+    }
+  })();
+  logAudit(req, "UPDATE_STORE_SETTINGS", "store_settings", "global");
+  emitLiveSync(["settings", "payments"], { source: "admin" });
+  res.json({ message: "Store settings saved." });
+});
+adminRouter.put("/inquiries/:id", requirePermission("settings.manage"), (req, res) => {
+  const id = Number(req.params.id);
+  const status = ["Open", "In Progress", "Resolved"].includes(req.body?.status) ? req.body.status : "Resolved";
+  db.prepare("UPDATE support_inquiries SET status = ? WHERE id = ?").run(status, id);
+  logAudit(req, "UPDATE_INQUIRY_STATUS", "support_inquiries", String(id), { status });
+  emitLiveSync(["inquiries"], { source: "admin" });
+  res.json({ ok: true });
+});
+adminRouter.post("/push/broadcast", requirePermission("settings.manage"), async (req, res) => {
+  const title = sanitizeText(req.body?.title, 100);
+  const message = sanitizeText(req.body?.message, 260);
+  const urlInput = sanitizeText(req.body?.url, 200);
+  const rawTarget = req.body?.target;
+  if (!title || !message) {
+    return res.status(400).json({ error: "Notification title and message are required." });
+  }
+  const targetUrl = urlInput && urlInput.startsWith("/") ? urlInput : "/";
+  let audiences = ["customer"];
+  if (rawTarget === "staff") {
+    audiences = ["staff"];
+  } else if (rawTarget === "all") {
+    audiences = ["customer", "staff", "admin"];
+  }
+  const outcome = await sendPushNotification({
+    audience: audiences,
+    title,
+    body: message,
+    url: targetUrl,
+    tag: "dtb-broadcast"
+  });
+  logAudit(req, "BROADCAST_PUSH_NOTIFICATION", "push_subscriptions", audiences.join(","), {
+    title,
+    sent: outcome.sent,
+    failed: outcome.failed
+  });
+  res.json({
+    ok: true,
+    ...outcome,
+    pushStats: getPushStats(),
+    message: outcome.sent > 0 ? `Push notification delivered to ${outcome.sent} subscribed device(s).` : "No matching active push subscribers yet."
+  });
+});
+
+// src/server/routes-staff.ts
+import { Router as Router4 } from "express";
+var staffRouter = Router4();
+var STAFF_ROLES = ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"];
+function requireStaffRole(allowedRoles = STAFF_ROLES) {
+  return (req, res, next) => {
+    if (!req.authUser) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (!STAFF_ROLES.includes(req.authUser.role) || !allowedRoles.includes(req.authUser.role)) {
+      return res.status(403).json({
+        error: "Staff authorization required."
+      });
+    }
+    next();
+  };
+}
+function logStaffAudit(req, action, entityType, entityId, details = {}) {
+  db.prepare(
+    `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    req.authUser.id,
+    req.authUser.email,
+    req.authUser.role,
+    action,
+    entityType,
+    entityId,
+    JSON.stringify(details),
+    req.ip || ""
+  );
+}
+staffRouter.use(requireAuth);
+staffRouter.use(requireStaffRole());
+staffRouter.get("/overview", (_req, res) => {
+  const pendingOrders = db.prepare(
+    "SELECT COUNT(*) as c FROM orders WHERE order_status IN ('Pending Payment', 'Paid', 'Processing', 'Preparing Order')"
+  ).get().c;
+  const readyForPickupOrders = db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Ready for Pickup'").get().c;
+  const inTransitOrders = db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status IN ('Shipped', 'Out for Delivery')").get().c;
+  const lowStockCount = db.prepare("SELECT COUNT(*) as c FROM inventory WHERE stock_qty <= low_stock_threshold").get().c;
+  const pendingPayments = db.prepare("SELECT COUNT(*) as c FROM payments WHERE status = 'Pending'").get().c;
+  const openInquiries = db.prepare("SELECT COUNT(*) as c FROM support_inquiries WHERE status IN ('Open', 'In Progress')").get().c;
+  const activeOrders = db.prepare(
+    `SELECT o.id, o.order_number, o.customer_name, o.payment_status, o.order_status, o.created_at, s.shipping_method
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       WHERE o.order_status NOT IN ('Delivered', 'Cancelled', 'Refunded')
+       ORDER BY o.created_at DESC, o.id DESC
+       LIMIT 10`
+  ).all();
+  const lowStockAlerts = db.prepare(
+    `SELECT p.id, p.sku, p.name, i.stock_qty, i.low_stock_threshold, p.status
+       FROM inventory i JOIN products p ON p.id = i.product_id
+       WHERE i.stock_qty <= i.low_stock_threshold
+       ORDER BY i.stock_qty ASC
+       LIMIT 10`
+  ).all();
+  res.json({
+    queue: {
+      pendingOrders,
+      readyForPickupOrders,
+      inTransitOrders,
+      lowStockCount,
+      pendingPayments,
+      openInquiries
+    },
+    activeOrders,
+    lowStockAlerts
+  });
+});
+staffRouter.get("/orders", (_req, res) => {
+  const orders = db.prepare(
+    `SELECT o.id, o.order_number, o.customer_name, o.customer_email, o.customer_phone,
+              o.shipping_address, o.city, o.province, o.postal_code, o.order_notes,
+              o.subtotal_centavos, o.discount_centavos, o.shipping_fee_centavos, o.total_centavos,
+              o.payment_status, o.order_status, o.is_simulated, o.created_at,
+              s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+              s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+              s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at,
+              p.payment_method, p.transaction_ref
+       FROM orders o
+       LEFT JOIN shipping s ON s.order_id = o.id
+       LEFT JOIN payments p ON p.order_id = o.id
+       ORDER BY o.created_at DESC, o.id DESC`
+  ).all();
+  const items = db.prepare("SELECT * FROM order_items").all();
+  const enriched = orders.map((o) => ({
+    ...o,
+    items: items.filter((i) => i.order_id === Number(o.id))
+  }));
+  res.json(enriched);
+});
+var STAFF_FULFILLMENT_STATUSES = [
+  "Processing",
+  "Preparing Order",
+  "Ready for Pickup",
+  "Shipped",
+  "Out for Delivery",
+  "Delivered"
+];
+staffRouter.put("/orders/:id/status", (req, res) => {
+  const oid = Number(req.params.id);
+  const nextStatus = req.body?.orderStatus;
+  if (!STAFF_FULFILLMENT_STATUSES.includes(nextStatus)) {
+    return res.status(403).json({
+      error: "Staff can only update fulfillment stages (Processing through Delivered). Cancellations and refunds require Store Admin."
+    });
+  }
+  const order = db.prepare("SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?").get(oid);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  if (order.order_status === "Cancelled" || order.order_status === "Refunded") {
+    return res.status(400).json({ error: `Order is already ${order.order_status} and locked.` });
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  db.transaction(() => {
+    db.prepare("UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?").run(nextStatus, now, oid);
+    if (nextStatus === "Shipped") {
+      db.prepare("UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?").run(
+        now,
+        now,
+        oid
+      );
+    } else if (nextStatus === "Delivered") {
+      db.prepare("UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?").run(
+        now,
+        now,
+        oid
+      );
+    }
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'Staff Updated Order', ?, 'info', '/admin?tab=orders')`
+    ).run(`${req.authUser.fullName} (${req.authUser.role}) set ${order.order_number} to ${nextStatus}.`);
+  })();
+  void sendPushNotification({
+    audience: "admin",
+    title: "Staff Updated Order",
+    body: `${req.authUser.fullName} (${req.authUser.role}) set ${order.order_number} to ${nextStatus}.`,
+    url: "/admin?tab=orders",
+    tag: `dtb-staff-order-${order.order_number}`
+  });
+  void sendPushNotification({
+    audience: "customer",
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Order ${nextStatus}`,
+    body: `Order ${order.order_number} status updated to ${nextStatus}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-order-${order.order_number}`
+  });
+  logStaffAudit(req, "STAFF_UPDATE_ORDER_STATUS", "orders", String(oid), {
+    orderNumber: order.order_number,
+    from: order.order_status,
+    to: nextStatus
+  });
+  emitLiveSync(["orders"], { source: "staff", orderId: oid });
+  res.json({ message: `Order ${order.order_number} updated to ${nextStatus}.` });
+});
+staffRouter.put("/orders/:id/shipping", (req, res) => {
+  const oid = Number(req.params.id);
+  const carrier = sanitizeText(req.body?.carrier, 80);
+  const trackingNumber = sanitizeText(req.body?.trackingNumber, 120);
+  const estimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 80);
+  const order = db.prepare("SELECT id, order_number, user_id FROM orders WHERE id = ?").get(oid);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  db.prepare(
+    `INSERT INTO shipping (order_id, carrier, tracking_number, estimated_delivery, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(order_id) DO UPDATE SET
+       carrier = excluded.carrier,
+       tracking_number = excluded.tracking_number,
+       estimated_delivery = excluded.estimated_delivery,
+       updated_at = datetime('now')`
+  ).run(oid, carrier, trackingNumber, estimatedDelivery);
+  void sendPushNotification({
+    audience: "customer",
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Shipping Update (${order.order_number})`,
+    body: trackingNumber ? `Courier: ${carrier || "Assigned"} \xB7 Tracking #${trackingNumber}` : `Delivery tracking details updated for order ${order.order_number}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-ship-${order.order_number}`
+  });
+  logStaffAudit(req, "STAFF_UPDATE_SHIPPING", "shipping", String(oid), {
+    orderNumber: order.order_number,
+    carrier,
+    trackingNumber
+  });
+  emitLiveSync(["orders"], { source: "staff", orderId: oid });
+  res.json({ message: "Courier tracking details updated." });
+});
+function parseValidCoord(latRaw, lngRaw) {
+  if (latRaw === void 0 || latRaw === null || latRaw === "" || lngRaw === void 0 || lngRaw === null || lngRaw === "") {
+    return null;
+  }
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+staffRouter.put("/orders/:id/location", (req, res) => {
+  const oid = Number(req.params.id);
+  const order = db.prepare("SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?").get(oid);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  const riderCoords = parseValidCoord(req.body?.riderLat, req.body?.riderLng);
+  const customerCoords = parseValidCoord(req.body?.customerLat, req.body?.customerLng);
+  const riderHeading = req.body?.riderHeading !== void 0 && req.body?.riderHeading !== null && Number.isFinite(Number(req.body.riderHeading)) ? Number(req.body.riderHeading) : null;
+  const riderName = sanitizeText(req.body?.riderName, 100);
+  const riderPhone = sanitizeText(req.body?.riderPhone, 40);
+  const riderStatus = sanitizeText(req.body?.riderStatus, 80);
+  const requestedOrderStatus = req.body?.orderStatus;
+  if (!riderCoords && !customerCoords && !riderStatus && !riderName) {
+    return res.status(400).json({ error: "Provide valid rider GPS coordinates or delivery status." });
+  }
+  const existingShip = db.prepare("SELECT * FROM shipping WHERE order_id = ?").get(oid);
+  const nextRiderLat = riderCoords ? riderCoords.lat : existingShip?.rider_lat ?? null;
+  const nextRiderLng = riderCoords ? riderCoords.lng : existingShip?.rider_lng ?? null;
+  const nextCustomerLat = customerCoords ? customerCoords.lat : existingShip?.customer_lat ?? null;
+  const nextCustomerLng = customerCoords ? customerCoords.lng : existingShip?.customer_lng ?? null;
+  const nextRiderName = riderName || String(existingShip?.rider_name || req.authUser.fullName);
+  const nextRiderPhone = riderPhone || String(existingShip?.rider_phone || "");
+  const nextRiderStatus = riderStatus || String(existingShip?.rider_status || "On the way");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO shipping (
+         order_id, customer_lat, customer_lng, rider_lat, rider_lng, rider_heading,
+         rider_name, rider_phone, rider_status, rider_updated_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(order_id) DO UPDATE SET
+         customer_lat = excluded.customer_lat,
+         customer_lng = excluded.customer_lng,
+         rider_lat = excluded.rider_lat,
+         rider_lng = excluded.rider_lng,
+         rider_heading = COALESCE(excluded.rider_heading, shipping.rider_heading),
+         rider_name = excluded.rider_name,
+         rider_phone = excluded.rider_phone,
+         rider_status = excluded.rider_status,
+         rider_updated_at = excluded.rider_updated_at,
+         updated_at = excluded.updated_at`
+    ).run(
+      oid,
+      nextCustomerLat,
+      nextCustomerLng,
+      nextRiderLat,
+      nextRiderLng,
+      riderHeading,
+      nextRiderName,
+      nextRiderPhone,
+      nextRiderStatus,
+      now,
+      now
+    );
+    if (requestedOrderStatus && STAFF_FULFILLMENT_STATUSES.includes(requestedOrderStatus) && order.order_status !== "Cancelled" && order.order_status !== "Refunded" && order.order_status !== requestedOrderStatus) {
+      db.prepare("UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?").run(
+        requestedOrderStatus,
+        now,
+        oid
+      );
+      if (requestedOrderStatus === "Shipped") {
+        db.prepare("UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?").run(
+          now,
+          now,
+          oid
+        );
+      } else if (requestedOrderStatus === "Delivered") {
+        db.prepare("UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?").run(
+          now,
+          now,
+          oid
+        );
+      }
+    }
+  })();
+  emitLiveSync(["orders"], { source: "staff", orderId: oid });
+  res.json({
+    ok: true,
+    orderId: oid,
+    riderLat: nextRiderLat,
+    riderLng: nextRiderLng,
+    customerLat: nextCustomerLat,
+    customerLng: nextCustomerLng,
+    riderName: nextRiderName,
+    riderPhone: nextRiderPhone,
+    riderStatus: nextRiderStatus,
+    riderUpdatedAt: now
+  });
+});
+staffRouter.get("/inventory", (_req, res) => {
+  const stockList = db.prepare(
+    `SELECT p.id, p.sku, p.name, p.status, p.price_centavos, p.sale_price_centavos, p.updated_at as product_updated_at,
+              COALESCE(NULLIF((SELECT GROUP_CONCAT(c2.name, ', ') FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id), ''), c.name) as category_name,
+              b.name as brand_name,
+              i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
+       FROM inventory i
+       JOIN products p ON p.id = i.product_id
+       JOIN categories c ON c.id = p.category_id
+       JOIN brands b ON b.id = p.brand_id
+       ORDER BY i.stock_qty ASC, p.name ASC`
+  ).all();
+  const logs = db.prepare(
+    `SELECT l.*, p.name as product_name, p.sku, u.full_name as staff_name
+       FROM inventory_logs l
+       JOIN products p ON p.id = l.product_id
+       LEFT JOIN users u ON u.id = l.staff_user_id
+       ORDER BY l.created_at DESC, l.id DESC LIMIT 50`
+  ).all();
+  res.json({ stockList, logs });
+});
+staffRouter.post("/inventory/adjust", (req, res) => {
+  const productId = Number(req.body?.productId);
+  const actionType = req.body?.actionType;
+  const rawQty = Number(req.body?.quantity);
+  const qty = Number.isFinite(rawQty) ? Math.floor(rawQty) : NaN;
+  const reason = sanitizeText(req.body?.reason, 200) || (actionType === "in" ? "Stock In" : actionType === "out" ? "Stock Out" : "Direct Stock Update");
+  if (!productId || !["in", "out", "set"].includes(actionType) || !Number.isFinite(qty) || qty < 0 || (actionType === "in" || actionType === "out") && qty <= 0) {
+    return res.status(400).json({
+      error: actionType === "set" ? "Enter a valid stock count (0 or higher)." : "Select Stock In or Stock Out with a quantity greater than 0."
+    });
+  }
+  try {
+    const result = db.transaction(() => {
+      const inv = db.prepare("SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?").get(productId);
+      const prod = db.prepare("SELECT name, status FROM products WHERE id = ?").get(productId);
+      if (!inv || !prod) throw new Error("Product inventory record not found.");
+      const nextStock = actionType === "in" ? inv.stock_qty + qty : actionType === "out" ? inv.stock_qty - qty : qty;
+      if (nextStock < 0) {
+        throw new Error(`Cannot reduce stock below 0 (current stock: ${inv.stock_qty}).`);
+      }
+      db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+        nextStock,
+        productId
+      );
+      if (nextStock === 0 && prod.status === "Active") {
+        db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = datetime('now') WHERE id = ?").run(
+          productId
+        );
+      } else if (nextStock > 0 && prod.status === "Out of Stock") {
+        db.prepare("UPDATE products SET status = 'Active', updated_at = datetime('now') WHERE id = ?").run(productId);
+      }
+      db.prepare(
+        `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(productId, inv.stock_qty, nextStock, nextStock - inv.stock_qty, reason, req.authUser.id);
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', ?, ?, ?, '/admin?tab=inventory')`
+      ).run(
+        nextStock <= inv.low_stock_threshold ? "Low Stock Alert (Staff Update)" : "Staff Stock Adjustment",
+        `${req.authUser.fullName} adjusted ${prod.name}: ${inv.stock_qty} \u2192 ${nextStock} units (${reason}).`,
+        nextStock <= inv.low_stock_threshold ? "warning" : "info"
+      );
+      return {
+        previousStock: inv.stock_qty,
+        newStock: nextStock,
+        productName: prod.name,
+        isLow: nextStock <= inv.low_stock_threshold
+      };
+    })();
+    if (result.isLow) {
+      void sendPushNotification({
+        audience: "admin",
+        title: "Low Stock Alert (Staff Update)",
+        body: `${req.authUser.fullName} adjusted ${result.productName}: ${result.previousStock} \u2192 ${result.newStock} units (${reason}).`,
+        url: "/admin?tab=inventory",
+        tag: `dtb-stock-${productId}`
+      });
+    }
+    logStaffAudit(req, "STAFF_ADJUST_INVENTORY", "inventory", String(productId), {
+      actionType,
+      qty,
+      reason,
+      previousStock: result.previousStock,
+      newStock: result.newStock
+    });
+    emitLiveSync(["inventory", "products"], { source: "staff", productId });
+    res.json({ previousStock: result.previousStock, newStock: result.newStock });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Inventory adjustment failed." });
+  }
+});
+staffRouter.get("/payments", (_req, res) => {
+  const transactions = db.prepare(
+    `SELECT p.id, p.transaction_ref, p.provider, p.checkout_session_id, p.payment_method, p.amount_centavos,
+              p.status, p.is_simulated, p.raw_metadata_json, p.created_at, o.order_number, o.customer_name, o.order_status
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       ORDER BY p.created_at DESC, p.id DESC`
+  ).all();
+  res.json({ transactions, paymongoConfigured: isPayMongoConfigured() });
+});
+staffRouter.post("/payments/:id/verify", async (req, res) => {
+  const pid = Number(req.params.id);
+  const payment = db.prepare(
+    `SELECT p.*, o.order_number
+       FROM payments p JOIN orders o ON o.id = p.order_id
+       WHERE p.id = ?`
+  ).get(pid);
+  if (!payment) return res.status(404).json({ error: "Payment record not found." });
+  if (!payment.checkout_session_id) {
+    if (payment.status === "Paid") {
+      return res.json({
+        providerStatus: "paid",
+        isSimulated: false,
+        message: "Payment is already marked as Paid."
+      });
+    }
+    try {
+      const outcome = applyVerifiedPaymentOutcome({
+        orderNumber: payment.order_number,
+        outcome: "paid",
+        rawMetadata: { verifiedByStaff: req.authUser.fullName }
+      });
+      if (!outcome.ok) {
+        return res.status(400).json({ error: outcome.message });
+      }
+      logStaffAudit(req, "STAFF_VERIFY_PAYMENT", "payments", String(pid), {
+        paymentMethod: payment.payment_method,
+        orderNumber: payment.order_number
+      });
+      db.prepare(
+        `INSERT INTO notifications (target_audience, title, message, type, link_url)
+         VALUES ('admin', 'Staff Verified Payment', ?, 'info', '/admin?tab=payments')`
+      ).run(`${req.authUser.fullName} confirmed ${payment.payment_method} payment for ${payment.order_number}.`);
+      void sendPushNotification({
+        audience: "admin",
+        title: "Staff Verified Payment",
+        body: `${req.authUser.fullName} confirmed ${payment.payment_method} payment for ${payment.order_number}.`,
+        url: "/admin?tab=payments",
+        tag: `dtb-staff-pay-${payment.order_number}`
+      });
+      emitLiveSync(["payments", "orders", "inventory", "products"], { source: "staff" });
+      return res.json({
+        providerStatus: "paid",
+        isSimulated: false,
+        message: `${payment.payment_method} payment confirmed & marked Paid.`
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Unable to verify payment."
+      });
+    }
+  }
+  try {
+    const verification = await verifyCheckoutSessionWithProvider(payment.checkout_session_id);
+    if (verification.providerStatus === "paid" && payment.status !== "Paid") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: "paid",
+        reportedAmountCentavos: verification.amountCentavos,
+        paymentIntentId: verification.paymentIntentId
+      });
+    } else if (verification.providerStatus === "failed" && payment.status === "Pending") {
+      applyVerifiedPaymentOutcome({
+        checkoutSessionId: payment.checkout_session_id,
+        orderNumber: payment.order_number,
+        outcome: "failed"
+      });
+    }
+    logStaffAudit(req, "STAFF_VERIFY_PAYMENT", "payments", String(pid), {
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated
+    });
+    db.prepare(
+      `INSERT INTO notifications (target_audience, title, message, type, link_url)
+       VALUES ('admin', 'Staff Verified Payment', ?, 'info', '/admin?tab=payments')`
+    ).run(`${req.authUser.fullName} verified ${payment.order_number} (${verification.providerStatus}).`);
+    void sendPushNotification({
+      audience: "admin",
+      title: "Staff Verified Payment",
+      body: `${req.authUser.fullName} verified ${payment.order_number} (${verification.providerStatus}).`,
+      url: "/admin?tab=payments",
+      tag: `dtb-staff-pay-${payment.order_number}`
+    });
+    emitLiveSync(["payments", "orders", "inventory", "products"], { source: "staff" });
+    res.json({
+      providerStatus: verification.providerStatus,
+      isSimulated: verification.isSimulated,
+      message: `Verified via ${verification.isSimulated ? "Sandbox Gateway" : "PayMongo API"}: ${verification.providerStatus}`
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : "PayMongo verification failed." });
+  }
+});
+staffRouter.get("/inquiries", (_req, res) => {
+  const inquiries = db.prepare("SELECT id, name, email, inquiry_type, reference_code, subject, message, status, created_at FROM support_inquiries ORDER BY created_at DESC LIMIT 60").all();
+  res.json(inquiries);
+});
+staffRouter.put("/inquiries/:id", (req, res) => {
+  const id = Number(req.params.id);
+  const status = ["Open", "In Progress", "Resolved"].includes(req.body?.status) ? req.body.status : "Resolved";
+  const info = db.prepare("UPDATE support_inquiries SET status = ? WHERE id = ?").run(status, id);
+  if (info.changes === 0) return res.status(404).json({ error: "Inquiry not found." });
+  logStaffAudit(req, "STAFF_UPDATE_INQUIRY_STATUS", "support_inquiries", String(id), { status });
+  emitLiveSync(["inquiries"], { source: "staff" });
+  res.json({ ok: true });
+});
+
+// src/server/app.ts
+var dbInitialized = false;
+function createApiApp() {
+  if (!dbInitialized) {
+    initializeDatabase();
+    dbInitialized = true;
+  }
+  const writableUploadsRoot = getUploadsRootDir();
+  const writableProductUploadsDir = path5.join(writableUploadsRoot, "products");
+  fs5.mkdirSync(writableProductUploadsDir, { recursive: true });
+  const bundledUploadsRoot = path5.join(getBundledDataDir(), "uploads");
+  const bundledProductUploadsDir = path5.join(bundledUploadsRoot, "products");
+  const app2 = express();
+  app2.set("trust proxy", 1);
+  app2.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" },
+      frameguard: false
+    })
+  );
+  app2.use("/uploads", express.static(writableUploadsRoot));
+  if (bundledUploadsRoot !== writableUploadsRoot && fs5.existsSync(bundledUploadsRoot)) {
+    app2.use("/uploads", express.static(bundledUploadsRoot));
+  }
+  app2.get("/uploads/products/:file", (req, res) => {
+    const fileName = req.params.file;
+    if (!/^[A-Za-z0-9._-]+$/.test(fileName)) {
+      return res.status(400).end();
+    }
+    const writablePath = path5.join(writableProductUploadsDir, fileName);
+    if (fs5.existsSync(writablePath)) {
+      return res.sendFile(writablePath);
+    }
+    const bundledPath = path5.join(bundledProductUploadsDir, fileName);
+    if (fs5.existsSync(bundledPath)) {
+      return res.sendFile(bundledPath);
+    }
+    const row = db.prepare("SELECT mime_type, data FROM uploaded_assets WHERE filename = ?").get(fileName);
+    if (!row) {
+      return res.status(404).end();
+    }
+    try {
+      fs5.mkdirSync(writableProductUploadsDir, { recursive: true });
+      fs5.writeFileSync(writablePath, row.data);
+    } catch {
+    }
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.type(row.mime_type).send(row.data);
+  });
+  app2.use(
+    express.json({
+      limit: "10mb",
+      verify: (req, _res, buf) => {
+        req.rawBody = buf.toString("utf8");
+      }
+    })
+  );
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1e3,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many authentication attempts. Please try again shortly." }
+  });
+  const apiLimiter = rateLimit({
+    windowMs: 60 * 1e3,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false
+  });
+  app2.get("/api/health", (_req, res) => {
+    res.json({ ok: true, runtime: IS_VERCEL ? "vercel" : "node" });
+  });
+  app2.get("/api/events", (req, res) => {
+    registerSseClient(req, res);
+  });
+  app2.use("/api/auth", authLimiter, authRouter);
+  app2.use("/api/admin", apiLimiter, adminRouter);
+  app2.use("/api/staff", apiLimiter, staffRouter);
+  app2.use("/api", apiLimiter, storeRouter);
+  return app2;
+}
+
+// src/server/vercel-entry.ts
+var app = createApiApp();
+var vercel_entry_default = app;
+export {
+  vercel_entry_default as default
+};

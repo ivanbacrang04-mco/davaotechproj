@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Banknote,
   BellRing,
   CheckCircle2,
@@ -1828,7 +1829,7 @@ export function AdminStaffModule() {
 }
 
 export function AdminSettingsModule() {
-  const { refreshSettings, notify } = useApp();
+  const { user, logoutSession, navigate, refreshSettings, notify } = useApp();
   const {
     firebaseUser,
     isBootstrapAdmin,
@@ -1844,6 +1845,16 @@ export function AdminSettingsModule() {
   const [freeThresholdPeso, setFreeThresholdPeso] = useState('0');
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
   const [inquiries, setInquiries] = useState<Record<string, unknown>[]>([]);
+  const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
+  const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
+  const [confirmDeleteStaffId, setConfirmDeleteStaffId] = useState<number | null>(null);
+  const [confirmBulkDeleteStaff, setConfirmBulkDeleteStaff] = useState(false);
+  const [deletingStaff, setDeletingStaff] = useState(false);
+  const [showAdminDeleteBox, setShowAdminDeleteBox] = useState(false);
+  const [adminDeletePassword, setAdminDeletePassword] = useState('');
+  const [showAdminDeletePw, setShowAdminDeletePw] = useState(false);
+  const [adminDeleteConfirmText, setAdminDeleteConfirmText] = useState('');
+  const [deletingAdminAccount, setDeletingAdminAccount] = useState(false);
   const [pushStats, setPushStats] = useState({ customer: 0, admin: 0, staff: 0, total: 0 });
   const [broadcast, setBroadcast] = useState({
     target: 'customer',
@@ -1859,6 +1870,7 @@ export function AdminSettingsModule() {
       settings: Record<string, string>;
       auditLogs: Record<string, unknown>[];
       inquiries: Record<string, unknown>[];
+      staffMembers?: Record<string, unknown>[];
       pushStats?: { customer: number; admin: number; staff: number; total: number };
     }>('/api/admin/settings')
       .then((res) => {
@@ -1881,6 +1893,11 @@ export function AdminSettingsModule() {
         );
         setAuditLogs(res.auditLogs);
         setInquiries(res.inquiries);
+        if (Array.isArray(res.staffMembers)) {
+          setStaffMembers(res.staffMembers);
+          const validIds = new Set(res.staffMembers.map((m) => Number(m.id)));
+          setSelectedStaffIds((prev) => prev.filter((id) => validIds.has(id)));
+        }
         if (res.pushStats) setPushStats(res.pushStats);
       })
       .catch(() => {});
@@ -1891,6 +1908,69 @@ export function AdminSettingsModule() {
   }, []);
 
   useLiveSync(['inquiries', 'settings'], load);
+
+  const allStaffSelected =
+    staffMembers.length > 0 &&
+    staffMembers.every((m) => selectedStaffIds.includes(Number(m.id)));
+
+  const handleDeleteSingleStaff = async (id: number) => {
+    if (deletingStaff) return;
+    setDeletingStaff(true);
+    try {
+      await apiFetch(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+      setConfirmDeleteStaffId(null);
+      notify('Staff account deleted.', 'success');
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete staff account.', 'error');
+    } finally {
+      setDeletingStaff(false);
+    }
+  };
+
+  const handleBulkDeleteStaff = async () => {
+    if (deletingStaff || selectedStaffIds.length === 0) return;
+    setDeletingStaff(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/admin/staff-members/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          ids: selectedStaffIds,
+          deleteAll: allStaffSelected,
+        }),
+      });
+      setSelectedStaffIds([]);
+      setConfirmBulkDeleteStaff(false);
+      notify(res.message, 'success');
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete selected staff accounts.', 'error');
+    } finally {
+      setDeletingStaff(false);
+    }
+  };
+
+  const handleDeleteAdminAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deletingAdminAccount) return;
+    setDeletingAdminAccount(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/admin/account', {
+        method: 'DELETE',
+        body: JSON.stringify({
+          password: adminDeletePassword,
+          confirmText: adminDeleteConfirmText,
+        }),
+      });
+      logoutSession();
+      notify(res.message, 'success');
+      navigate('/admin/login');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete Admin account.', 'error');
+    } finally {
+      setDeletingAdminAccount(false);
+    }
+  };
 
   const handleBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2278,6 +2358,269 @@ export function AdminSettingsModule() {
               </button>
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Account & Staff Account Deletion */}
+      <div className="bg-[#0F131C] border border-red-500/25 rounded-xl p-5 sm:p-6 space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+              Account & Staff Account Deletion
+            </h3>
+            <p className="text-xs text-slate-400 mt-1">
+              Delete individual or all Staff accounts, or permanently remove your own Store Admin account.
+            </p>
+          </div>
+        </div>
+
+        {/* Staff Account Deletion */}
+        <div className="bg-[#07090E] border border-white/10 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="w-3.5 h-3.5 text-slate-300" />
+              <span className="text-xs font-semibold text-white">
+                Staff Accounts ({staffMembers.length})
+              </span>
+            </div>
+            {staffMembers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allStaffSelected}
+                    onChange={() => {
+                      if (allStaffSelected) {
+                        setSelectedStaffIds([]);
+                        setConfirmBulkDeleteStaff(false);
+                      } else {
+                        setSelectedStaffIds(
+                          staffMembers.map((m) => Number(m.id)).filter((id) => Number.isFinite(id) && id > 0)
+                        );
+                      }
+                    }}
+                    className="rounded border-white/25 bg-[#0F131C] text-[#0088FF]"
+                  />
+                  Select All
+                </label>
+                {selectedStaffIds.length > 0 && !confirmBulkDeleteStaff && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBulkDeleteStaff(true)}
+                    className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    {allStaffSelected
+                      ? `Delete All (${selectedStaffIds.length})`
+                      : `Delete Selected (${selectedStaffIds.length})`}
+                  </button>
+                )}
+                {confirmBulkDeleteStaff && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deletingStaff}
+                      onClick={handleBulkDeleteStaff}
+                      className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                    >
+                      {deletingStaff ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBulkDeleteStaff(false)}
+                      className="px-2 py-1 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {staffMembers.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No registered staff accounts to delete.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {staffMembers.map((m) => {
+                const sid = Number(m.id);
+                const checked = selectedStaffIds.includes(sid);
+                const confirmingSingle = confirmDeleteStaffId === sid;
+                return (
+                  <div
+                    key={sid}
+                    className="border border-white/10 rounded-lg p-3 bg-[#0F131C]/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                  >
+                    <label className="flex items-start gap-2.5 cursor-pointer min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedStaffIds((prev) =>
+                            prev.includes(sid) ? prev.filter((item) => item !== sid) : [...prev, sid]
+                          )
+                        }
+                        className="mt-0.5 rounded border-white/25 bg-[#07090E] text-[#0088FF]"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-white truncate">
+                            {String(m.full_name)}
+                          </span>
+                          <span className="font-mono text-emerald-400">
+                            @{String(m.username)}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            ({String(m.role)})
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 truncate">{String(m.email)}</p>
+                      </div>
+                    </label>
+                    <div className="flex items-center gap-1.5 self-end sm:self-center shrink-0">
+                      {confirmingSingle ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={deletingStaff}
+                            onClick={() => handleDeleteSingleStaff(sid)}
+                            className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                          >
+                            {deletingStaff ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteStaffId(null)}
+                            className="px-2 py-1 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteStaffId(sid)}
+                          className="px-2.5 py-1 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-[11px] inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Delete Own Admin Account */}
+        <div className="bg-[#07090E] border border-red-500/30 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-white">
+                Delete My Store Admin Account
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Signed in as{' '}
+                <span className="text-slate-200 font-medium">{user?.fullName}</span>{' '}
+                <span className="font-mono text-[#0088FF]">
+                  @{user?.username || 'admin'}
+                </span>{' '}
+                ({user?.email}). Removing this account lets you claim a new Super Admin on /admin/login.
+              </p>
+            </div>
+            {!showAdminDeleteBox && (
+              <button
+                type="button"
+                onClick={() => setShowAdminDeleteBox(true)}
+                className="px-3.5 py-2 rounded-lg border border-red-500/45 bg-red-500/10 text-xs font-semibold text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5 self-start sm:self-center shrink-0"
+              >
+                <Trash2 className="w-3 h-3" />
+                Delete My Admin Account
+              </button>
+            )}
+          </div>
+
+          {showAdminDeleteBox && (
+            <form
+              onSubmit={handleDeleteAdminAccount}
+              className="border-t border-red-500/20 pt-3 space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 mb-1">
+                    Current Admin Password *
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showAdminDeletePw ? 'text' : 'password'}
+                      required
+                      value={adminDeletePassword}
+                      onChange={(e) => setAdminDeletePassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminDeletePw((v) => !v)}
+                      aria-label={showAdminDeletePw ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      {showAdminDeletePw ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-slate-300 mb-1">
+                    Type <span className="font-mono text-red-300">DELETE</span> to confirm *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={adminDeleteConfirmText}
+                    onChange={(e) => setAdminDeleteConfirmText(e.target.value)}
+                    placeholder="DELETE"
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono uppercase"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={
+                    deletingAdminAccount ||
+                    adminDeleteConfirmText.trim().toUpperCase() !== 'DELETE' ||
+                    !adminDeletePassword
+                  }
+                  className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-500 disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  {deletingAdminAccount
+                    ? 'Deleting Admin Account...'
+                    : 'Permanently Delete Admin Account'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdminDeleteBox(false);
+                    setAdminDeletePassword('');
+                    setAdminDeleteConfirmText('');
+                  }}
+                  className="px-3.5 py-2 rounded-lg border border-white/15 text-xs text-slate-300 hover:bg-white/5"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
 
