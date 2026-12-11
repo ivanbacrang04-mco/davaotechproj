@@ -3195,28 +3195,56 @@ storeRouter.post("/maps/reverse-geocode", async (req, res) => {
     postalCode: finalPostalCode
   });
 });
+async function geocodeViaNominatim(address) {
+  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(address)}&addressdetails=1&limit=1&countrycodes=ph&accept-language=en`;
+  const resp = await fetch(url, {
+    headers: {
+      "User-Agent": "DavaoTechBargainStore/1.0 (https://circuit-enthusiast.local)",
+      Accept: "application/json"
+    },
+    signal: AbortSignal.timeout(5e3)
+  });
+  if (!resp.ok) return null;
+  const rows = await resp.json();
+  const hit = rows?.[0];
+  if (!hit?.lat || !hit?.lon) return null;
+  const lat = Number(hit.lat);
+  const lng = Number(hit.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const addr = hit.address || {};
+  const city = addr.city || addr.town || addr.municipality || "";
+  const province = normalizePhProvince(city, addr.province || addr.state || "");
+  return {
+    formattedAddress: hit.display_name || address,
+    streetAddress: [addr.house_number, addr.road, addr.suburb || addr.neighbourhood].filter(Boolean).join(", ") || address,
+    city,
+    province,
+    postalCode: addr.postcode || "",
+    lat,
+    lng,
+    isApproximate: false
+  };
+}
 storeRouter.post("/maps/geocode", async (req, res) => {
   const address = sanitizeText(req.body?.address, 300);
   if (!address) {
     return res.status(400).json({ error: "Delivery address query is required." });
   }
   const apiKey = getMapsRestApiKey();
-  if (!apiKey) {
-    return res.status(503).json({ error: "Google Maps API key is not configured on the server." });
-  }
   try {
-    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(url);
-    const data = await response.json();
-    if (response.status === 429 || data.status === "OVER_QUERY_LIMIT" || data.status === "OVER_DAILY_LIMIT") {
-      return res.status(429).json({
-        error: data.error_message || "Google Maps Geocoding quota exceeded.",
-        quotaExceeded: true
-      });
+    if (apiKey) {
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+      const response = await fetch(url, { signal: AbortSignal.timeout(5e3) });
+      const data = await response.json();
+      if (response.status === 429 || data.status === "OVER_QUERY_LIMIT" || data.status === "OVER_DAILY_LIMIT") {
+      } else if (data.status === "OK" && data.results && data.results.length > 0) {
+        const parsed = parseGeocodeResult(data.results[0]);
+        return res.json(parsed);
+      }
     }
-    if (data.status === "OK" && data.results && data.results.length > 0) {
-      const parsed = parseGeocodeResult(data.results[0]);
-      return res.json(parsed);
+    const nom = await geocodeViaNominatim(address).catch(() => null);
+    if (nom) {
+      return res.json(nom);
     }
     const fallback = resolveFallbackLocationPoint({
       shippingAddress: address,
@@ -3224,29 +3252,105 @@ storeRouter.post("/maps/geocode", async (req, res) => {
       province: address,
       postalCode: ""
     });
-    if (!fallback.isEstimated || address.toLowerCase().includes("davao")) {
-      return res.json({
-        formattedAddress: `${fallback.label}, Philippines`,
-        streetAddress: address,
-        city: fallback.label,
-        province: "",
-        postalCode: "",
-        lat: fallback.lat,
-        lng: fallback.lng,
-        isApproximate: fallback.isEstimated
-      });
-    }
-    if (data.status && data.status !== "ZERO_RESULTS" && data.status !== "OK") {
-      return res.status(502).json({
-        error: data.error_message || `Geocoding failed (${data.status}).`
-      });
-    }
-    return res.status(404).json({ error: "No matching map coordinates found for this address." });
+    return res.json({
+      formattedAddress: `${fallback.label}, Philippines`,
+      streetAddress: address,
+      city: fallback.label,
+      province: "",
+      postalCode: "",
+      lat: fallback.lat,
+      lng: fallback.lng,
+      isApproximate: fallback.isEstimated
+    });
   } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : "Unable to geocode address."
+    const fallback = resolveFallbackLocationPoint({
+      shippingAddress: address,
+      city: address,
+      province: address,
+      postalCode: ""
+    });
+    return res.json({
+      formattedAddress: `${fallback.label}, Philippines`,
+      streetAddress: address,
+      city: fallback.label,
+      province: "",
+      postalCode: "",
+      lat: fallback.lat,
+      lng: fallback.lng,
+      isApproximate: true
     });
   }
+});
+var routeCache = /* @__PURE__ */ new Map();
+function buildSmoothRoadFallbackRoute(originLat, originLng, destLat, destLng) {
+  const toRad = (d) => d * Math.PI / 180;
+  const dLat = toRad(destLat - originLat);
+  const dLng = toRad(destLng - originLng);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(originLat)) * Math.cos(toRad(destLat)) * Math.sin(dLng / 2) ** 2;
+  const straightKm = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const roadMeters = Math.max(80, Math.round(straightKm * 1.22 * 1e3));
+  const durationMillis = Math.max(12e4, Math.round(roadMeters / 1e3 / 26 * 36e5));
+  const steps = Math.min(28, Math.max(10, Math.round(straightKm * 3)));
+  const dx = destLng - originLng;
+  const dy = destLat - originLat;
+  const curveOffset = Math.min(8e-3, Math.hypot(dx, dy) * 0.12);
+  const pathPoints = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const bell = Math.sin(Math.PI * t);
+    pathPoints.push({
+      lat: Number((originLat + dy * t + (dx >= 0 ? 1 : -1) * curveOffset * bell).toFixed(6)),
+      lng: Number((originLng + dx * t - (dy >= 0 ? 1 : -1) * curveOffset * bell).toFixed(6))
+    });
+  }
+  return {
+    distanceMeters: roadMeters,
+    durationMillis,
+    pathPoints,
+    provider: "interpolated"
+  };
+}
+storeRouter.post("/maps/route", async (req, res) => {
+  const origin = parseOptionalCoord(req.body?.originLat, req.body?.originLng);
+  const dest = parseOptionalCoord(req.body?.destLat, req.body?.destLng);
+  if (!origin || !dest) {
+    return res.status(400).json({ error: "Valid origin and destination coordinates are required." });
+  }
+  const cacheKey = `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${dest.lat.toFixed(4)},${dest.lng.toFixed(4)}`;
+  const cached = routeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.json(cached.payload);
+  }
+  try {
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${dest.lng},${dest.lat}?overview=full&geometries=geojson`;
+    const resp = await fetch(osrmUrl, {
+      headers: {
+        "User-Agent": "DavaoTechBargainStore/1.0 (https://circuit-enthusiast.local)",
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(4e3)
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const primary = data.routes?.[0];
+      const rawCoords = primary?.geometry?.coordinates || [];
+      if (data.code === "Ok" && primary && rawCoords.length >= 2) {
+        const pathPoints = rawCoords.map(([lng, lat]) => ({ lat, lng }));
+        const payload = {
+          distanceMeters: Math.max(50, Math.round(Number(primary.distance || 0))),
+          durationMillis: Math.max(6e4, Math.round(Number(primary.duration || 0) * 1e3)),
+          pathPoints,
+          provider: "osrm"
+        };
+        routeCache.set(cacheKey, { expiresAt: Date.now() + 5 * 6e4, payload });
+        return res.json(payload);
+      }
+    }
+  } catch {
+  }
+  const fallbackPayload = buildSmoothRoadFallbackRoute(origin.lat, origin.lng, dest.lat, dest.lng);
+  routeCache.set(cacheKey, { expiresAt: Date.now() + 6e4, payload: fallbackPayload });
+  return res.json(fallbackPayload);
 });
 storeRouter.post("/shipping/quote", (req, res) => {
   const fulfillmentMethod = req.body?.fulfillmentMethod === "pickup" ? "pickup" : "delivery";

@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   APIProvider,
+  APILoadingStatus,
   AdvancedMarker,
   InfoWindow,
   Map as GoogleMap,
+  useApiLoadingStatus,
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   Bike,
   Clock,
@@ -24,6 +28,11 @@ const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 const MAP_ID = 'DEMO_MAP_ID';
 
+const DARK_TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+const DARK_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors &copy; CARTO';
+const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors';
+
 export function dispatchGmpQuotaExceeded() {
   window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
 }
@@ -39,14 +48,115 @@ export function formatEtaDuration(durationMillis: number, fallbackDistanceKm: nu
   return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
 }
 
-function MapsKeyMissingFallback({ title, subtitle }: { title: string; subtitle: string }) {
-  return (
-    <div className="rounded-xl border border-amber-500/30 bg-[#0B0E14] p-5 text-center space-y-1.5">
-      <MapPin className="w-5 h-5 text-amber-400 mx-auto" />
-      <p className="text-sm font-semibold text-white">{title}</p>
-      <p className="text-xs text-slate-400">{subtitle}</p>
-    </div>
-  );
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function useGmpFallbackTrigger() {
+  const [gmpUnavailable, setGmpUnavailable] = useState(!GOOGLE_MAPS_API_KEY);
+
+  useEffect(() => {
+    const onQuotaOrAuthFailure = () => {
+      setGmpUnavailable(true);
+    };
+    window.addEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+  }, []);
+
+  return {
+    useFallbackMap: !GOOGLE_MAPS_API_KEY || gmpUnavailable,
+    markGmpUnavailable: () => setGmpUnavailable(true),
+  };
+}
+
+function GmpStatusMonitor({ onUnavailable }: { onUnavailable: () => void }) {
+  const status = useApiLoadingStatus();
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
+
+  useEffect(() => {
+    if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
+      onUnavailableRef.current();
+    }
+  }, [status]);
+
+  return null;
+}
+
+function attachDarkTilesWithFallback(map: L.Map) {
+  let switchedToOsm = false;
+  const darkLayer = L.tileLayer(DARK_TILE_URL, {
+    attribution: DARK_TILE_ATTRIBUTION,
+    subdomains: 'abcd',
+    maxZoom: 20,
+  });
+
+  darkLayer.on('tileerror', () => {
+    if (switchedToOsm) return;
+    switchedToOsm = true;
+    map.removeLayer(darkLayer);
+    L.tileLayer(OSM_TILE_URL, {
+      attribution: OSM_TILE_ATTRIBUTION,
+      maxZoom: 19,
+    }).addTo(map);
+  });
+
+  darkLayer.addTo(map);
+}
+
+function createStoreDivIcon(label = 'Store Hub') {
+  return L.divIcon({
+    className: 'grab-div-icon',
+    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;cursor:pointer;">
+      <div style="padding:4px 8px;border-radius:8px;background:#090B0F;border:1.5px solid #0088FF;color:#fff;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,0.65);display:flex;align-items:center;gap:4px;">
+        <span style="width:7px;height:7px;border-radius:999px;background:#0088FF;display:inline-block;"></span>
+        ${escapeHtml(label)}
+      </div>
+      <div style="width:3px;height:6px;background:#0088FF;border-radius:0 0 2px 2px;"></div>
+    </div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function createDropOffDivIcon(label: string, color: '#00B14F' | '#FBBF24' = '#FBBF24') {
+  const textColor = color === '#00B14F' ? '#FFFFFF' : '#FDE68A';
+  const bg = color === '#00B14F' ? '#00B14F' : '#090B0F';
+  return L.divIcon({
+    className: 'grab-div-icon',
+    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;cursor:pointer;">
+      <div style="padding:3px 8px;border-radius:6px;background:${bg};border:1.5px solid ${color};color:${textColor};font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 6px 14px rgba(0,0,0,0.6);margin-bottom:4px;">
+        ${escapeHtml(label)}
+      </div>
+      <div style="width:16px;height:16px;border-radius:999px;background:${color};border:2.5px solid #FFFFFF;box-shadow:0 4px 12px rgba(0,0,0,0.6);"></div>
+    </div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function createGrabRiderDivIcon(riderLabel: string) {
+  return L.divIcon({
+    className: 'grab-div-icon',
+    html: `<div style="position:relative;display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-50%);pointer-events:auto;cursor:pointer;">
+      <div style="position:relative;display:flex;align-items:center;justify-content:center;">
+        <span class="animate-ping" style="position:absolute;width:36px;height:36px;border-radius:999px;background:rgba(0,177,79,0.42);"></span>
+        <div style="position:relative;width:32px;height:32px;border-radius:999px;background:#00B14F;border:2.5px solid #FFFFFF;box-shadow:0 6px 18px rgba(0,177,79,0.55);display:flex;align-items:center;justify-content:center;color:#FFFFFF;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
+        </div>
+      </div>
+      <span style="margin-top:4px;padding:2px 8px;border-radius:5px;background:#00B14F;color:#FFFFFF;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.55);">
+        ${escapeHtml(riderLabel)}
+      </span>
+    </div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
 }
 
 interface RouteOverlayProps {
@@ -125,7 +235,6 @@ function GrabRouteLayer({
       return;
     }
 
-    // Throttle route recalculations so live rider GPS ticks only re-fetch Routes API when shifted > 300m
     if (lastOriginRef.current && lastDestRef.current) {
       const originShiftKm = haversineKm(
         lastOriginRef.current.lat,
@@ -147,6 +256,7 @@ function GrabRouteLayer({
     const reqKey = `${originLat.toFixed(4)},${originLng.toFixed(4)}->${destLat.toFixed(4)},${destLng.toFixed(4)}`;
     if (inFlightRef.current || lastFetchedKeyRef.current === reqKey) return;
 
+    let cancelled = false;
     inFlightRef.current = true;
     routesLib.Route.computeRoutes({
       origin: { lat: originLat, lng: originLng },
@@ -155,6 +265,7 @@ function GrabRouteLayer({
       fields: ['path', 'viewport', 'distanceMeters', 'durationMillis'],
     })
       .then((res) => {
+        if (cancelled) return;
         lastFetchedKeyRef.current = reqKey;
         lastOriginRef.current = { lat: originLat, lng: originLng };
         lastDestRef.current = { lat: destLat, lng: destLng };
@@ -195,7 +306,7 @@ function GrabRouteLayer({
         });
       })
       .catch((err: unknown) => {
-        // Latch failed key to avoid auto-retry loops on quota/403/400 errors
+        if (cancelled) return;
         lastFetchedKeyRef.current = reqKey;
         const msg = err instanceof Error ? err.message : String(err);
         if (
@@ -209,6 +320,10 @@ function GrabRouteLayer({
       .finally(() => {
         inFlightRef.current = false;
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [map, routesLib, originLat, originLng, destLat, destLng, active, fitOnRoute]);
 
   return null;
@@ -267,6 +382,105 @@ function CheckoutPanHelper({
   return null;
 }
 
+function CheckoutLeafletLocationPickerMap({
+  lat,
+  lng,
+  onPickLocation,
+}: {
+  lat: number | null;
+  lng: number | null;
+  onPickLocation: (coords: { lat: number; lng: number }, shouldReverseGeocode?: boolean) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const customerMarkerRef = useRef<L.Marker | null>(null);
+  const onPickRef = useRef(onPickLocation);
+  onPickRef.current = onPickLocation;
+
+  const hasPinnedCustomer =
+    lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng);
+
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const initialLat = hasPinnedCustomer ? (lat as number) : STORE_ORIGIN.lat;
+    const initialLng = hasPinnedCustomer ? (lng as number) : STORE_ORIGIN.lng;
+
+    const map = L.map(containerRef.current, {
+      center: [initialLat, initialLng],
+      zoom: hasPinnedCustomer ? 16 : 13,
+      zoomControl: true,
+    });
+    attachDarkTilesWithFallback(map);
+
+    L.marker([STORE_ORIGIN.lat, STORE_ORIGIN.lng], {
+      icon: createStoreDivIcon('Store Hub'),
+      interactive: true,
+    })
+      .bindPopup(`<strong>${escapeHtml(STORE_ORIGIN.name)}</strong><br/>Davao City Hub`)
+      .addTo(map);
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      onPickRef.current(
+        {
+          lat: Number(ev.latlng.lat.toFixed(6)),
+          lng: Number(ev.latlng.lng.toFixed(6)),
+        },
+        true
+      );
+    });
+
+    mapRef.current = map;
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      customerMarkerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (hasPinnedCustomer) {
+      const targetLatLng = L.latLng(lat as number, lng as number);
+      if (!customerMarkerRef.current) {
+        const marker = L.marker(targetLatLng, {
+          draggable: true,
+          icon: createDropOffDivIcon('Drop-off Pin', '#00B14F'),
+          zIndexOffset: 500,
+        }).addTo(map);
+        marker.on('dragend', () => {
+          const pos = marker.getLatLng();
+          onPickRef.current(
+            {
+              lat: Number(pos.lat.toFixed(6)),
+              lng: Number(pos.lng.toFixed(6)),
+            },
+            true
+          );
+        });
+        customerMarkerRef.current = marker;
+      } else {
+        customerMarkerRef.current.setLatLng(targetLatLng);
+      }
+      map.flyTo(targetLatLng, Math.max(map.getZoom(), 15), { duration: 0.45 });
+    } else if (customerMarkerRef.current) {
+      customerMarkerRef.current.remove();
+      customerMarkerRef.current = null;
+    }
+  }, [hasPinnedCustomer, lat, lng]);
+
+  return (
+    <div className="relative w-full h-[250px] sm:h-[290px]">
+      <div ref={containerRef} className="grab-leaflet-map w-full h-full" />
+      <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto bg-[#090B0F]/88 border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur-xs z-[400]">
+        Tap anywhere on the street map or drag the green pin to set your exact drop-off.
+      </div>
+    </div>
+  );
+}
+
 export function CheckoutLocationPickerMap({
   lat,
   lng,
@@ -278,6 +492,7 @@ export function CheckoutLocationPickerMap({
   onPickLocation: (coords: { lat: number; lng: number }, shouldReverseGeocode?: boolean) => void;
   matchedLabel?: string;
 }) {
+  const { useFallbackMap, markGmpUnavailable } = useGmpFallbackTrigger();
   const [panKey, setPanKey] = useState(0);
   const center = useMemo(
     () => ({
@@ -301,7 +516,7 @@ export function CheckoutLocationPickerMap({
         <div className="min-w-0">
           <p className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
             <MapPin className="w-3 h-3 text-[#00B14F] shrink-0" />
-            Delivery Pin on Google Maps
+            Delivery Pin Map
           </p>
           <p className="text-[11px] text-slate-400 truncate">
             {hasPinnedCustomer
@@ -311,13 +526,12 @@ export function CheckoutLocationPickerMap({
         </div>
       </div>
 
-      {!GOOGLE_MAPS_API_KEY ? (
-        <div className="p-4">
-          <MapsKeyMissingFallback
-            title="Google Maps Preview Unavailable"
-            subtitle="You can still use Use Current Location above or enter your address manually."
-          />
-        </div>
+      {useFallbackMap ? (
+        <CheckoutLeafletLocationPickerMap
+          lat={lat}
+          lng={lng}
+          onPickLocation={onPickLocation}
+        />
       ) : (
         <div className="w-full h-[250px] sm:h-[290px] relative">
           <APIProvider
@@ -326,6 +540,7 @@ export function CheckoutLocationPickerMap({
             language="en"
             region="PH"
           >
+            <GmpStatusMonitor onUnavailable={markGmpUnavailable} />
             <GoogleMap
               mapId={MAP_ID}
               internalUsageAttributionIds={ATTRIBUTION_IDS}
@@ -380,6 +595,363 @@ export function CheckoutLocationPickerMap({
   );
 }
 
+interface GrabLeafletTrackingProps {
+  mode: 'customer' | 'staff';
+  storeOrigin: { name: string; lat: number; lng: number };
+  customerName: string;
+  customerAddress: string;
+  customerPhone?: string;
+  customerCoords: { lat: number; lng: number; isApproximate?: boolean };
+  riderCoords: { lat: number; lng: number } | null;
+  riderName?: string;
+  riderPhone?: string;
+  statusHeadline: string;
+  recenterKey: number;
+  onMapClickRiderPosition?: (coords: { lat: number; lng: number }) => void;
+  onRouteResolved: (info: {
+    distanceMeters: number;
+    durationMillis: number;
+    pathPoints: { lat: number; lng: number }[];
+  }) => void;
+}
+
+function GrabLeafletTrackingCanvas({
+  mode,
+  storeOrigin,
+  customerName,
+  customerAddress,
+  customerPhone,
+  customerCoords,
+  riderCoords,
+  riderName,
+  riderPhone,
+  statusHeadline,
+  recenterKey,
+  onMapClickRiderPosition,
+  onRouteResolved,
+}: GrabLeafletTrackingProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const storeMarkerRef = useRef<L.Marker | null>(null);
+  const customerMarkerRef = useRef<L.Marker | null>(null);
+  const riderMarkerRef = useRef<L.Marker | null>(null);
+  const trailLineRef = useRef<L.Polyline | null>(null);
+  const routeGlowLineRef = useRef<L.Polyline | null>(null);
+  const routeLineRef = useRef<L.Polyline | null>(null);
+
+  const lastRouteOriginRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastRouteDestRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastRouteKeyRef = useRef('');
+  const routeInFlightRef = useRef(false);
+  const didInitialFitRef = useRef(false);
+
+  const onMapClickRef = useRef(onMapClickRiderPosition);
+  onMapClickRef.current = onMapClickRiderPosition;
+  const onRouteResolvedRef = useRef(onRouteResolved);
+  onRouteResolvedRef.current = onRouteResolved;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
+  const routeOriginLat = riderCoords ? riderCoords.lat : storeOrigin.lat;
+  const routeOriginLng = riderCoords ? riderCoords.lng : storeOrigin.lng;
+
+  // Initialize Leaflet street map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+    const centerLat = riderCoords?.lat ?? customerCoords.lat;
+    const centerLng = riderCoords?.lng ?? customerCoords.lng;
+
+    const map = L.map(containerRef.current, {
+      center: [centerLat, centerLng],
+      zoom: 14,
+      zoomControl: true,
+    });
+    attachDarkTilesWithFallback(map);
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (modeRef.current !== 'staff' || !onMapClickRef.current) return;
+      onMapClickRef.current({
+        lat: Number(ev.latlng.lat.toFixed(6)),
+        lng: Number(ev.latlng.lng.toFixed(6)),
+      });
+    });
+
+    mapRef.current = map;
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      storeMarkerRef.current = null;
+      customerMarkerRef.current = null;
+      riderMarkerRef.current = null;
+      trailLineRef.current = null;
+      routeGlowLineRef.current = null;
+      routeLineRef.current = null;
+    };
+  }, []);
+
+  // Update Store, Customer, Rider markers & Store->Rider dashed trail
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const storePopup = `<div style="font-size:12px;line-height:1.4;"><strong>${escapeHtml(storeOrigin.name)}</strong><br/><span style="color:#94a3b8;">Dispatch Origin · Davao City</span></div>`;
+    if (!storeMarkerRef.current) {
+      storeMarkerRef.current = L.marker([storeOrigin.lat, storeOrigin.lng], {
+        icon: createStoreDivIcon('Store'),
+      })
+        .bindPopup(storePopup)
+        .addTo(map);
+    } else {
+      storeMarkerRef.current.setLatLng([storeOrigin.lat, storeOrigin.lng]);
+      storeMarkerRef.current.setPopupContent(storePopup);
+    }
+
+    const custLabel = mode === 'staff' ? customerName : 'Your Location';
+    const custPopup = `<div style="font-size:12px;line-height:1.4;max-width:220px;"><strong>${escapeHtml(customerName)}</strong><br/><span>${escapeHtml(customerAddress)}</span>${
+      customerPhone ? `<br/><span style="font-family:monospace;color:#93c5fd;">${escapeHtml(customerPhone)}</span>` : ''
+    }</div>`;
+    if (!customerMarkerRef.current) {
+      customerMarkerRef.current = L.marker([customerCoords.lat, customerCoords.lng], {
+        icon: createDropOffDivIcon(custLabel, '#FBBF24'),
+        zIndexOffset: 300,
+      })
+        .bindPopup(custPopup)
+        .addTo(map);
+    } else {
+      customerMarkerRef.current.setLatLng([customerCoords.lat, customerCoords.lng]);
+      customerMarkerRef.current.setIcon(createDropOffDivIcon(custLabel, '#FBBF24'));
+      customerMarkerRef.current.setPopupContent(custPopup);
+    }
+
+    if (riderCoords) {
+      const rLabel = riderName || 'Rider';
+      const riderPopup = `<div style="font-size:12px;line-height:1.4;"><strong>${escapeHtml(rLabel)}</strong><br/><span style="color:#4ade80;">${escapeHtml(statusHeadline)}</span>${
+        riderPhone ? `<br/><span style="font-family:monospace;color:#cbd5e1;">${escapeHtml(riderPhone)}</span>` : ''
+      }</div>`;
+      if (!riderMarkerRef.current) {
+        riderMarkerRef.current = L.marker([riderCoords.lat, riderCoords.lng], {
+          icon: createGrabRiderDivIcon(rLabel),
+          zIndexOffset: 600,
+        })
+          .bindPopup(riderPopup)
+          .addTo(map);
+      } else {
+        riderMarkerRef.current.setLatLng([riderCoords.lat, riderCoords.lng]);
+        riderMarkerRef.current.setIcon(createGrabRiderDivIcon(rLabel));
+        riderMarkerRef.current.setPopupContent(riderPopup);
+      }
+
+      const trailLatLngs: L.LatLngExpression[] = [
+        [storeOrigin.lat, storeOrigin.lng],
+        [riderCoords.lat, riderCoords.lng],
+      ];
+      if (!trailLineRef.current) {
+        trailLineRef.current = L.polyline(trailLatLngs, {
+          color: '#38BDF8',
+          weight: 3,
+          opacity: 0.45,
+          dashArray: '6 8',
+        }).addTo(map);
+      } else {
+        trailLineRef.current.setLatLngs(trailLatLngs);
+      }
+    } else {
+      if (riderMarkerRef.current) {
+        riderMarkerRef.current.remove();
+        riderMarkerRef.current = null;
+      }
+      if (trailLineRef.current) {
+        trailLineRef.current.remove();
+        trailLineRef.current = null;
+      }
+    }
+
+    if (!didInitialFitRef.current) {
+      didInitialFitRef.current = true;
+      const pts: L.LatLngExpression[] = [
+        [storeOrigin.lat, storeOrigin.lng],
+        [customerCoords.lat, customerCoords.lng],
+      ];
+      if (riderCoords) pts.push([riderCoords.lat, riderCoords.lng]);
+      const bounds = L.latLngBounds(pts);
+      map.fitBounds(bounds, { padding: [46, 46], maxZoom: 15 });
+    }
+  }, [
+    mode,
+    storeOrigin.lat,
+    storeOrigin.lng,
+    storeOrigin.name,
+    customerCoords.lat,
+    customerCoords.lng,
+    customerName,
+    customerAddress,
+    customerPhone,
+    riderCoords?.lat,
+    riderCoords?.lng,
+    riderName,
+    riderPhone,
+    statusHeadline,
+  ]);
+
+  // Recenter button handler
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || recenterKey === 0) return;
+    const pts: L.LatLngExpression[] = [
+      [storeOrigin.lat, storeOrigin.lng],
+      [customerCoords.lat, customerCoords.lng],
+    ];
+    if (riderCoords) pts.push([riderCoords.lat, riderCoords.lng]);
+    const bounds = L.latLngBounds(pts);
+    map.fitBounds(bounds, { padding: [46, 46], maxZoom: 16 });
+  }, [recenterKey]);
+
+  // Fetch OSRM driving route via /api/maps/route and draw glowing Grab-green route polyline
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const straightKm = haversineKm(
+      routeOriginLat,
+      routeOriginLng,
+      customerCoords.lat,
+      customerCoords.lng
+    );
+    if (straightKm < 0.03) {
+      if (routeGlowLineRef.current) {
+        routeGlowLineRef.current.remove();
+        routeGlowLineRef.current = null;
+      }
+      if (routeLineRef.current) {
+        routeLineRef.current.remove();
+        routeLineRef.current = null;
+      }
+      return;
+    }
+
+    if (lastRouteOriginRef.current && lastRouteDestRef.current && routeLineRef.current) {
+      const oShift = haversineKm(
+        lastRouteOriginRef.current.lat,
+        lastRouteOriginRef.current.lng,
+        routeOriginLat,
+        routeOriginLng
+      );
+      const dShift = haversineKm(
+        lastRouteDestRef.current.lat,
+        lastRouteDestRef.current.lng,
+        customerCoords.lat,
+        customerCoords.lng
+      );
+      if (oShift < 0.2 && dShift < 0.05) {
+        return;
+      }
+    }
+
+    const reqKey = `${routeOriginLat.toFixed(4)},${routeOriginLng.toFixed(4)}->${customerCoords.lat.toFixed(4)},${customerCoords.lng.toFixed(4)}`;
+    if (routeInFlightRef.current || lastRouteKeyRef.current === reqKey) return;
+
+    let cancelled = false;
+    routeInFlightRef.current = true;
+
+    fetch('/api/maps/route', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        originLat: routeOriginLat,
+        originLng: routeOriginLng,
+        destLat: customerCoords.lat,
+        destLng: customerCoords.lng,
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Route lookup failed'))))
+      .then(
+        (data: {
+          distanceMeters: number;
+          durationMillis: number;
+          pathPoints: { lat: number; lng: number }[];
+        }) => {
+          if (cancelled || !mapRef.current) return;
+          lastRouteKeyRef.current = reqKey;
+          lastRouteOriginRef.current = { lat: routeOriginLat, lng: routeOriginLng };
+          lastRouteDestRef.current = { lat: customerCoords.lat, lng: customerCoords.lng };
+
+          const pts =
+            Array.isArray(data.pathPoints) && data.pathPoints.length >= 2
+              ? data.pathPoints
+              : [
+                  { lat: routeOriginLat, lng: routeOriginLng },
+                  { lat: customerCoords.lat, lng: customerCoords.lng },
+                ];
+          const latLngs: L.LatLngExpression[] = pts.map((p) => [p.lat, p.lng]);
+
+          if (routeGlowLineRef.current) routeGlowLineRef.current.remove();
+          if (routeLineRef.current) routeLineRef.current.remove();
+
+          routeGlowLineRef.current = L.polyline(latLngs, {
+            color: '#00B14F',
+            weight: 10,
+            opacity: 0.22,
+          }).addTo(mapRef.current);
+
+          routeLineRef.current = L.polyline(latLngs, {
+            color: '#00B14F',
+            weight: 4.5,
+            opacity: 0.96,
+            lineJoin: 'round',
+            lineCap: 'round',
+          }).addTo(mapRef.current);
+
+          onRouteResolvedRef.current({
+            distanceMeters: Number(data.distanceMeters || 0),
+            durationMillis: Number(data.durationMillis || 0),
+            pathPoints: pts,
+          });
+        }
+      )
+      .catch(() => {
+        if (cancelled || !mapRef.current) return;
+        lastRouteKeyRef.current = reqKey;
+        const directPts: L.LatLngExpression[] = [
+          [routeOriginLat, routeOriginLng],
+          [customerCoords.lat, customerCoords.lng],
+        ];
+        if (!routeLineRef.current) {
+          routeLineRef.current = L.polyline(directPts, {
+            color: '#00B14F',
+            weight: 4,
+            opacity: 0.9,
+          }).addTo(mapRef.current);
+        } else {
+          routeLineRef.current.setLatLngs(directPts);
+        }
+      })
+      .finally(() => {
+        routeInFlightRef.current = false;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [routeOriginLat, routeOriginLng, customerCoords.lat, customerCoords.lng]);
+
+  return (
+    <div className="relative w-full h-[330px] sm:h-[400px]">
+      <div ref={containerRef} className="grab-leaflet-map w-full h-full" />
+      <div className="pointer-events-none absolute top-3 left-3 z-[400] flex items-center gap-2">
+        <span className="px-2.5 py-1 rounded-full bg-[#090B0F]/88 border border-[#00B14F]/40 text-[11px] font-medium text-emerald-300 backdrop-blur-xs shadow-lg inline-flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#00B14F] animate-pulse" />
+          Grab-Style Live Route Map
+        </span>
+      </div>
+      {mode === 'staff' && (
+        <div className="pointer-events-none absolute bottom-3 left-3 right-3 sm:right-auto bg-[#090B0F]/90 border border-white/15 rounded-lg px-3 py-1.5 text-[11px] text-slate-200 backdrop-blur-xs z-[400]">
+          Tap anywhere on the map to move rider pin, or use Live GPS / Route Simulation below.
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface GrabTrackingMapProps {
   mode: 'customer' | 'staff';
   orderNumber: string;
@@ -419,6 +991,7 @@ export function GrabStyleTrackingMap({
   onMapClickRiderPosition,
   onRoutePathReady,
 }: GrabTrackingMapProps) {
+  const { useFallbackMap, markGmpUnavailable } = useGmpFallbackTrigger();
   const [selectedPopup, setSelectedPopup] = useState<'store' | 'rider' | 'customer' | null>(null);
   const [routeMetrics, setRouteMetrics] = useState<{
     distanceMeters: number;
@@ -520,14 +1093,29 @@ export function GrabStyleTrackingMap({
         </div>
       </div>
 
-      {/* Interactive Google Map Canvas */}
-      {!GOOGLE_MAPS_API_KEY ? (
-        <div className="p-6">
-          <MapsKeyMissingFallback
-            title="Google Maps Tracking Unavailable"
-            subtitle="Google Maps key is required to display live route tracking."
-          />
-        </div>
+      {/* Live Map Canvas: Google Maps when active & within quota, otherwise interactive Grab-style Leaflet street map */}
+      {useFallbackMap ? (
+        <GrabLeafletTrackingCanvas
+          mode={mode}
+          storeOrigin={storeOrigin}
+          customerName={customerName}
+          customerAddress={customerAddress}
+          customerPhone={customerPhone}
+          customerCoords={customerCoords}
+          riderCoords={riderCoords}
+          riderName={riderName}
+          riderPhone={riderPhone}
+          statusHeadline={statusHeadline}
+          recenterKey={recenterKey}
+          onMapClickRiderPosition={onMapClickRiderPosition}
+          onRouteResolved={(info) => {
+            setRouteMetrics({
+              distanceMeters: info.distanceMeters,
+              durationMillis: info.durationMillis,
+            });
+            onRoutePathReady?.(info.pathPoints, info.distanceMeters, info.durationMillis);
+          }}
+        />
       ) : (
         <div className="relative w-full h-[330px] sm:h-[400px]">
           <APIProvider
@@ -536,6 +1124,7 @@ export function GrabStyleTrackingMap({
             language="en"
             region="PH"
           >
+            <GmpStatusMonitor onUnavailable={markGmpUnavailable} />
             <GoogleMap
               mapId={MAP_ID}
               internalUsageAttributionIds={ATTRIBUTION_IDS}

@@ -1855,14 +1855,19 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     }
     const timer = window.setInterval(() => {
       void fetchOrder(activeNum);
-    }, 12000);
+    }, 6000);
     return () => window.clearInterval(timer);
   }, [record?.order?.order_number, record?.order?.order_status]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!lookupInput.trim()) return;
-    navigate(`/track/${encodeURIComponent(lookupInput.trim().toUpperCase())}`);
+    const normalized = lookupInput.trim().toUpperCase();
+    if (!normalized) return;
+    if (normalized === (initialOrderNumber || '').toUpperCase()) {
+      void fetchOrder(normalized);
+      return;
+    }
+    navigate(`/track/${encodeURIComponent(normalized)}`);
   };
 
   const currentStatus = String(record?.order?.order_status || '');
@@ -1915,12 +1920,21 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     ? { lat: Number(record?.order?.rider_lat), lng: Number(record?.order?.rider_lng) }
     : null;
 
+  const grabStageIndex =
+    currentStatus === 'Delivered'
+      ? 3
+      : currentStatus === 'Out for Delivery' || currentStatus === 'Shipped'
+      ? 2
+      : currentStatus === 'Preparing Order' || currentStatus === 'Ready for Pickup' || currentStatus === 'Processing'
+      ? 1
+      : 0;
+
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-6 sm:space-y-8">
       <div>
         <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Order Tracking</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Enter your order reference number (e.g. DTB-2026-...) to view live delivery rider GPS location and order status.
+          Enter your order reference number (e.g. DTB-2026-...) to view live Grab-style delivery tracking, route ETA, and order status.
         </p>
       </div>
 
@@ -1978,6 +1992,46 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
             orderNumber={String(record.order.order_number)}
             variant="banner"
           />
+
+          {currentStatus !== 'Cancelled' && currentStatus !== 'Refunded' && (
+            <div className="rounded-xl border border-[#00B14F]/25 bg-[#0B0E14] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#4ADE80] inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[#00B14F] animate-pulse" />
+                  {isDeliveryOrder ? 'Live Delivery Progress' : 'Store Pick-Up Progress'}
+                </span>
+                {Boolean(record.order.rider_phone) && isDeliveryOrder && (
+                  <a
+                    href={`tel:${String(record.order.rider_phone)}`}
+                    className="px-2.5 py-1 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/35 text-[#4ADE80] hover:bg-[#00B14F]/25 inline-flex items-center gap-1.5 font-medium"
+                  >
+                    <Smartphone className="w-3 h-3" />
+                    Call Rider: {String(record.order.rider_phone)}
+                  </a>
+                )}
+              </div>
+              <div className="grid grid-cols-4 gap-2 text-[11px]">
+                {(isDeliveryOrder
+                  ? ['Confirmed', 'Preparing', 'On The Way', 'Delivered']
+                  : ['Confirmed', 'Preparing', 'Ready Counter', 'Picked Up']
+                ).map((label, idx) => {
+                  const active = grabStageIndex >= idx;
+                  return (
+                    <div key={label} className="space-y-1.5">
+                      <div
+                        className={`h-1.5 rounded-full transition-colors ${
+                          active ? 'bg-[#00B14F]' : 'bg-white/10'
+                        }`}
+                      />
+                      <p className={`truncate font-medium ${active ? 'text-white' : 'text-slate-500'}`}>
+                        {label}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {isDeliveryOrder && (
             <GrabStyleTrackingMap

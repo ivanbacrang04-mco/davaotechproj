@@ -1126,7 +1126,7 @@ function StaffTrackingModule({
             Grab-Style Live Delivery Tracking
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Track exact customer drop-off locations on Google Maps and share live rider GPS straight to the customer's Track Order screen.
+            Track exact customer drop-off locations on the live route map and share real-time rider GPS straight to the customer's Track Order screen.
           </p>
         </div>
         <button
@@ -1245,7 +1245,7 @@ function StaffTrackingModule({
                       className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 inline-flex items-center gap-1.5 font-medium"
                     >
                       <MapPin className="w-3 h-3" />
-                      {geocodingCustomer ? 'Locating Address...' : 'Pin Customer Address via Google'}
+                      {geocodingCustomer ? 'Locating Address...' : 'Pin Customer Address on Map'}
                     </button>
                   )}
                 </div>
