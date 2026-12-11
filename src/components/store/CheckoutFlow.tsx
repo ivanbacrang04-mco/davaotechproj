@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Banknote,
+  Check,
   CheckCircle2,
   Clock,
   CreditCard,
@@ -10,6 +13,7 @@ import {
   MapPin,
   Minus,
   Package,
+  Pencil,
   Plus,
   QrCode,
   Search,
@@ -51,11 +55,14 @@ interface SavedAddress {
   is_default: number;
 }
 
+type CheckoutStep = 1 | 2 | 3 | 4;
+
 export function CheckoutPage() {
   const { cart, updateCartQty, removeFromCart, clearCart, user, settings, navigate, notify } = useApp();
   const [addresses, setAddresses] = useState<SavedAddress[]>([]);
 
-  const [fulfillmentMethod, setFulfillmentMethod] = useState<'pickup' | 'delivery'>('delivery');
+  const [currentStep, setCurrentStep] = useState<CheckoutStep>(1);
+  const [fulfillmentMethod, setFulfillmentMethod] = useState<'pickup' | 'delivery' | null>(null);
   const [customerName, setCustomerName] = useState(user?.fullName || '');
   const [customerEmail, setCustomerEmail] = useState(user?.email || '');
   const [customerPhone, setCustomerPhone] = useState(user?.phone || '');
@@ -64,12 +71,14 @@ export function CheckoutPage() {
   const [province, setProvince] = useState('');
   const [postalCode, setPostalCode] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('GCash');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | null>(null);
   const [paymentReference, setPaymentReference] = useState('');
   const [customerLat, setCustomerLat] = useState<number | null>(null);
   const [customerLng, setCustomerLng] = useState<number | null>(null);
   const [locatingGps, setLocatingGps] = useState(false);
   const [gpsMatchedLabel, setGpsMatchedLabel] = useState('');
+  const [stepError, setStepError] = useState('');
+  const [attemptedNext, setAttemptedNext] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -182,17 +191,17 @@ export function CheckoutPage() {
   ];
 
   useEffect(() => {
-    if (methods.length > 0 && !methods.some((m) => m.id === paymentMethod)) {
-      if (fulfillmentMethod === 'pickup' && paymentMethod === 'Cash on Delivery') {
-        const cashOpt = methods.find((m) => m.id === 'Cash Payment');
-        if (cashOpt) {
-          setPaymentMethod(cashOpt.id);
-          return;
-        }
-      }
-      setPaymentMethod(methods[0].id);
+    if (paymentMethod && !methods.some((m) => m.id === paymentMethod)) {
+      setPaymentMethod(null);
     }
-  }, [fulfillmentMethod, settings.gcash_enabled, settings.bpi_enabled, settings.cod_enabled, settings.cash_payment_enabled]);
+  }, [
+    fulfillmentMethod,
+    paymentMethod,
+    settings.gcash_enabled,
+    settings.bpi_enabled,
+    settings.cod_enabled,
+    settings.cash_payment_enabled,
+  ]);
 
   const usePayMongoGcash =
     paymentMethod === 'GCash' &&
@@ -224,6 +233,7 @@ export function CheckoutPage() {
       setGpsMatchedLabel(
         geo.formattedAddress || [resolvedCity, resolvedProvince].filter(Boolean).join(', ')
       );
+      setStepError('');
       if (announce) {
         notify(
           'Current location filled! Please enter or verify your Full Name, Contact Number, and Gmail.',
@@ -239,6 +249,7 @@ export function CheckoutPage() {
       setProvince((prev) => prev.trim() || fallback.province);
       setPostalCode((prev) => prev.trim() || fallback.postalCode);
       setGpsMatchedLabel(fallback.formattedAddress);
+      setStepError('');
       if (announce) {
         notify(
           'Current location filled! Please enter or verify your Full Name, Contact Number, and Gmail.',
@@ -308,9 +319,91 @@ export function CheckoutPage() {
     );
   };
 
+  // Step validation checks
+  const step1Valid = fulfillmentMethod === 'pickup' || fulfillmentMethod === 'delivery';
+
+  const nameValid = customerName.trim().length >= 2;
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail.trim());
+  const phoneValid = customerPhone.replace(/\D/g, '').length >= 7;
+  const addressValid = fulfillmentMethod !== 'delivery' || shippingAddress.trim().length >= 5;
+  const cityValid = fulfillmentMethod !== 'delivery' || city.trim().length >= 2;
+  const provinceValid = fulfillmentMethod !== 'delivery' || province.trim().length >= 2;
+  const postalValid = fulfillmentMethod !== 'delivery' || postalCode.trim().length >= 3;
+
+  const getStep2Issues = (): string[] => {
+    const issues: string[] = [];
+    if (!nameValid) issues.push('Full Name');
+    if (!emailValid) issues.push('Valid Email / Gmail Address');
+    if (!phoneValid) issues.push('Valid Contact Number');
+    if (fulfillmentMethod === 'delivery') {
+      if (!postalValid) issues.push('Postal Code');
+      if (!addressValid) issues.push('Complete Delivery Address');
+      if (!cityValid) issues.push('City / Municipality');
+      if (!provinceValid) issues.push('Province');
+    }
+    return issues;
+  };
+
+  const step2Issues = getStep2Issues();
+  const step2Valid = step1Valid && step2Issues.length === 0;
+  const step3Valid = Boolean(paymentMethod && methods.some((m) => m.id === paymentMethod));
+
+  const goToStep = (target: CheckoutStep) => {
+    setAttemptedNext(false);
+    setStepError('');
+    setCurrentStep(target);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleNextStep = () => {
+    if (currentStep === 1) {
+      if (!step1Valid) {
+        setAttemptedNext(true);
+        const msg = 'Please select Store Pick Up or Door-to-Door Delivery before continuing.';
+        setStepError(msg);
+        notify(msg, 'error');
+        return;
+      }
+      goToStep(2);
+      return;
+    }
+
+    if (currentStep === 2) {
+      if (!step2Valid) {
+        setAttemptedNext(true);
+        const msg = `Please complete required details before continuing: ${step2Issues.join(', ')}.`;
+        setStepError(msg);
+        notify('Please finish all required delivery and contact fields first.', 'error');
+        return;
+      }
+      goToStep(3);
+      return;
+    }
+
+    if (currentStep === 3) {
+      if (!step3Valid) {
+        setAttemptedNext(true);
+        const msg = 'Please select a payment method before reviewing your Order Summary.';
+        setStepError(msg);
+        notify(msg, 'error');
+        return;
+      }
+      goToStep(4);
+    }
+  };
+
   const handleConfirmOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (currentStep < 4) {
+      handleNextStep();
+      return;
+    }
+    if (cart.length === 0 || !fulfillmentMethod || !paymentMethod || !step2Valid) {
+      const msg = 'Please complete all checkout steps before confirming your order.';
+      setStepError(msg);
+      notify(msg, 'error');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiFetch<{
@@ -322,16 +415,16 @@ export function CheckoutPage() {
         method: 'POST',
         body: JSON.stringify({
           fulfillmentMethod,
-          customerName,
-          customerEmail,
-          customerPhone,
-          shippingAddress: fulfillmentMethod === 'delivery' ? shippingAddress : '',
-          city: fulfillmentMethod === 'delivery' ? city : '',
-          province: fulfillmentMethod === 'delivery' ? province : '',
-          postalCode: fulfillmentMethod === 'delivery' ? postalCode : '',
+          customerName: customerName.trim(),
+          customerEmail: customerEmail.trim(),
+          customerPhone: customerPhone.trim(),
+          shippingAddress: fulfillmentMethod === 'delivery' ? shippingAddress.trim() : '',
+          city: fulfillmentMethod === 'delivery' ? city.trim() : '',
+          province: fulfillmentMethod === 'delivery' ? province.trim() : '',
+          postalCode: fulfillmentMethod === 'delivery' ? postalCode.trim() : '',
           customerLat: fulfillmentMethod === 'delivery' ? customerLat : null,
           customerLng: fulfillmentMethod === 'delivery' ? customerLng : null,
-          orderNotes,
+          orderNotes: orderNotes.trim(),
           paymentMethod,
           paymentReference:
             (paymentMethod === 'GCash' && !usePayMongoGcash) || paymentMethod === 'BPI'
@@ -373,44 +466,116 @@ export function CheckoutPage() {
     );
   }
 
-  return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10">
-      <h1 className="font-display text-3xl font-bold text-white mb-2">Secure Checkout</h1>
-      <p className="text-sm text-slate-400 mb-8">
-        Choose Store Pick Up or Door-to-Door Delivery and pay via GCash, BPI, Cash on Delivery, or Cash Payment.
-      </p>
+  const wizardSteps: { num: CheckoutStep; title: string }[] = [
+    { num: 1, title: 'Fulfillment' },
+    {
+      num: 2,
+      title: fulfillmentMethod === 'pickup' ? 'Pick-Up Details' : 'Delivery & Contact',
+    },
+    { num: 3, title: 'Payment' },
+    { num: 4, title: 'Order Summary' },
+  ];
 
-      <form onSubmit={handleConfirmOrder} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        <div className="lg:col-span-7 space-y-6">
-          {/* Step 1: Pick Up vs Delivery Choice */}
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4">
+  const totalItemCount = cart.reduce((sum, i) => sum + i.quantity, 0);
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
+      <div className="mb-6">
+        <h1 className="font-display text-3xl font-bold text-white mb-1.5">Secure Checkout</h1>
+        <p className="text-sm text-slate-400">
+          Complete each step in order to review your Order Summary and confirm your order.
+        </p>
+      </div>
+
+      {/* Stepper Header */}
+      <nav aria-label="Checkout progress" className="mb-8">
+        <ol className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          {wizardSteps.map((st) => {
+            const isActive = currentStep === st.num;
+            const isCompleted = currentStep > st.num;
+            const canClickBack = isCompleted;
+            return (
+              <li key={st.num}>
+                <button
+                  type="button"
+                  disabled={!canClickBack}
+                  onClick={() => {
+                    if (canClickBack) goToStep(st.num);
+                  }}
+                  className={`w-full px-3.5 py-2.5 rounded-lg border text-left transition-colors flex items-center gap-2.5 ${
+                    isActive
+                      ? 'border-[#0088FF] bg-[#0088FF]/12 text-white'
+                      : isCompleted
+                      ? 'border-emerald-500/40 bg-[#12161E] text-emerald-300 hover:border-emerald-400'
+                      : 'border-white/10 bg-[#12161E]/60 text-slate-500 cursor-not-allowed'
+                  }`}
+                >
+                  <span
+                    className={`w-6 h-6 rounded-md text-xs font-mono font-semibold flex items-center justify-center shrink-0 ${
+                      isActive
+                        ? 'bg-[#0088FF] text-white'
+                        : isCompleted
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-[#0B0E14] text-slate-500'
+                    }`}
+                  >
+                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : st.num}
+                  </span>
+                  <span className="text-xs font-semibold truncate">{st.title}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+
+      <form onSubmit={handleConfirmOrder} noValidate className="space-y-6">
+        {stepError && (
+          <div
+            role="alert"
+            className="p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-sm text-red-200 flex items-start gap-2.5"
+          >
+            <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <span>{stepError}</span>
+          </div>
+        )}
+
+        {/* STEP 1: Choose Fulfillment Option */}
+        {currentStep === 1 && (
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-6">
             <div>
-              <h2 className="font-display text-lg font-semibold text-white">
+              <h2 className="font-display text-xl font-semibold text-white">
                 1. Choose Fulfillment Option
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className="text-xs text-slate-400 mt-1">
                 Select whether you want to pick up your order at our Davao store or have it delivered to your address.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <button
                 type="button"
-                onClick={() => setFulfillmentMethod('pickup')}
-                className={`p-4 rounded-lg border text-left transition-colors ${
+                onClick={() => {
+                  setFulfillmentMethod('pickup');
+                  setStepError('');
+                  setAttemptedNext(false);
+                }}
+                className={`p-5 rounded-xl border text-left transition-colors ${
                   fulfillmentMethod === 'pickup'
                     ? 'border-[#0088FF] bg-[#0088FF]/12'
+                    : attemptedNext && !fulfillmentMethod
+                    ? 'border-red-500/50 bg-[#0B0E14] hover:border-red-400'
                     : 'border-white/12 bg-[#0B0E14] hover:border-white/25'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Store className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Store className="w-4 h-4 text-[#0088FF]" />
                     Store Pick Up
                   </span>
                   <span className="text-xs font-mono text-emerald-400">Free (₱0.00)</span>
                 </div>
-                <p className="text-xs text-slate-400 mt-1.5">
+                <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   Claim in person at{' '}
                   {/^https?:\/\//i.test(settings.store_address || '')
                     ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
@@ -421,16 +586,22 @@ export function CheckoutPage() {
 
               <button
                 type="button"
-                onClick={() => setFulfillmentMethod('delivery')}
-                className={`p-4 rounded-lg border text-left transition-colors ${
+                onClick={() => {
+                  setFulfillmentMethod('delivery');
+                  setStepError('');
+                  setAttemptedNext(false);
+                }}
+                className={`p-5 rounded-xl border text-left transition-colors ${
                   fulfillmentMethod === 'delivery'
                     ? 'border-[#0088FF] bg-[#0088FF]/12'
+                    : attemptedNext && !fulfillmentMethod
+                    ? 'border-red-500/50 bg-[#0B0E14] hover:border-red-400'
                     : 'border-white/12 bg-[#0B0E14] hover:border-white/25'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Truck className="w-4 h-4 text-[#0088FF]" />
                     Door-to-Door Delivery
                   </span>
                   <span className="text-xs font-mono tabular-nums text-slate-300">
@@ -452,7 +623,7 @@ export function CheckoutPage() {
                     )}
                   </span>
                 </div>
-                <p className="text-xs text-slate-400 mt-1.5">
+                <p className="text-xs text-slate-400 mt-2 leading-relaxed">
                   {shippingMode === 'free'
                     ? 'No shipping fee — direct product total at checkout.'
                     : shippingMode === 'distance'
@@ -463,271 +634,383 @@ export function CheckoutPage() {
                 </p>
               </button>
             </div>
-          </div>
 
-          {fulfillmentMethod === 'delivery' && addresses.length > 0 && (
-            <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 space-y-3">
-              <p className="text-xs font-semibold text-slate-300">Saved Shipping Addresses</p>
-              <div className="flex flex-wrap gap-2">
-                {addresses.map((addr) => (
-                  <button
-                    key={addr.id}
-                    type="button"
-                    onClick={() => {
-                      setCustomerName(addr.recipient_name);
-                      setCustomerPhone(addr.phone);
-                      setShippingAddress(addr.street_address);
-                      setCity(addr.city);
-                      setProvince(addr.province);
-                      setPostalCode(addr.postal_code);
-                      setCustomerLat(null);
-                      setCustomerLng(null);
-                      setGpsMatchedLabel('');
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-white/15 text-xs text-slate-200 hover:border-[#0088FF]"
-                  >
-                    {addr.label} — {addr.city}
-                  </button>
-                ))}
+            <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-slate-400">
+                {fulfillmentMethod
+                  ? `Selected: ${
+                      fulfillmentMethod === 'pickup' ? 'Store Pick Up' : 'Door-to-Door Delivery'
+                    } · ${totalItemCount} ${totalItemCount === 1 ? 'item' : 'items'} (${formatPHP(subtotalCentavos)})`
+                  : 'Select Store Pick Up or Door-to-Door Delivery to unlock Next.'}
+              </p>
+              <button
+                type="button"
+                aria-disabled={!step1Valid}
+                onClick={handleNextStep}
+                className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                  step1Valid
+                    ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
+                    : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
+                }`}
+              >
+                Next: {fulfillmentMethod === 'pickup' ? 'Pick-Up Details' : 'Delivery & Contact Details'}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* STEP 2: Complete Delivery & Contact Details */}
+        {currentStep === 2 && (
+          <section className="space-y-5">
+            {fulfillmentMethod === 'delivery' && addresses.length > 0 && (
+              <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 space-y-3">
+                <p className="text-xs font-semibold text-slate-300">Saved Shipping Addresses</p>
+                <div className="flex flex-wrap gap-2">
+                  {addresses.map((addr) => (
+                    <button
+                      key={addr.id}
+                      type="button"
+                      onClick={() => {
+                        setCustomerName(addr.recipient_name);
+                        setCustomerPhone(addr.phone);
+                        setShippingAddress(addr.street_address);
+                        setCity(addr.city);
+                        setProvince(addr.province);
+                        setPostalCode(addr.postal_code);
+                        setCustomerLat(null);
+                        setCustomerLng(null);
+                        setGpsMatchedLabel('');
+                        setStepError('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-white/15 text-xs text-slate-200 hover:border-[#0088FF]"
+                    >
+                      {addr.label} — {addr.city}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          {/* Step 2: Customer & Fulfillment Details */}
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 sm:p-6 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <h2 className="font-display text-lg font-semibold text-white">
-                {fulfillmentMethod === 'pickup'
-                  ? '2. Customer Pick-Up Contact Details'
-                  : '2. Complete Delivery & Contact Details'}
-              </h2>
-              {fulfillmentMethod === 'delivery' && (
-                <button
-                  type="button"
-                  onClick={handleUseCurrentLocation}
-                  disabled={locatingGps}
-                  className="px-3.5 py-2 rounded-lg bg-[#00B14F] text-white text-xs font-semibold hover:bg-[#009A44] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 shrink-0 self-start sm:self-auto"
-                >
-                  <LocateFixed className={`w-3 h-3 ${locatingGps ? 'animate-spin' : ''}`} />
-                  {locatingGps ? 'Locating GPS...' : 'Use Current Location'}
-                </button>
-              )}
-            </div>
-
-            {fulfillmentMethod === 'pickup' && (
-              <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex items-start gap-2.5 text-xs text-slate-300">
-                <MapPin className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
+            <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 sm:p-8 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div>
-                  <p className="font-semibold text-white">DAVAO TECH BARGAIN Pick-Up Counter</p>
-                  <p className="text-slate-400 mt-0.5">
-                    {/^https?:\/\//i.test(settings.store_address || '')
-                      ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
-                      : settings.store_address || 'Davao City, Philippines'}{' '}
-                    · Bring your Order Number upon claim.
+                  <h2 className="font-display text-xl font-semibold text-white">
+                    {fulfillmentMethod === 'pickup'
+                      ? '2. Customer Pick-Up Contact Details'
+                      : '2. Complete Delivery & Contact Details'}
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Fill in all required fields (*) before proceeding to Payment Method.
                   </p>
                 </div>
+                {fulfillmentMethod === 'delivery' && (
+                  <button
+                    type="button"
+                    onClick={handleUseCurrentLocation}
+                    disabled={locatingGps}
+                    className="px-3.5 py-2 rounded-lg bg-[#00B14F] text-white text-xs font-semibold hover:bg-[#009A44] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 shrink-0 self-start sm:self-auto"
+                  >
+                    <LocateFixed className={`w-3 h-3 ${locatingGps ? 'animate-spin' : ''}`} />
+                    {locatingGps ? 'Locating GPS...' : 'Use Current Location'}
+                  </button>
+                )}
               </div>
-            )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Full Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="Juan Dela Cruz"
-                  className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Email / Gmail Address *</label>
-                <input
-                  type="email"
-                  required
-                  value={customerEmail}
-                  onChange={(e) => setCustomerEmail(e.target.value)}
-                  placeholder="juan@gmail.com"
-                  className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                />
-              </div>
-              <div className={fulfillmentMethod === 'pickup' ? 'sm:col-span-2' : ''}>
-                <label className="block text-xs text-slate-400 mb-1">Contact Number *</label>
-                <input
-                  type="text"
-                  required
-                  value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
-                  placeholder="+63 9XX XXX XXXX"
-                  className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                />
-              </div>
-              {fulfillmentMethod === 'delivery' && (
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Postal Code *</label>
-                  <input
-                    type="text"
-                    required
-                    value={postalCode}
-                    onChange={(e) => setPostalCode(e.target.value)}
-                    placeholder="e.g. 8000"
-                    className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                  />
+              {fulfillmentMethod === 'pickup' && (
+                <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex items-start gap-2.5 text-xs text-slate-300">
+                  <MapPin className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-white">DAVAO TECH BARGAIN Pick-Up Counter</p>
+                    <p className="text-slate-400 mt-0.5">
+                      {/^https?:\/\//i.test(settings.store_address || '')
+                        ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
+                        : settings.store_address || 'Davao City, Philippines'}{' '}
+                      · Bring your Order Number upon claim.
+                    </p>
+                  </div>
                 </div>
               )}
-            </div>
 
-            {fulfillmentMethod === 'delivery' && (
-              <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Complete Delivery Address (House/Unit No., Street, Barangay) *
-                  </label>
+                  <label className="block text-xs text-slate-400 mb-1">Full Name *</label>
                   <input
                     type="text"
                     required
-                    value={shippingAddress}
-                    onChange={(e) => setShippingAddress(e.target.value)}
-                    placeholder="House/Unit No., Street, Subdivision, Barangay"
-                    className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
+                    value={customerName}
+                    onChange={(e) => {
+                      setCustomerName(e.target.value);
+                      if (stepError) setStepError('');
+                    }}
+                    placeholder="Juan Dela Cruz"
+                    className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                      attemptedNext && !nameValid ? 'border-red-500/70' : 'border-white/15'
+                    }`}
                   />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">City / Municipality *</label>
-                    <input
-                      type="text"
-                      required
-                      list="ph-cities-list"
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      placeholder="e.g. Davao City, Tagum, Cebu, Manila"
-                      className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                    />
-                    <datalist id="ph-cities-list">
-                      {POPULAR_CITY_SUGGESTIONS.map((c) => (
-                        <option key={c} value={c} />
-                      ))}
-                    </datalist>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Province *</label>
-                    <input
-                      type="text"
-                      required
-                      list="ph-provinces-list"
-                      value={province}
-                      onChange={(e) => setProvince(e.target.value)}
-                      placeholder="e.g. Davao del Sur, Cebu, Metro Manila"
-                      className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                    />
-                    <datalist id="ph-provinces-list">
-                      {POPULAR_PROVINCE_SUGGESTIONS.map((p) => (
-                        <option key={p} value={p} />
-                      ))}
-                    </datalist>
-                  </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Email / Gmail Address *</label>
+                  <input
+                    type="email"
+                    required
+                    value={customerEmail}
+                    onChange={(e) => {
+                      setCustomerEmail(e.target.value);
+                      if (stepError) setStepError('');
+                    }}
+                    placeholder="juan@gmail.com"
+                    className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                      attemptedNext && !emailValid ? 'border-red-500/70' : 'border-white/15'
+                    }`}
+                  />
                 </div>
-
-                <CheckoutLocationPickerMap
-                  lat={customerLat}
-                  lng={customerLng}
-                  onPickLocation={handlePickMapLocation}
-                  matchedLabel={gpsMatchedLabel}
-                />
-
-                {shippingMode === 'distance' && (
-                  <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                    <div className="space-y-1">
-                      <p className="font-semibold text-white inline-flex items-center gap-1.5">
-                        <Truck className="w-3 h-3 text-[#0088FF]" />
-                        {deliveryQuote.isEstimated
-                          ? 'Auto Distance Shipping Calculator'
-                          : `${deliveryQuote.zoneLabel} · ~${deliveryQuote.distanceKm} km from Davao Hub`}
-                      </p>
-                      <p className="text-slate-400">
-                        {deliveryQuote.isEstimated
-                          ? 'Enter your City, Province, or Postal Code above to auto-calculate courier fee.'
-                          : `${deliveryQuote.courierName} · Est. ${deliveryQuote.etaText} (${deliveryQuote.matchedLocationLabel})`}
-                      </p>
-                    </div>
-                    <div className="text-left sm:text-right shrink-0">
-                      <span className="text-[11px] text-slate-400 block">Computed Shipping</span>
-                      {qualifiesFreeDelivery && deliveryQuote.originalFeeCentavos > 0 ? (
-                        <span className="font-mono font-semibold text-emerald-400">
-                          <span className="line-through text-slate-500 mr-1.5">
-                            {formatPHP(deliveryQuote.originalFeeCentavos)}
-                          </span>
-                          ₱0.00 (Free)
-                        </span>
-                      ) : (
-                        <span className="font-mono text-sm font-bold text-[#0088FF]">
-                          {deliveryQuote.isEstimated
-                            ? `From ${formatPHP(deliveryQuote.originalFeeCentavos)}`
-                            : formatPHP(deliveryQuote.shippingFeeCentavos)}
-                        </span>
-                      )}
-                    </div>
+                <div className={fulfillmentMethod === 'pickup' ? 'sm:col-span-2' : ''}>
+                  <label className="block text-xs text-slate-400 mb-1">Contact Number *</label>
+                  <input
+                    type="text"
+                    required
+                    value={customerPhone}
+                    onChange={(e) => {
+                      setCustomerPhone(e.target.value);
+                      if (stepError) setStepError('');
+                    }}
+                    placeholder="+63 9XX XXX XXXX"
+                    className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                      attemptedNext && !phoneValid ? 'border-red-500/70' : 'border-white/15'
+                    }`}
+                  />
+                </div>
+                {fulfillmentMethod === 'delivery' && (
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Postal Code *</label>
+                    <input
+                      type="text"
+                      required
+                      value={postalCode}
+                      onChange={(e) => {
+                        setPostalCode(e.target.value);
+                        if (stepError) setStepError('');
+                      }}
+                      placeholder="e.g. 8000"
+                      className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                        attemptedNext && !postalValid ? 'border-red-500/70' : 'border-white/15'
+                      }`}
+                    />
                   </div>
                 )}
-              </>
-            )}
+              </div>
 
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">
-                {fulfillmentMethod === 'pickup'
-                  ? 'Preferred Pick-Up Date / Notes (Optional)'
-                  : 'Delivery Landmark / Order Notes (Optional)'}
-              </label>
-              <textarea
-                rows={2}
-                value={orderNotes}
-                onChange={(e) => setOrderNotes(e.target.value)}
-                placeholder={
-                  fulfillmentMethod === 'pickup'
-                    ? 'e.g. Will pick up today around 3:00 PM...'
-                    : 'Delivery landmark, gate instructions, or BIOS update request...'
-                }
-                className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white"
-              />
+              {fulfillmentMethod === 'delivery' && (
+                <>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Complete Delivery Address (House/Unit No., Street, Barangay) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={shippingAddress}
+                      onChange={(e) => {
+                        setShippingAddress(e.target.value);
+                        if (stepError) setStepError('');
+                      }}
+                      placeholder="House/Unit No., Street, Subdivision, Barangay"
+                      className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                        attemptedNext && !addressValid ? 'border-red-500/70' : 'border-white/15'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">City / Municipality *</label>
+                      <input
+                        type="text"
+                        required
+                        list="ph-cities-list"
+                        value={city}
+                        onChange={(e) => {
+                          setCity(e.target.value);
+                          if (stepError) setStepError('');
+                        }}
+                        placeholder="e.g. Davao City, Tagum, Cebu, Manila"
+                        className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                          attemptedNext && !cityValid ? 'border-red-500/70' : 'border-white/15'
+                        }`}
+                      />
+                      <datalist id="ph-cities-list">
+                        {POPULAR_CITY_SUGGESTIONS.map((c) => (
+                          <option key={c} value={c} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Province *</label>
+                      <input
+                        type="text"
+                        required
+                        list="ph-provinces-list"
+                        value={province}
+                        onChange={(e) => {
+                          setProvince(e.target.value);
+                          if (stepError) setStepError('');
+                        }}
+                        placeholder="e.g. Davao del Sur, Cebu, Metro Manila"
+                        className={`w-full bg-[#0B0E14] border rounded-lg px-3.5 py-2.5 text-sm text-white ${
+                          attemptedNext && !provinceValid ? 'border-red-500/70' : 'border-white/15'
+                        }`}
+                      />
+                      <datalist id="ph-provinces-list">
+                        {POPULAR_PROVINCE_SUGGESTIONS.map((p) => (
+                          <option key={p} value={p} />
+                        ))}
+                      </datalist>
+                    </div>
+                  </div>
+
+                  <CheckoutLocationPickerMap
+                    lat={customerLat}
+                    lng={customerLng}
+                    onPickLocation={handlePickMapLocation}
+                    matchedLabel={gpsMatchedLabel}
+                  />
+
+                  {shippingMode === 'distance' && (
+                    <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <div className="space-y-1">
+                        <p className="font-semibold text-white inline-flex items-center gap-1.5">
+                          <Truck className="w-3 h-3 text-[#0088FF]" />
+                          {deliveryQuote.isEstimated
+                            ? 'Auto Distance Shipping Calculator'
+                            : `${deliveryQuote.zoneLabel} · ~${deliveryQuote.distanceKm} km from Davao Hub`}
+                        </p>
+                        <p className="text-slate-400">
+                          {deliveryQuote.isEstimated
+                            ? 'Enter your City, Province, or Postal Code above to auto-calculate courier fee.'
+                            : `${deliveryQuote.courierName} · Est. ${deliveryQuote.etaText} (${deliveryQuote.matchedLocationLabel})`}
+                        </p>
+                      </div>
+                      <div className="text-left sm:text-right shrink-0">
+                        <span className="text-[11px] text-slate-400 block">Computed Shipping</span>
+                        {qualifiesFreeDelivery && deliveryQuote.originalFeeCentavos > 0 ? (
+                          <span className="font-mono font-semibold text-emerald-400">
+                            <span className="line-through text-slate-500 mr-1.5">
+                              {formatPHP(deliveryQuote.originalFeeCentavos)}
+                            </span>
+                            ₱0.00 (Free)
+                          </span>
+                        ) : (
+                          <span className="font-mono text-sm font-bold text-[#0088FF]">
+                            {deliveryQuote.isEstimated
+                              ? `From ${formatPHP(deliveryQuote.originalFeeCentavos)}`
+                              : formatPHP(deliveryQuote.shippingFeeCentavos)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  {fulfillmentMethod === 'pickup'
+                    ? 'Preferred Pick-Up Date / Notes (Optional)'
+                    : 'Delivery Landmark / Order Notes (Optional)'}
+                </label>
+                <textarea
+                  rows={2}
+                  value={orderNotes}
+                  onChange={(e) => setOrderNotes(e.target.value)}
+                  placeholder={
+                    fulfillmentMethod === 'pickup'
+                      ? 'e.g. Will pick up today around 3:00 PM...'
+                      : 'Delivery landmark, gate instructions, or BIOS update request...'
+                  }
+                  className="w-full bg-[#0B0E14] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white"
+                />
+              </div>
+
+              <div className="pt-4 border-t border-white/10 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => goToStep(1)}
+                  className="px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to Fulfillment
+                </button>
+                <button
+                  type="button"
+                  aria-disabled={!step2Valid}
+                  onClick={handleNextStep}
+                  className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                    step2Valid
+                      ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
+                      : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
+                  }`}
+                >
+                  Next: Choose Payment Method
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
-          </div>
+          </section>
+        )}
 
-          <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4">
+        {/* STEP 3: Choose Payment Method */}
+        {currentStep === 3 && (
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-lg font-semibold text-white">
-                3. Choose Payment Method
-              </h2>
+              <div>
+                <h2 className="font-display text-xl font-semibold text-white">
+                  3. Choose Payment Method
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Select a payment method to proceed to your final Order Summary.
+                </p>
+              </div>
               <span className="text-xs text-slate-400">
                 GCash · BPI · Cash on Delivery · Cash Payment
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {methods.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setPaymentMethod(m.id)}
-                  className={`p-3.5 rounded-lg border text-left transition-colors ${
-                    paymentMethod === m.id
-                      ? 'border-[#0088FF] bg-[#0088FF]/10'
-                      : 'border-white/12 bg-[#0B0E14] hover:border-white/25'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    {m.id === 'GCash' && <Smartphone className="w-3.5 h-3.5 text-[#0088FF]" />}
-                    {m.id === 'BPI' && <Landmark className="w-3.5 h-3.5 text-rose-400" />}
-                    {m.id === 'Cash on Delivery' && <Truck className="w-3.5 h-3.5 text-emerald-400" />}
-                    {m.id === 'Cash Payment' && <Banknote className="w-3.5 h-3.5 text-amber-400" />}
-                    <p className="text-sm font-semibold text-white">{m.label}</p>
-                  </div>
-                  <p className="text-xs text-slate-400 mt-1">{m.detail}</p>
-                </button>
-              ))}
-            </div>
+            {methods.length === 0 ? (
+              <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-200">
+                No payment methods are currently enabled. Please contact store support.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {methods.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setPaymentMethod(m.id);
+                      setStepError('');
+                      setAttemptedNext(false);
+                    }}
+                    className={`p-4 rounded-lg border text-left transition-colors ${
+                      paymentMethod === m.id
+                        ? 'border-[#0088FF] bg-[#0088FF]/10'
+                        : attemptedNext && !paymentMethod
+                        ? 'border-red-500/50 bg-[#0B0E14] hover:border-red-400'
+                        : 'border-white/12 bg-[#0B0E14] hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      {m.id === 'GCash' && <Smartphone className="w-4 h-4 text-[#0088FF]" />}
+                      {m.id === 'BPI' && <Landmark className="w-4 h-4 text-rose-400" />}
+                      {m.id === 'Cash on Delivery' && <Truck className="w-4 h-4 text-emerald-400" />}
+                      {m.id === 'Cash Payment' && <Banknote className="w-4 h-4 text-amber-400" />}
+                      <p className="text-sm font-semibold text-white">{m.label}</p>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1.5">{m.detail}</p>
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Direct Admin GCash QR Code & Account Panel */}
             {paymentMethod === 'GCash' && !usePayMongoGcash && (
@@ -870,169 +1153,300 @@ export function CheckoutPage() {
                 </div>
               </div>
             )}
-          </div>
-        </div>
 
-        {/* Order Summary */}
-        <aside className="lg:col-span-5 bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-5 lg:sticky lg:top-24">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-lg font-semibold text-white">Order Summary</h2>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {cart.reduce((sum, i) => sum + i.quantity, 0)}{' '}
-              {cart.reduce((sum, i) => sum + i.quantity, 0) === 1 ? 'item' : 'items'}
-            </span>
-          </div>
-
-          <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
-            {cart.map((item) => (
-              <div
-                key={`${item.product_id}-${item.variant_id ?? 'base'}`}
-                className="p-3 rounded-lg bg-[#0B0E14] border border-white/8 space-y-2.5 text-sm"
+            <div className="pt-4 border-t border-white/10 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => goToStep(2)}
+                className="px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
               >
-                <div className="flex justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-white font-medium truncate">{item.product_name}</p>
-                    <p className="text-xs text-slate-400 font-mono">
-                      {item.sku} · {formatPHP(item.unit_price_centavos)} each
-                    </p>
-                  </div>
-                  <span className="font-mono tabular-nums font-semibold text-white shrink-0">
-                    {formatPHP(item.unit_price_centavos * item.quantity)}
-                  </span>
-                </div>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Details
+              </button>
+              <button
+                type="button"
+                aria-disabled={!step3Valid}
+                onClick={handleNextStep}
+                className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                  step3Valid
+                    ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
+                    : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
+                }`}
+              >
+                Next: Review Order Summary
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </section>
+        )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/8">
-                  <div className="flex items-center gap-2">
-                    <div className="inline-flex items-center border border-white/15 rounded-md bg-[#12161E]">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCartQty(item.product_id, item.variant_id, item.quantity - 1)
-                        }
-                        aria-label={`Decrease quantity for ${item.product_name}`}
-                        className="p-1.5 text-slate-300 hover:text-white"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="px-2.5 min-w-[2rem] text-center text-xs font-mono tabular-nums text-white">
-                        {item.quantity}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCartQty(item.product_id, item.variant_id, item.quantity + 1)
-                        }
-                        disabled={item.quantity >= item.stock_qty}
-                        aria-label={`Increase quantity for ${item.product_name}`}
-                        className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-                    <span className="text-[11px] text-slate-400 tabular-nums">
-                      {item.stock_qty > 0 ? `Stock left: ${item.stock_qty}` : 'Out of stock'}
-                    </span>
-                  </div>
+        {/* STEP 4: Final Order Summary & Confirm */}
+        {currentStep === 4 && (
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-6">
+            <div className="flex items-center justify-between gap-2 pb-4 border-b border-white/10">
+              <div>
+                <h2 className="font-display text-xl font-semibold text-white">
+                  4. Order Summary & Confirmation
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Review your fulfillment option, contact details, payment method, and items before confirming.
+                </p>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                {totalItemCount} {totalItemCount === 1 ? 'item' : 'items'}
+              </span>
+            </div>
+
+            {/* Review Details Strip */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-white/10 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-300">Fulfillment Option</span>
                   <button
                     type="button"
-                    onClick={() => removeFromCart(item.product_id, item.variant_id)}
-                    aria-label={`Remove ${item.product_name}`}
-                    className="text-xs text-slate-400 hover:text-red-400 inline-flex items-center gap-1"
+                    onClick={() => goToStep(1)}
+                    className="text-xs text-[#0088FF] hover:underline inline-flex items-center gap-1"
                   >
-                    <Trash2 className="w-3 h-3" />
-                    Remove
+                    <Pencil className="w-3 h-3" />
+                    Edit
                   </button>
                 </div>
+                <p className="text-sm font-semibold text-white inline-flex items-center gap-1.5">
+                  {fulfillmentMethod === 'pickup' ? (
+                    <Store className="w-3.5 h-3.5 text-[#0088FF]" />
+                  ) : (
+                    <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
+                  )}
+                  {fulfillmentMethod === 'pickup' ? 'Store Pick Up' : 'Door-to-Door Delivery'}
+                </p>
+                <p className="text-xs text-slate-400">
+                  {fulfillmentMethod === 'pickup'
+                    ? /^https?:\/\//i.test(settings.store_address || '')
+                      ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
+                      : settings.store_address || 'Davao City Store Counter'
+                    : shippingMode === 'distance' && !deliveryQuote.isEstimated
+                    ? `${deliveryQuote.zoneLabel} (~${deliveryQuote.distanceKm} km)`
+                    : 'Delivered to your address'}
+                </p>
               </div>
-            ))}
-          </div>
 
-          <div className="space-y-2 text-sm border-t border-white/10 pt-4">
-            {fulfillmentMethod === 'delivery' && shippingMode !== 'free' && threshold > 0 && (
-              <div className="space-y-1.5 pb-2 border-b border-white/8">
-                <div className="flex items-center justify-between text-xs">
-                  <span className={qualifiesFreeDelivery ? 'text-emerald-400 font-medium' : 'text-slate-300'}>
-                    {qualifiesFreeDelivery
-                      ? 'Free Door-to-Door Delivery Unlocked'
-                      : `Add ${formatPHP(threshold - subtotalCentavos)} for Free Delivery`}
-                  </span>
-                  <span className="font-mono tabular-nums text-[11px] text-slate-400">
-                    {Math.min(100, Math.round((subtotalCentavos / threshold) * 100))}%
-                  </span>
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-white/10 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-300">Delivery & Contact</span>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(2)}
+                    className="text-xs text-[#0088FF] hover:underline inline-flex items-center gap-1"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    Edit
+                  </button>
                 </div>
-                <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-200 ${
-                      qualifiesFreeDelivery ? 'bg-emerald-400' : 'bg-[#0088FF]'
-                    }`}
-                    style={{ width: `${Math.min(100, Math.round((subtotalCentavos / threshold) * 100))}%` }}
-                  />
-                </div>
-              </div>
-            )}
-            <div className="flex justify-between text-slate-300">
-              <span>Subtotal</span>
-              <span className="font-mono tabular-nums text-white">{formatPHP(subtotalCentavos)}</span>
-            </div>
-            <div className="flex justify-between text-slate-300">
-              <span>Fulfillment</span>
-              <span className="text-white font-medium text-right">
-                {fulfillmentMethod === 'pickup'
-                  ? 'Store Pick Up'
-                  : shippingMode === 'distance' && !deliveryQuote.isEstimated
-                  ? `${deliveryQuote.zoneLabel} (~${deliveryQuote.distanceKm} km)`
-                  : 'Door-to-Door Delivery'}
-              </span>
-            </div>
-            <div className="flex justify-between text-slate-300">
-              <span>Shipping Fee</span>
-              <span className="font-mono tabular-nums text-white text-right">
-                {fulfillmentMethod === 'pickup' ? (
-                  '₱0.00 (Store Pick Up)'
-                ) : shippingMode === 'free' ? (
-                  <span className="text-emerald-400">₱0.00 (No Shipping Fee)</span>
-                ) : qualifiesFreeDelivery && shippingQuote.originalFeeCentavos > 0 ? (
-                  <>
-                    <span className="line-through text-slate-500 mr-1.5">
-                      {formatPHP(shippingQuote.originalFeeCentavos)}
-                    </span>
-                    <span className="text-emerald-400">₱0.00 (Free)</span>
-                  </>
-                ) : shippingQuote.isEstimated ? (
-                  `From ${formatPHP(shippingQuote.originalFeeCentavos)} (Auto)`
-                ) : (
-                  formatPHP(shippingFeeCentavos)
+                <p className="text-sm font-semibold text-white truncate">{customerName}</p>
+                <p className="text-xs text-slate-400 truncate">
+                  {customerPhone} · {customerEmail}
+                </p>
+                {fulfillmentMethod === 'delivery' && (
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    {shippingAddress}, {city}, {province} {postalCode}
+                  </p>
                 )}
-              </span>
-            </div>
-            {fulfillmentMethod === 'delivery' && shippingMode === 'distance' && !deliveryQuote.isEstimated && (
-              <p className="text-[11px] text-slate-400 text-right">
-                {deliveryQuote.courierName} · Est. {deliveryQuote.etaText}
-              </p>
-            )}
-            <div className="flex justify-between text-base font-bold text-white pt-2 border-t border-white/10">
-              <span>Total Amount</span>
-              <span className="font-mono tabular-nums text-[#0088FF] text-xl">
-                {formatPHP(totalCentavos)}
-              </span>
-            </div>
-          </div>
+                {orderNotes.trim() && (
+                  <p className="text-[11px] text-slate-400 italic">Note: {orderNotes.trim()}</p>
+                )}
+              </div>
 
-          <button
-            type="submit"
-            disabled={submitting || methods.length === 0}
-            className="w-full py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2"
-          >
-            <CreditCard className="w-3.5 h-3.5" />
-            {submitting
-              ? 'Processing Order...'
-              : usePayMongoGcash
-              ? 'Proceed to PayMongo (GCash)'
-              : paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
-              ? `Place Order (${paymentMethod})`
-              : `Confirm Order (${paymentMethod})`}
-          </button>
-        </aside>
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-white/10 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-300">Payment Method</span>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(3)}
+                    className="text-xs text-[#0088FF] hover:underline inline-flex items-center gap-1"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    Edit
+                  </button>
+                </div>
+                <p className="text-sm font-semibold text-white">{paymentMethod}</p>
+                {paymentReference.trim() && (
+                  <p className="text-xs font-mono text-emerald-400">
+                    Ref #: {paymentReference.trim()}
+                  </p>
+                )}
+                <p className="text-xs text-slate-400">
+                  {usePayMongoGcash
+                    ? 'Redirect to PayMongo checkout after confirming.'
+                    : paymentMethod === 'GCash' || paymentMethod === 'BPI'
+                    ? 'Direct store account transfer / QR confirmation.'
+                    : 'Cash settlement upon order receipt.'}
+                </p>
+              </div>
+            </div>
+
+            {/* Cart Items List */}
+            <div className="space-y-3">
+              {cart.map((item) => (
+                <div
+                  key={`${item.product_id}-${item.variant_id ?? 'base'}`}
+                  className="p-3.5 rounded-lg bg-[#0B0E14] border border-white/8 space-y-2.5 text-sm"
+                >
+                  <div className="flex justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-white font-medium truncate">{item.product_name}</p>
+                      <p className="text-xs text-slate-400 font-mono">
+                        {item.sku} · {formatPHP(item.unit_price_centavos)} each
+                      </p>
+                    </div>
+                    <span className="font-mono tabular-nums font-semibold text-white shrink-0">
+                      {formatPHP(item.unit_price_centavos * item.quantity)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/8">
+                    <div className="flex items-center gap-2">
+                      <div className="inline-flex items-center border border-white/15 rounded-md bg-[#12161E]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCartQty(item.product_id, item.variant_id, item.quantity - 1)
+                          }
+                          aria-label={`Decrease quantity for ${item.product_name}`}
+                          className="p-1.5 text-slate-300 hover:text-white"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <span className="px-2.5 min-w-[2rem] text-center text-xs font-mono tabular-nums text-white">
+                          {item.quantity}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCartQty(item.product_id, item.variant_id, item.quantity + 1)
+                          }
+                          disabled={item.quantity >= item.stock_qty}
+                          aria-label={`Increase quantity for ${item.product_name}`}
+                          className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <span className="text-[11px] text-slate-400 tabular-nums">
+                        {item.stock_qty > 0 ? `Stock left: ${item.stock_qty}` : 'Out of stock'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeFromCart(item.product_id, item.variant_id)}
+                      aria-label={`Remove ${item.product_name}`}
+                      className="text-xs text-slate-400 hover:text-red-400 inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Totals Breakdown */}
+            <div className="space-y-2 text-sm border-t border-white/10 pt-4">
+              {fulfillmentMethod === 'delivery' && shippingMode !== 'free' && threshold > 0 && (
+                <div className="space-y-1.5 pb-2 border-b border-white/8">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className={qualifiesFreeDelivery ? 'text-emerald-400 font-medium' : 'text-slate-300'}>
+                      {qualifiesFreeDelivery
+                        ? 'Free Door-to-Door Delivery Unlocked'
+                        : `Add ${formatPHP(threshold - subtotalCentavos)} for Free Delivery`}
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                      {Math.min(100, Math.round((subtotalCentavos / threshold) * 100))}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-200 ${
+                        qualifiesFreeDelivery ? 'bg-emerald-400' : 'bg-[#0088FF]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.round((subtotalCentavos / threshold) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-between text-slate-300">
+                <span>Subtotal</span>
+                <span className="font-mono tabular-nums text-white">{formatPHP(subtotalCentavos)}</span>
+              </div>
+              <div className="flex justify-between text-slate-300">
+                <span>Fulfillment</span>
+                <span className="text-white font-medium text-right">
+                  {fulfillmentMethod === 'pickup'
+                    ? 'Store Pick Up'
+                    : shippingMode === 'distance' && !deliveryQuote.isEstimated
+                    ? `${deliveryQuote.zoneLabel} (~${deliveryQuote.distanceKm} km)`
+                    : 'Door-to-Door Delivery'}
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-300">
+                <span>Shipping Fee</span>
+                <span className="font-mono tabular-nums text-white text-right">
+                  {fulfillmentMethod === 'pickup' ? (
+                    '₱0.00 (Store Pick Up)'
+                  ) : shippingMode === 'free' ? (
+                    <span className="text-emerald-400">₱0.00 (No Shipping Fee)</span>
+                  ) : qualifiesFreeDelivery && shippingQuote.originalFeeCentavos > 0 ? (
+                    <>
+                      <span className="line-through text-slate-500 mr-1.5">
+                        {formatPHP(shippingQuote.originalFeeCentavos)}
+                      </span>
+                      <span className="text-emerald-400">₱0.00 (Free)</span>
+                    </>
+                  ) : shippingQuote.isEstimated ? (
+                    `From ${formatPHP(shippingQuote.originalFeeCentavos)} (Auto)`
+                  ) : (
+                    formatPHP(shippingFeeCentavos)
+                  )}
+                </span>
+              </div>
+              {fulfillmentMethod === 'delivery' && shippingMode === 'distance' && !deliveryQuote.isEstimated && (
+                <p className="text-[11px] text-slate-400 text-right">
+                  {deliveryQuote.courierName} · Est. {deliveryQuote.etaText}
+                </p>
+              )}
+              <div className="flex justify-between text-base font-bold text-white pt-3 border-t border-white/10">
+                <span>Total Amount</span>
+                <span className="font-mono tabular-nums text-[#0088FF] text-2xl">
+                  {formatPHP(totalCentavos)}
+                </span>
+              </div>
+            </div>
+
+            <div className="pt-4 border-t border-white/10 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => goToStep(3)}
+                className="px-4 py-3 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Payment
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || methods.length === 0 || !step2Valid || !step3Valid}
+                className="px-8 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                <CreditCard className="w-4 h-4" />
+                {submitting
+                  ? 'Processing Order...'
+                  : usePayMongoGcash
+                  ? 'Proceed to PayMongo (GCash)'
+                  : paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
+                  ? `Confirm & Place Order (${paymentMethod})`
+                  : `Confirm Order (${paymentMethod})`}
+              </button>
+            </div>
+          </section>
+        )}
       </form>
     </div>
   );
