@@ -117,8 +117,19 @@ export const BLUEPRINT_LIMITS = {
   usernameMax: 40,
   credentialTokenMax: 1200,
   storeNameMax: 120,
-  storeAddressMax: 240,
-  socialUrlMax: 300,
+  storeTaglineMax: 240,
+  storeAddressMax: 1000,
+  socialUrlMax: 600,
+  qrUrlMax: 450000,
+  instructionsMax: 600,
+  accountNameMax: 120,
+  accountNumberMax: 60,
+  categoryIdsCsvMax: 200,
+  catalogCategoryMax: 240,
+  modelMax: 120,
+  descriptionMax: 2000,
+  warrantyMax: 200,
+  catalogImageUrlMax: 500000,
 } as const;
 
 export function sanitizeBlueprintString(raw: string, maxLen: number): string {

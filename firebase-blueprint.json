@@ -303,7 +303,7 @@
     },
     "StoreCatalogItem": {
       "title": "StoreCatalogItem",
-      "description": "Public hardware catalog item synced to Firestore by store admin.",
+      "description": "Public hardware catalog item with persistent product image synced to Firestore by store admin.",
       "type": "object",
       "properties": {
         "productId": {
@@ -331,11 +331,9 @@
           "minLength": 1,
           "maxLength": 180
         },
-        "categoryName": {
-          "type": "string",
-          "description": "Category label.",
-          "minLength": 1,
-          "maxLength": 100
+        "brandId": {
+          "type": "integer",
+          "description": "Numeric brand identifier."
         },
         "brandName": {
           "type": "string",
@@ -343,9 +341,44 @@
           "minLength": 1,
           "maxLength": 100
         },
+        "categoryId": {
+          "type": "integer",
+          "description": "Primary numeric category identifier."
+        },
+        "categoryIdsCsv": {
+          "type": "string",
+          "description": "Comma-separated list of assigned category IDs.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "categoryName": {
+          "type": "string",
+          "description": "Category label.",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "model": {
+          "type": "string",
+          "description": "Hardware model code.",
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Product description.",
+          "maxLength": 2000
+        },
+        "warrantyInfo": {
+          "type": "string",
+          "description": "Warranty terms.",
+          "maxLength": 200
+        },
         "priceCentavos": {
           "type": "integer",
           "description": "Price in PHP centavos."
+        },
+        "salePriceCentavos": {
+          "type": "integer",
+          "description": "Optional sale price in PHP centavos (0 when not on sale)."
         },
         "stockQty": {
           "type": "integer",
@@ -355,6 +388,15 @@
           "type": "string",
           "enum": ["Active", "Inactive", "Out of Stock"],
           "description": "Catalog publication state."
+        },
+        "isFeatured": {
+          "type": "boolean",
+          "description": "Whether the item is featured on homepage."
+        },
+        "primaryImageUrl": {
+          "type": "string",
+          "description": "Persistent product image URL or compact compressed data URL.",
+          "maxLength": 500000
         },
         "updatedAt": {
           "type": "string",
@@ -367,11 +409,20 @@
         "sku",
         "name",
         "slug",
-        "categoryName",
+        "brandId",
         "brandName",
+        "categoryId",
+        "categoryIdsCsv",
+        "categoryName",
+        "model",
+        "description",
+        "warrantyInfo",
         "priceCentavos",
+        "salePriceCentavos",
         "stockQty",
         "status",
+        "isFeatured",
+        "primaryImageUrl",
         "updatedAt"
       ]
     },
@@ -447,7 +498,7 @@
     },
     "StoreContactSettings": {
       "title": "StoreContactSettings",
-      "description": "Public store contact details readable by storefront customers and editable strictly by Store Admin.",
+      "description": "Public store contact, shipping, and non-secret gateway/QR settings readable by customers and editable strictly by Store Admin.",
       "type": "object",
       "properties": {
         "settingId": {
@@ -462,6 +513,11 @@
           "description": "Public storefront display name.",
           "maxLength": 120
         },
+        "storeTagline": {
+          "type": "string",
+          "description": "Public storefront tagline.",
+          "maxLength": 240
+        },
         "storeEmail": {
           "type": "string",
           "description": "Public official store email.",
@@ -474,33 +530,135 @@
         },
         "storeAddress": {
           "type": "string",
-          "description": "Public store physical location.",
-          "maxLength": 240
+          "description": "Public store physical location or Maps link.",
+          "maxLength": 1000
         },
         "facebookUrl": {
           "type": "string",
           "description": "Official Facebook page URL.",
-          "maxLength": 300
+          "maxLength": 600
         },
         "messengerUrl": {
           "type": "string",
           "description": "Official Messenger URL.",
-          "maxLength": 300
+          "maxLength": 600
+        },
+        "shippingMode": {
+          "type": "string",
+          "enum": ["free", "distance", "flat"],
+          "description": "Active shipping calculation mode."
+        },
+        "shippingBaseFeeCentavos": {
+          "type": "integer",
+          "description": "Base Davao delivery fee in centavos."
+        },
+        "shippingFlatFeeCentavos": {
+          "type": "integer",
+          "description": "Flat nationwide delivery fee in centavos."
+        },
+        "freeShippingThresholdCentavos": {
+          "type": "integer",
+          "description": "Minimum subtotal for free shipping in centavos."
+        },
+        "paymongoMode": {
+          "type": "string",
+          "enum": ["test", "live"],
+          "description": "PayMongo gateway environment mode."
+        },
+        "gcashEnabled": {
+          "type": "boolean",
+          "description": "Whether GCash checkout is enabled."
+        },
+        "gcashMode": {
+          "type": "string",
+          "enum": ["direct_qr", "paymongo"],
+          "description": "GCash collection mode."
+        },
+        "gcashAccountName": {
+          "type": "string",
+          "description": "Public GCash receiver account name.",
+          "maxLength": 120
+        },
+        "gcashAccountNumber": {
+          "type": "string",
+          "description": "Public GCash receiver mobile number.",
+          "maxLength": 60
+        },
+        "gcashQrUrl": {
+          "type": "string",
+          "description": "Public GCash QR code image URL or compact data URL.",
+          "maxLength": 450000
+        },
+        "gcashInstructions": {
+          "type": "string",
+          "description": "GCash payment instructions.",
+          "maxLength": 600
+        },
+        "bpiEnabled": {
+          "type": "boolean",
+          "description": "Whether BPI checkout is enabled."
+        },
+        "bpiAccountName": {
+          "type": "string",
+          "description": "Public BPI receiver account name.",
+          "maxLength": 120
+        },
+        "bpiAccountNumber": {
+          "type": "string",
+          "description": "Public BPI receiver account number.",
+          "maxLength": 60
+        },
+        "bpiQrUrl": {
+          "type": "string",
+          "description": "Public BPI QR code image URL or compact data URL.",
+          "maxLength": 450000
+        },
+        "bpiInstructions": {
+          "type": "string",
+          "description": "BPI payment instructions.",
+          "maxLength": 600
+        },
+        "codEnabled": {
+          "type": "boolean",
+          "description": "Whether Cash on Delivery is enabled."
+        },
+        "cashPaymentEnabled": {
+          "type": "boolean",
+          "description": "Whether Store Cash Payment is enabled."
         },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when contact settings were updated."
+          "description": "Server timestamp when settings were updated."
         }
       },
       "required": [
         "settingId",
         "storeName",
+        "storeTagline",
         "storeEmail",
         "storePhone",
         "storeAddress",
         "facebookUrl",
         "messengerUrl",
+        "shippingMode",
+        "shippingBaseFeeCentavos",
+        "shippingFlatFeeCentavos",
+        "freeShippingThresholdCentavos",
+        "paymongoMode",
+        "gcashEnabled",
+        "gcashMode",
+        "gcashAccountName",
+        "gcashAccountNumber",
+        "gcashQrUrl",
+        "gcashInstructions",
+        "bpiEnabled",
+        "bpiAccountName",
+        "bpiAccountNumber",
+        "bpiQrUrl",
+        "bpiInstructions",
+        "codEnabled",
+        "cashPaymentEnabled",
         "updatedAt"
       ]
     }

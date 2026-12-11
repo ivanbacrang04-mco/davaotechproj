@@ -16,7 +16,7 @@ import { ProductCard } from './ProductCard.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function HomePage() {
-  const { navigate, settings, buyNow, setQuickViewProduct, recordProductView } =
+  const { navigate, settings, buyNow, setQuickViewProduct, recordProductView, mergeStoreProducts } =
     useApp();
   const [products, setProducts] = useState<Product[]>([]);
   const [activeTab, setActiveTab] = useState<'featured' | 'bestseller' | 'new' | 'sale'>('featured');
@@ -42,7 +42,7 @@ export function HomePage() {
       .catch(() => {});
   });
 
-  const safeProducts = Array.isArray(products) ? products : [];
+  const safeProducts = mergeStoreProducts(Array.isArray(products) ? products : []);
 
   const spotlightItems = safeProducts
     .filter((p) => p.status === 'Active' && p.stock_qty > 0)

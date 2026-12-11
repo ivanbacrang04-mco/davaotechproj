@@ -126,5 +126,12 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     expected: 'PERMISSION_DENIED',
     reason: 'Customers have read-only single-doc get access; only verified Store Admin can modify /storeSettings/public',
   },
+  {
+    id: 15,
+    name: 'Oversized Catalog Image or Ghost Field Injection',
+    targetPath: '/storeCatalog/prod_1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'isValidStoreCatalogItem enforces primaryImageUrl.size() <= 500000 and strict keys().hasOnly',
+  },
 ];
-

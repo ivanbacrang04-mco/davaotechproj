@@ -237,6 +237,26 @@ export function sanitizeText(value: unknown, maxLen = 500): string {
   return value.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
 }
 
+export function normalizeHttpUrlInput(raw: unknown, maxLen = 600): { value: string; valid: boolean } {
+  const clean = sanitizeText(raw, maxLen);
+  if (!clean) return { value: '', valid: true };
+  if (clean.startsWith('/')) return { value: clean, valid: false };
+  const candidate = /^https?:\/\//i.test(clean)
+    ? clean
+    : /^[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#].*)?$/i.test(clean)
+    ? `https://${clean}`
+    : clean;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { value: clean, valid: false };
+    }
+    return { value: parsed.toString().slice(0, maxLen), valid: true };
+  } catch {
+    return { value: clean, valid: false };
+  }
+}
+
 export function isValidHttpUrl(url: string): boolean {
   if (!url) return true;
   try {

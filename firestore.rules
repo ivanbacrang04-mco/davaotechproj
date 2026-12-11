@@ -73,12 +73,26 @@ service cloud.firestore {
 
     function isValidStoreContactSettings(data, settingId) {
       return data.keys().hasAll([
-          'settingId', 'storeName', 'storeEmail', 'storePhone',
-          'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+          'settingId', 'storeName', 'storeTagline', 'storeEmail', 'storePhone',
+          'storeAddress', 'facebookUrl', 'messengerUrl',
+          'shippingMode', 'shippingBaseFeeCentavos', 'shippingFlatFeeCentavos',
+          'freeShippingThresholdCentavos', 'paymongoMode',
+          'gcashEnabled', 'gcashMode', 'gcashAccountName', 'gcashAccountNumber',
+          'gcashQrUrl', 'gcashInstructions',
+          'bpiEnabled', 'bpiAccountName', 'bpiAccountNumber',
+          'bpiQrUrl', 'bpiInstructions',
+          'codEnabled', 'cashPaymentEnabled', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'settingId', 'storeName', 'storeEmail', 'storePhone',
-          'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+          'settingId', 'storeName', 'storeTagline', 'storeEmail', 'storePhone',
+          'storeAddress', 'facebookUrl', 'messengerUrl',
+          'shippingMode', 'shippingBaseFeeCentavos', 'shippingFlatFeeCentavos',
+          'freeShippingThresholdCentavos', 'paymongoMode',
+          'gcashEnabled', 'gcashMode', 'gcashAccountName', 'gcashAccountNumber',
+          'gcashQrUrl', 'gcashInstructions',
+          'bpiEnabled', 'bpiAccountName', 'bpiAccountNumber',
+          'bpiQrUrl', 'bpiInstructions',
+          'codEnabled', 'cashPaymentEnabled', 'updatedAt'
         ]) &&
         data.settingId is string &&
         data.settingId.size() >= 1 &&
@@ -86,13 +100,32 @@ service cloud.firestore {
         data.settingId.matches('^[a-zA-Z0-9_\\-]+$') &&
         data.settingId == settingId &&
         data.storeName is string && data.storeName.size() <= 120 &&
+        data.storeTagline is string && data.storeTagline.size() <= 240 &&
         data.storeEmail is string && data.storeEmail.size() <= 160 &&
         data.storePhone is string && data.storePhone.size() <= 40 &&
-        data.storeAddress is string && data.storeAddress.size() <= 240 &&
-        data.facebookUrl is string && data.facebookUrl.size() <= 300 &&
+        data.storeAddress is string && data.storeAddress.size() <= 1000 &&
+        data.facebookUrl is string && data.facebookUrl.size() <= 600 &&
         (data.facebookUrl == '' || data.facebookUrl.matches('^https?://.+')) &&
-        data.messengerUrl is string && data.messengerUrl.size() <= 300 &&
+        data.messengerUrl is string && data.messengerUrl.size() <= 600 &&
         (data.messengerUrl == '' || data.messengerUrl.matches('^https?://.+')) &&
+        data.shippingMode in ['free', 'distance', 'flat'] &&
+        data.shippingBaseFeeCentavos is int && data.shippingBaseFeeCentavos >= 0 &&
+        data.shippingFlatFeeCentavos is int && data.shippingFlatFeeCentavos >= 0 &&
+        data.freeShippingThresholdCentavos is int && data.freeShippingThresholdCentavos >= 0 &&
+        data.paymongoMode in ['test', 'live'] &&
+        data.gcashEnabled is bool &&
+        data.gcashMode in ['direct_qr', 'paymongo'] &&
+        data.gcashAccountName is string && data.gcashAccountName.size() <= 120 &&
+        data.gcashAccountNumber is string && data.gcashAccountNumber.size() <= 60 &&
+        data.gcashQrUrl is string && data.gcashQrUrl.size() <= 450000 &&
+        data.gcashInstructions is string && data.gcashInstructions.size() <= 600 &&
+        data.bpiEnabled is bool &&
+        data.bpiAccountName is string && data.bpiAccountName.size() <= 120 &&
+        data.bpiAccountNumber is string && data.bpiAccountNumber.size() <= 60 &&
+        data.bpiQrUrl is string && data.bpiQrUrl.size() <= 450000 &&
+        data.bpiInstructions is string && data.bpiInstructions.size() <= 600 &&
+        data.codEnabled is bool &&
+        data.cashPaymentEnabled is bool &&
         data.updatedAt is timestamp;
     }
 
@@ -177,12 +210,16 @@ service cloud.firestore {
 
     function isValidStoreCatalogItem(data, productId) {
       return data.keys().hasAll([
-          'productId', 'sku', 'name', 'slug', 'categoryName',
-          'brandName', 'priceCentavos', 'stockQty', 'status', 'updatedAt'
+          'productId', 'sku', 'name', 'slug', 'brandId', 'brandName',
+          'categoryId', 'categoryIdsCsv', 'categoryName', 'model',
+          'description', 'warrantyInfo', 'priceCentavos', 'salePriceCentavos',
+          'stockQty', 'status', 'isFeatured', 'primaryImageUrl', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'productId', 'sku', 'name', 'slug', 'categoryName',
-          'brandName', 'priceCentavos', 'stockQty', 'status', 'updatedAt'
+          'productId', 'sku', 'name', 'slug', 'brandId', 'brandName',
+          'categoryId', 'categoryIdsCsv', 'categoryName', 'model',
+          'description', 'warrantyInfo', 'priceCentavos', 'salePriceCentavos',
+          'stockQty', 'status', 'isFeatured', 'primaryImageUrl', 'updatedAt'
         ]) &&
         data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
         data.productId.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -190,11 +227,20 @@ service cloud.firestore {
         data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 180 &&
         data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 180 &&
-        data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 100 &&
+        data.brandId is int && data.brandId >= 1 &&
         data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 100 &&
+        data.categoryId is int && data.categoryId >= 1 &&
+        data.categoryIdsCsv is string && data.categoryIdsCsv.size() >= 1 && data.categoryIdsCsv.size() <= 200 &&
+        data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 240 &&
+        data.model is string && data.model.size() <= 120 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.warrantyInfo is string && data.warrantyInfo.size() <= 200 &&
         data.priceCentavos is int && data.priceCentavos >= 0 &&
+        data.salePriceCentavos is int && data.salePriceCentavos >= 0 &&
         data.stockQty is int && data.stockQty >= 0 &&
         data.status in ['Active', 'Inactive', 'Out of Stock'] &&
+        data.isFeatured is bool &&
+        data.primaryImageUrl is string && data.primaryImageUrl.size() <= 500000 &&
         data.updatedAt is timestamp;
     }
 
@@ -237,7 +283,7 @@ service cloud.firestore {
       allow delete: if isValidId(staffKey) && isAdmin();
     }
 
-    // Public Store Contact Settings (read-only single doc for customers; strictly Store Admin editable)
+    // Public Store Contact, Shipping & Non-Secret Gateway Settings (read-only single doc for customers; strictly Store Admin editable)
     match /storeSettings/{settingId} {
       allow get: if isValidId(settingId) && settingId == 'public' && request.time != null;
       allow list: if false;
@@ -251,7 +297,15 @@ service cloud.firestore {
         isAdmin() &&
         isValidStoreContactSettings(incoming(), settingId) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'storeName', 'storeEmail', 'storePhone', 'storeAddress', 'facebookUrl', 'messengerUrl', 'updatedAt'
+          'storeName', 'storeTagline', 'storeEmail', 'storePhone', 'storeAddress',
+          'facebookUrl', 'messengerUrl',
+          'shippingMode', 'shippingBaseFeeCentavos', 'shippingFlatFeeCentavos',
+          'freeShippingThresholdCentavos', 'paymongoMode',
+          'gcashEnabled', 'gcashMode', 'gcashAccountName', 'gcashAccountNumber',
+          'gcashQrUrl', 'gcashInstructions',
+          'bpiEnabled', 'bpiAccountName', 'bpiAccountNumber',
+          'bpiQrUrl', 'bpiInstructions',
+          'codEnabled', 'cashPaymentEnabled', 'updatedAt'
         ]) &&
         incoming().settingId == existing().settingId &&
         incoming().updatedAt == request.time;
@@ -366,7 +420,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Public Active Store Catalog Mirror (Admin-managed)
+    // Public Active Store Catalog Mirror (Admin-managed with persistent product image)
     match /storeCatalog/{productId} {
       allow get: if isValidId(productId) && (existing().status == 'Active' || isAdmin());
       allow list: if resource.data.status == 'Active' || isBootstrapAdmin();
@@ -378,8 +432,10 @@ service cloud.firestore {
         isAdmin() &&
         isValidStoreCatalogItem(incoming(), productId) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'sku', 'name', 'slug', 'categoryName', 'brandName',
-          'priceCentavos', 'stockQty', 'status', 'updatedAt'
+          'sku', 'name', 'slug', 'brandId', 'brandName',
+          'categoryId', 'categoryIdsCsv', 'categoryName', 'model',
+          'description', 'warrantyInfo', 'priceCentavos', 'salePriceCentavos',
+          'stockQty', 'status', 'isFeatured', 'primaryImageUrl', 'updatedAt'
         ]) &&
         incoming().productId == existing().productId &&
         incoming().updatedAt == request.time;

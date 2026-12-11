@@ -1,6 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { apiFetch, getAuthToken, setAuthToken } from '../lib/api.ts';
-import { useFirebase } from './FirebaseContext.tsx';
+import {
+  deriveProductDocId,
+  getAdminCatalogVault,
+  getAdminSettingsVault,
+  getCatalogDeletedMap,
+} from '../lib/storeVault.ts';
+import { useFirebase, type CloudCatalogProduct } from './FirebaseContext.tsx';
 import type { CartItemView, Product, StoreSettings, UserSession } from '../shared/types.ts';
 
 export type LiveSyncTopic =
@@ -78,12 +84,28 @@ interface AppContextValue {
     topics: LiveSyncTopic[],
     listener: (ev: LiveSyncEvent) => void
   ) => () => void;
+  mergeStoreProducts: (
+    apiProducts: Product[],
+    filters?: {
+      q?: string;
+      group?: string;
+      category?: string;
+      brand?: string;
+      minPrice?: number;
+      maxPrice?: number;
+      onSale?: boolean;
+      inStock?: boolean;
+      sort?: string;
+    }
+  ) => Product[];
+  findFallbackProductBySlug: (slug: string) => Product | null;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser, cloudWishlist, toggleCloudWishlist, cloudStoreContact } = useFirebase();
+  const { firebaseUser, cloudWishlist, toggleCloudWishlist, cloudStoreContact, cloudCatalog } =
+    useFirebase();
   const [route, setRoute] = useState<string>(() => window.location.pathname + window.location.search);
   const [user, setUser] = useState<UserSession | null>(null);
   const [authRestoring, setAuthRestoring] = useState<boolean>(() => Boolean(getAuthToken()));
@@ -579,17 +601,313 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const mergedSettings = useMemo<Partial<StoreSettings>>(() => {
-    if (!cloudStoreContact) return settings;
+    const localVault = getAdminSettingsVault()?.settings;
+    const pickText = (...vals: Array<string | undefined | null>) => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim() !== '') return v.trim();
+      }
+      return '';
+    };
+    const pickImage = (...vals: Array<string | undefined | null>) => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim() !== '' && !v.trim().startsWith('/uploads/')) {
+          return v.trim();
+        }
+      }
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim() !== '') return v.trim();
+      }
+      return '';
+    };
+    const dbHasConfiguredContact = Boolean(
+      settings.store_email ||
+        settings.store_phone ||
+        settings.facebook_url ||
+        settings.messenger_url ||
+        settings.gcash_account_name ||
+        settings.bpi_account_name
+    );
+
+    const boolToFlag = (val: boolean | undefined, fallback: string | undefined) => {
+      if (val !== undefined) return val ? '1' : '0';
+      return fallback ?? '1';
+    };
+
     return {
       ...settings,
-      store_name: cloudStoreContact.storeName || settings.store_name || 'DAVAO TECH BARGAIN',
-      store_email: cloudStoreContact.storeEmail ?? settings.store_email ?? '',
-      store_phone: cloudStoreContact.storePhone ?? settings.store_phone ?? '',
-      store_address: cloudStoreContact.storeAddress ?? settings.store_address ?? '',
-      facebook_url: cloudStoreContact.facebookUrl ?? settings.facebook_url ?? '',
-      messenger_url: cloudStoreContact.messengerUrl ?? settings.messenger_url ?? '',
+      store_name: pickText(settings.store_name, cloudStoreContact?.storeName, localVault?.store_name) || 'DAVAO TECH BARGAIN',
+      store_tagline: pickText(settings.store_tagline, cloudStoreContact?.storeTagline, localVault?.store_tagline),
+      store_email: pickText(settings.store_email, cloudStoreContact?.storeEmail, localVault?.store_email),
+      store_phone: pickText(settings.store_phone, cloudStoreContact?.storePhone, localVault?.store_phone),
+      store_address: pickText(settings.store_address, cloudStoreContact?.storeAddress, localVault?.store_address),
+      facebook_url: pickText(settings.facebook_url, cloudStoreContact?.facebookUrl, localVault?.facebook_url),
+      messenger_url: pickText(settings.messenger_url, cloudStoreContact?.messengerUrl, localVault?.messenger_url),
+      shipping_mode: dbHasConfiguredContact
+        ? settings.shipping_mode || cloudStoreContact?.shippingMode || localVault?.shipping_mode || 'free'
+        : cloudStoreContact?.shippingMode || localVault?.shipping_mode || settings.shipping_mode || 'free',
+      shipping_base_fee_centavos: dbHasConfiguredContact
+        ? settings.shipping_base_fee_centavos ?? String(cloudStoreContact?.shippingBaseFeeCentavos ?? localVault?.shipping_base_fee_centavos ?? '0')
+        : String(cloudStoreContact?.shippingBaseFeeCentavos ?? localVault?.shipping_base_fee_centavos ?? settings.shipping_base_fee_centavos ?? '0'),
+      shipping_flat_fee_centavos: dbHasConfiguredContact
+        ? settings.shipping_flat_fee_centavos ?? String(cloudStoreContact?.shippingFlatFeeCentavos ?? localVault?.shipping_flat_fee_centavos ?? '0')
+        : String(cloudStoreContact?.shippingFlatFeeCentavos ?? localVault?.shipping_flat_fee_centavos ?? settings.shipping_flat_fee_centavos ?? '0'),
+      free_shipping_threshold_centavos: dbHasConfiguredContact
+        ? settings.free_shipping_threshold_centavos ?? String(cloudStoreContact?.freeShippingThresholdCentavos ?? localVault?.free_shipping_threshold_centavos ?? '0')
+        : String(cloudStoreContact?.freeShippingThresholdCentavos ?? localVault?.free_shipping_threshold_centavos ?? settings.free_shipping_threshold_centavos ?? '0'),
+      paymongo_mode: dbHasConfiguredContact
+        ? settings.paymongo_mode || cloudStoreContact?.paymongoMode || localVault?.paymongo_mode || 'test'
+        : cloudStoreContact?.paymongoMode || localVault?.paymongo_mode || settings.paymongo_mode || 'test',
+      gcash_enabled: dbHasConfiguredContact
+        ? settings.gcash_enabled ?? boolToFlag(cloudStoreContact?.gcashEnabled, localVault?.gcash_enabled)
+        : cloudStoreContact ? boolToFlag(cloudStoreContact.gcashEnabled, localVault?.gcash_enabled) : localVault?.gcash_enabled ?? settings.gcash_enabled ?? '1',
+      gcash_mode: dbHasConfiguredContact
+        ? settings.gcash_mode || cloudStoreContact?.gcashMode || localVault?.gcash_mode || 'direct_qr'
+        : cloudStoreContact?.gcashMode || localVault?.gcash_mode || settings.gcash_mode || 'direct_qr',
+      gcash_account_name: pickText(settings.gcash_account_name, cloudStoreContact?.gcashAccountName, localVault?.gcash_account_name),
+      gcash_account_number: pickText(settings.gcash_account_number, cloudStoreContact?.gcashAccountNumber, localVault?.gcash_account_number),
+      gcash_qr_url: pickImage(settings.gcash_qr_url, cloudStoreContact?.gcashQrUrl, localVault?.gcash_qr_url),
+      gcash_instructions: pickText(settings.gcash_instructions, cloudStoreContact?.gcashInstructions, localVault?.gcash_instructions),
+      bpi_enabled: dbHasConfiguredContact
+        ? settings.bpi_enabled ?? boolToFlag(cloudStoreContact?.bpiEnabled, localVault?.bpi_enabled)
+        : cloudStoreContact ? boolToFlag(cloudStoreContact.bpiEnabled, localVault?.bpi_enabled) : localVault?.bpi_enabled ?? settings.bpi_enabled ?? '1',
+      bpi_account_name: pickText(settings.bpi_account_name, cloudStoreContact?.bpiAccountName, localVault?.bpi_account_name),
+      bpi_account_number: pickText(settings.bpi_account_number, cloudStoreContact?.bpiAccountNumber, localVault?.bpi_account_number),
+      bpi_qr_url: pickImage(settings.bpi_qr_url, cloudStoreContact?.bpiQrUrl, localVault?.bpi_qr_url),
+      bpi_instructions: pickText(settings.bpi_instructions, cloudStoreContact?.bpiInstructions, localVault?.bpi_instructions),
+      cod_enabled: dbHasConfiguredContact
+        ? settings.cod_enabled ?? boolToFlag(cloudStoreContact?.codEnabled, localVault?.cod_enabled)
+        : cloudStoreContact ? boolToFlag(cloudStoreContact.codEnabled, localVault?.cod_enabled) : localVault?.cod_enabled ?? settings.cod_enabled ?? '1',
+      cash_payment_enabled: dbHasConfiguredContact
+        ? settings.cash_payment_enabled ?? boolToFlag(cloudStoreContact?.cashPaymentEnabled, localVault?.cash_payment_enabled)
+        : cloudStoreContact ? boolToFlag(cloudStoreContact.cashPaymentEnabled, localVault?.cash_payment_enabled) : localVault?.cash_payment_enabled ?? settings.cash_payment_enabled ?? '1',
     };
   }, [settings, cloudStoreContact]);
+
+  const fallbackCatalogProducts = useMemo<Product[]>(() => {
+    const deletedMap = getCatalogDeletedMap();
+    const localVault = getAdminCatalogVault();
+    const catById = new Map(categories.map((c) => [c.id, c]));
+    const brandById = new Map(brands.map((b) => [b.id, b]));
+
+    const toProduct = (
+      src:
+        | CloudCatalogProduct
+        | {
+            id?: number;
+            productKey?: string;
+            sku: string;
+            name: string;
+            slug: string;
+            brandId: number;
+            brandName: string;
+            categoryId: number;
+            categoryIds?: number[];
+            categoryIdsCsv?: string;
+            categoryName: string;
+            model: string;
+            description: string;
+            warrantyInfo: string;
+            priceCentavos: number;
+            salePriceCentavos: number | null;
+            stockQty: number;
+            status: 'Active' | 'Inactive' | 'Out of Stock';
+            isFeatured: boolean;
+            primaryImageUrl: string;
+          }
+    ): Product | null => {
+      const sku = String(src.sku || '').trim().toUpperCase();
+      if (!sku) return null;
+      const numericId =
+        Number((src as { id?: number; productId?: string }).id ?? (src as { productId?: string }).productId) ||
+        Math.abs(
+          Array.from(sku).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 7)
+        ) ||
+        1000;
+      const docKey = deriveProductDocId((src as { productId?: string; productKey?: string }).productId || (src as { productKey?: string }).productKey || numericId);
+      const skuKey = `sku_${deriveProductDocId(sku)}`;
+      if (docKey in deletedMap || skuKey in deletedMap) return null;
+
+      const parsedCats =
+        Array.isArray((src as { categoryIds?: number[] }).categoryIds)
+          ? (src as { categoryIds: number[] }).categoryIds
+          : String((src as { categoryIdsCsv?: string }).categoryIdsCsv || src.categoryId || '1')
+              .split(',')
+              .map(Number)
+              .filter((n) => Number.isInteger(n) && n > 0);
+      const primaryCatId = src.categoryId || parsedCats[0] || 1;
+      const catMeta = catById.get(primaryCatId);
+      const brandMeta = brandById.get(src.brandId);
+      const saleCentavos = src.salePriceCentavos && src.salePriceCentavos > 0 ? src.salePriceCentavos : null;
+      const imgUrl = String(src.primaryImageUrl || '/src/assets/images/pc_chassis_airflow_1796350821547.jpg').trim();
+
+      return {
+        id: numericId,
+        sku,
+        name: src.name,
+        slug: src.slug,
+        brand_id: src.brandId || brandMeta?.id || 1,
+        brand_name: brandMeta?.name || src.brandName || 'Davao Tech Bargain',
+        category_id: primaryCatId,
+        category_ids: parsedCats.length > 0 ? parsedCats : [primaryCatId],
+        category_name: src.categoryName || catMeta?.name || 'Laptops',
+        category_slug: catMeta?.slug || 'laptops',
+        parent_group: catMeta?.parent_group || 'LAPTOPS',
+        model: src.model || '',
+        description: src.description || '',
+        specs: {},
+        compatibility: {},
+        price_centavos: src.priceCentavos,
+        sale_price_centavos: saleCentavos,
+        warranty_info: src.warrantyInfo || '1 Year Local Warranty',
+        status: src.status,
+        is_featured: src.isFeatured ? 1 : 0,
+        is_bestseller: 0,
+        is_new_arrival: 1,
+        rating_avg: 5,
+        review_count: 0,
+        stock_qty: src.stockQty,
+        reserved_qty: 0,
+        low_stock_threshold: 5,
+        warehouse_location: 'Main Hub',
+        images: imgUrl
+          ? [{ id: numericId * 10 + 1, image_url: imgUrl, alt_text: src.name, is_primary: 1 }]
+          : [],
+        variants: [],
+      };
+    };
+
+    const bySku = new Map<string, Product>();
+    for (const v of localVault) {
+      const converted = toProduct(v);
+      if (converted && converted.status !== 'Inactive') {
+        bySku.set(converted.sku, converted);
+      }
+    }
+    for (const c of cloudCatalog) {
+      const converted = toProduct(c);
+      if (converted && converted.status !== 'Inactive') {
+        bySku.set(converted.sku, converted);
+      }
+    }
+    return Array.from(bySku.values());
+  }, [cloudCatalog, categories, brands]);
+
+  const mergeStoreProducts = useCallback(
+    (
+      apiProducts: Product[],
+      filters?: {
+        q?: string;
+        group?: string;
+        category?: string;
+        brand?: string;
+        minPrice?: number;
+        maxPrice?: number;
+        onSale?: boolean;
+        inStock?: boolean;
+        sort?: string;
+      }
+    ): Product[] => {
+      const deletedMap = getCatalogDeletedMap();
+      const fallbackBySku = new Map(fallbackCatalogProducts.map((p) => [p.sku.toUpperCase(), p]));
+      const fallbackById = new Map(fallbackCatalogProducts.map((p) => [p.id, p]));
+
+      const mergedMap = new Map<string, Product>();
+      for (const prod of apiProducts) {
+        const skuUpper = prod.sku.toUpperCase();
+        const docKey = deriveProductDocId(prod.id);
+        const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
+        if (docKey in deletedMap || skuKey in deletedMap) continue;
+
+        const fallbackMatch = fallbackBySku.get(skuUpper) || fallbackById.get(prod.id);
+        const currentImg = prod.images?.[0]?.image_url || '';
+        const shouldHealImage =
+          fallbackMatch?.images?.[0]?.image_url &&
+          (!currentImg || currentImg.startsWith('/uploads/')) &&
+          !fallbackMatch.images[0].image_url.startsWith('/uploads/');
+
+        mergedMap.set(skuUpper, shouldHealImage ? { ...prod, images: fallbackMatch.images } : prod);
+      }
+
+      for (const fb of fallbackCatalogProducts) {
+        const skuUpper = fb.sku.toUpperCase();
+        if (!mergedMap.has(skuUpper)) {
+          mergedMap.set(skuUpper, fb);
+        }
+      }
+
+      let list = Array.from(mergedMap.values()).filter((p) => p.status !== 'Inactive');
+
+      if (filters) {
+        const qNorm = (filters.q || '').trim().toLowerCase();
+        if (qNorm) {
+          list = list.filter(
+            (p) =>
+              p.name.toLowerCase().includes(qNorm) ||
+              p.sku.toLowerCase().includes(qNorm) ||
+              p.brand_name.toLowerCase().includes(qNorm) ||
+              p.category_name.toLowerCase().includes(qNorm)
+          );
+        }
+        if (filters.group) {
+          const g = filters.group.trim().toUpperCase();
+          list = list.filter(
+            (p) =>
+              p.parent_group.toUpperCase() === g ||
+              Boolean(p.categories?.some((c) => c.parent_group.toUpperCase() === g))
+          );
+        }
+        if (filters.category) {
+          const catSlug = filters.category.trim().toLowerCase();
+          list = list.filter(
+            (p) =>
+              p.category_slug.toLowerCase() === catSlug ||
+              Boolean(p.categories?.some((c) => c.slug.toLowerCase() === catSlug))
+          );
+        }
+        if (filters.brand) {
+          const bSlug = filters.brand.trim().toLowerCase();
+          const matchedBrand = brands.find((b) => b.slug.toLowerCase() === bSlug);
+          list = list.filter(
+            (p) =>
+              (matchedBrand && p.brand_id === matchedBrand.id) ||
+              p.brand_name.toLowerCase().replace(/[^a-z0-9]+/g, '-') === bSlug
+          );
+        }
+        if (filters.minPrice && filters.minPrice > 0) {
+          const minC = filters.minPrice * 100;
+          list = list.filter((p) => (p.sale_price_centavos ?? p.price_centavos) >= minC);
+        }
+        if (filters.maxPrice && filters.maxPrice > 0) {
+          const maxC = filters.maxPrice * 100;
+          list = list.filter((p) => (p.sale_price_centavos ?? p.price_centavos) <= maxC);
+        }
+        if (filters.onSale) {
+          list = list.filter((p) => p.sale_price_centavos !== null && p.sale_price_centavos < p.price_centavos);
+        }
+        if (filters.inStock) {
+          list = list.filter((p) => p.stock_qty > 0 && p.status === 'Active');
+        }
+        if (filters.sort === 'price_asc') {
+          list.sort((a, b) => (a.sale_price_centavos ?? a.price_centavos) - (b.sale_price_centavos ?? b.price_centavos));
+        } else if (filters.sort === 'price_desc') {
+          list.sort((a, b) => (b.sale_price_centavos ?? b.price_centavos) - (a.sale_price_centavos ?? a.price_centavos));
+        }
+      }
+
+      return list;
+    },
+    [fallbackCatalogProducts, brands]
+  );
+
+  const findFallbackProductBySlug = useCallback(
+    (slug: string): Product | null => {
+      const target = slug.trim().toLowerCase();
+      return (
+        fallbackCatalogProducts.find((p) => p.slug.toLowerCase() === target) || null
+      );
+    },
+    [fallbackCatalogProducts]
+  );
 
   return (
     <AppContext.Provider
@@ -628,6 +946,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         unreadNotifications,
         refreshNotificationCount,
         subscribeLiveSync,
+        mergeStoreProducts,
+        findFallbackProductBySlug,
       }}
     >
       {children}

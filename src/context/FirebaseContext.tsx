@@ -25,6 +25,11 @@ import {
   testConnection,
 } from '../lib/firebase.ts';
 import type { AdminStaffVaultEntry } from '../lib/staffVault.ts';
+import {
+  deriveProductDocId,
+  normalizeWebUrlClient,
+  type AdminCatalogVaultEntry,
+} from '../lib/storeVault.ts';
 import type { Product } from '../shared/types.ts';
 
 export interface CloudWishlistItem {
@@ -75,12 +80,55 @@ export interface CloudStaffAccount {
 export interface CloudStoreContact {
   settingId: string;
   storeName: string;
+  storeTagline: string;
   storeEmail: string;
   storePhone: string;
   storeAddress: string;
   facebookUrl: string;
   messengerUrl: string;
+  shippingMode: 'free' | 'distance' | 'flat';
+  shippingBaseFeeCentavos: number;
+  shippingFlatFeeCentavos: number;
+  freeShippingThresholdCentavos: number;
+  paymongoMode: 'test' | 'live';
+  gcashEnabled: boolean;
+  gcashMode: 'direct_qr' | 'paymongo';
+  gcashAccountName: string;
+  gcashAccountNumber: string;
+  gcashQrUrl: string;
+  gcashInstructions: string;
+  bpiEnabled: boolean;
+  bpiAccountName: string;
+  bpiAccountNumber: string;
+  bpiQrUrl: string;
+  bpiInstructions: string;
+  codEnabled: boolean;
+  cashPaymentEnabled: boolean;
 }
+
+export interface CloudCatalogProduct {
+  id: string;
+  productId: string;
+  sku: string;
+  name: string;
+  slug: string;
+  brandId: number;
+  brandName: string;
+  categoryId: number;
+  categoryIdsCsv: string;
+  categoryName: string;
+  model: string;
+  description: string;
+  warrantyInfo: string;
+  priceCentavos: number;
+  salePriceCentavos: number;
+  stockQty: number;
+  status: 'Active' | 'Inactive' | 'Out of Stock';
+  isFeatured: boolean;
+  primaryImageUrl: string;
+}
+
+export type CloudCatalogInput = Product | AdminCatalogVaultEntry | Record<string, unknown>;
 
 interface FirebaseContextValue {
   firebaseUser: User | null;
@@ -109,19 +157,15 @@ interface FirebaseContextValue {
     subject: string;
     message: string;
   }) => Promise<void>;
-  syncProductsToCloudCatalog: (products: Product[]) => Promise<number>;
+  cloudCatalog: CloudCatalogProduct[];
+  syncProductsToCloudCatalog: (products: CloudCatalogInput[]) => Promise<number>;
+  syncSingleProductToCloudCatalog: (product: CloudCatalogInput) => Promise<boolean>;
+  deleteProductsFromCloudCatalog: (productIds: string[]) => Promise<void>;
   cloudStaffAccounts: CloudStaffAccount[];
   syncStaffAccountsToCloud: (records: AdminStaffVaultEntry[]) => Promise<number>;
   deleteStaffAccountsFromCloud: (staffKeys: string[]) => Promise<void>;
   cloudStoreContact: CloudStoreContact | null;
-  syncStoreContactToCloud: (input: {
-    storeName: string;
-    storeEmail: string;
-    storePhone: string;
-    storeAddress: string;
-    facebookUrl: string;
-    messengerUrl: string;
-  }) => Promise<boolean>;
+  syncStoreContactToCloud: (input: Record<string, unknown>) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -192,6 +236,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudInquiries, setCloudInquiries] = useState<CloudSupportInquiry[]>([]);
   const [cloudStaffAccounts, setCloudStaffAccounts] = useState<CloudStaffAccount[]>([]);
   const [cloudStoreContact, setCloudStoreContact] = useState<CloudStoreContact | null>(null);
+  const [cloudCatalog, setCloudCatalog] = useState<CloudCatalogProduct[]>([]);
 
   useEffect(() => {
     void testConnection().then(setFirestoreConnected);
@@ -206,23 +251,95 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           setCloudStoreContact(null);
           return;
         }
-        const data = snap.data() as Partial<CloudStoreContact>;
+        const data = snap.data() as Record<string, unknown>;
         setCloudStoreContact({
           settingId: 'public',
           storeName: String(data.storeName || ''),
+          storeTagline: String(data.storeTagline || ''),
           storeEmail: String(data.storeEmail || ''),
           storePhone: String(data.storePhone || ''),
           storeAddress: String(data.storeAddress || ''),
           facebookUrl: String(data.facebookUrl || ''),
           messengerUrl: String(data.messengerUrl || ''),
+          shippingMode:
+            data.shippingMode === 'flat'
+              ? 'flat'
+              : data.shippingMode === 'distance'
+              ? 'distance'
+              : 'free',
+          shippingBaseFeeCentavos: Math.max(0, Math.round(Number(data.shippingBaseFeeCentavos ?? 0) || 0)),
+          shippingFlatFeeCentavos: Math.max(0, Math.round(Number(data.shippingFlatFeeCentavos ?? 0) || 0)),
+          freeShippingThresholdCentavos: Math.max(0, Math.round(Number(data.freeShippingThresholdCentavos ?? 0) || 0)),
+          paymongoMode: data.paymongoMode === 'live' ? 'live' : 'test',
+          gcashEnabled: data.gcashEnabled !== false,
+          gcashMode: data.gcashMode === 'paymongo' ? 'paymongo' : 'direct_qr',
+          gcashAccountName: String(data.gcashAccountName || ''),
+          gcashAccountNumber: String(data.gcashAccountNumber || ''),
+          gcashQrUrl: String(data.gcashQrUrl || ''),
+          gcashInstructions: String(data.gcashInstructions || ''),
+          bpiEnabled: data.bpiEnabled !== false,
+          bpiAccountName: String(data.bpiAccountName || ''),
+          bpiAccountNumber: String(data.bpiAccountNumber || ''),
+          bpiQrUrl: String(data.bpiQrUrl || ''),
+          bpiInstructions: String(data.bpiInstructions || ''),
+          codEnabled: data.codEnabled !== false,
+          cashPaymentEnabled: data.cashPaymentEnabled !== false,
         });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, 'storeSettings/public');
+        console.warn('Store settings cloud listener warning:', error);
       }
     );
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    const isVerifiedBootstrap = Boolean(
+      firebaseUser?.emailVerified && firebaseUser.email === 'ivanbacrang04@gmail.com'
+    );
+    const catalogQuery = isVerifiedBootstrap
+      ? collection(db, 'storeCatalog')
+      : query(collection(db, 'storeCatalog'), where('status', '==', 'Active'));
+
+    const unsub = onSnapshot(
+      catalogQuery,
+      (snap) => {
+        setCloudCatalog(
+          snap.docs.map((d) => {
+            const raw = d.data() as Record<string, unknown>;
+            const statusRaw = String(raw.status || 'Active');
+            const status: CloudCatalogProduct['status'] =
+              statusRaw === 'Inactive' || statusRaw === 'Out of Stock' ? statusRaw : 'Active';
+            return {
+              id: d.id,
+              productId: String(raw.productId || d.id),
+              sku: String(raw.sku || ''),
+              name: String(raw.name || ''),
+              slug: String(raw.slug || ''),
+              brandId: Math.max(1, Math.round(Number(raw.brandId ?? 1) || 1)),
+              brandName: String(raw.brandName || 'Davao Tech Bargain'),
+              categoryId: Math.max(1, Math.round(Number(raw.categoryId ?? 1) || 1)),
+              categoryIdsCsv: String(raw.categoryIdsCsv || String(raw.categoryId || '1')),
+              categoryName: String(raw.categoryName || 'Laptops'),
+              model: String(raw.model || ''),
+              description: String(raw.description || ''),
+              warrantyInfo: String(raw.warrantyInfo || ''),
+              priceCentavos: Math.max(0, Math.round(Number(raw.priceCentavos ?? 0) || 0)),
+              salePriceCentavos: Math.max(0, Math.round(Number(raw.salePriceCentavos ?? 0) || 0)),
+              stockQty: Math.max(0, Math.round(Number(raw.stockQty ?? 0) || 0)),
+              status,
+              isFeatured: Boolean(raw.isFeatured),
+              primaryImageUrl: String(raw.primaryImageUrl || ''),
+            };
+          })
+        );
+      },
+      (error) => {
+        console.warn('Store catalog cloud listener warning:', error);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser]);
 
   const ensureProfileDocuments = useCallback(async (u: User) => {
     if (!u.emailVerified || !u.email) return;
@@ -519,34 +636,132 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser]
   );
 
+  const buildCatalogPayload = useCallback((rawItem: CloudCatalogInput) => {
+    const item = rawItem as Record<string, unknown>;
+    const rawProductId = String(item.id ?? item.productId ?? item.productKey ?? item.sku ?? 'item');
+    const productId = sanitizeBlueprintId(deriveProductDocId(rawProductId), BLUEPRINT_LIMITS.productIdMax);
+    const sku = sanitizeBlueprintString(String(item.sku || `SKU-${productId}`), BLUEPRINT_LIMITS.skuMax) || `SKU-${productId}`;
+    const name = sanitizeBlueprintString(String(item.name || 'Hardware Item'), BLUEPRINT_LIMITS.productNameMax) || 'Hardware Item';
+    const slug = sanitizeBlueprintString(
+      String(item.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${productId}`),
+      BLUEPRINT_LIMITS.productNameMax
+    ) || `item-${productId}`;
+    const brandId = Math.max(1, Math.round(Number(item.brand_id ?? item.brandId ?? 1) || 1));
+    const brandName =
+      sanitizeBlueprintString(String(item.brand_name ?? item.brandName ?? 'Davao Tech Bargain'), BLUEPRINT_LIMITS.brandMax) ||
+      'Davao Tech Bargain';
+
+    const catIdsRaw = Array.isArray(item.category_ids)
+      ? item.category_ids
+      : Array.isArray(item.categoryIds)
+      ? item.categoryIds
+      : [Number(item.category_id ?? item.categoryId ?? 1)];
+    const catNums = catIdsRaw.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const categoryId = Math.max(1, Math.round(Number(item.category_id ?? item.categoryId ?? catNums[0] ?? 1) || 1));
+    const categoryIdsCsv = sanitizeBlueprintString(
+      (catNums.length > 0 ? catNums : [categoryId]).join(','),
+      BLUEPRINT_LIMITS.categoryIdsCsvMax
+    ) || String(categoryId);
+    const categoryName =
+      sanitizeBlueprintString(String(item.category_name ?? item.categoryName ?? 'Laptops'), BLUEPRINT_LIMITS.catalogCategoryMax) ||
+      'Laptops';
+
+    const model = sanitizeBlueprintString(String(item.model ?? ''), BLUEPRINT_LIMITS.modelMax);
+    const description = sanitizeBlueprintString(String(item.description ?? ''), BLUEPRINT_LIMITS.descriptionMax);
+    const warrantyInfo = sanitizeBlueprintString(
+      String(item.warranty_info ?? item.warrantyInfo ?? '1 Year Local Warranty'),
+      BLUEPRINT_LIMITS.warrantyMax
+    );
+    const priceCentavos = Math.max(0, Math.round(Number(item.price_centavos ?? item.priceCentavos ?? 0) || 0));
+    const rawSale = item.sale_price_centavos ?? item.salePriceCentavos;
+    const salePriceCentavos =
+      rawSale !== null && rawSale !== undefined && Number(rawSale) > 0 ? Math.round(Number(rawSale)) : 0;
+    const stockQty = Math.max(0, Math.round(Number(item.stock_qty ?? item.stockQty ?? 0) || 0));
+    const statusRaw = String(item.status || 'Active');
+    const status: CloudCatalogProduct['status'] =
+      statusRaw === 'Inactive' || statusRaw === 'Out of Stock' ? statusRaw : 'Active';
+    const isFeatured = Boolean(Number(item.is_featured ?? (item.isFeatured ? 1 : 0)));
+
+    const imagesArr = Array.isArray(item.images) ? (item.images as Array<{ image_url?: string }>) : [];
+    const rawImage = String(item.primary_image ?? item.primaryImageUrl ?? imagesArr[0]?.image_url ?? '').trim();
+    const safeImage = rawImage.length <= BLUEPRINT_LIMITS.catalogImageUrlMax ? rawImage : '';
+
+    return {
+      productId,
+      sku,
+      name,
+      slug,
+      brandId,
+      brandName,
+      categoryId,
+      categoryIdsCsv,
+      categoryName,
+      model,
+      description,
+      warrantyInfo,
+      priceCentavos,
+      salePriceCentavos,
+      stockQty,
+      status,
+      isFeatured,
+      primaryImageUrl: safeImage,
+      updatedAt: serverTimestamp(),
+    };
+  }, []);
+
+  const syncSingleProductToCloudCatalog = useCallback(
+    async (rawProduct: CloudCatalogInput): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        return false;
+      }
+      const payload = buildCatalogPayload(rawProduct);
+      const docPath = `storeCatalog/${payload.productId}`;
+      try {
+        await setDoc(doc(db, 'storeCatalog', payload.productId), payload);
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, docPath);
+      }
+    },
+    [firebaseUser, buildCatalogPayload]
+  );
+
   const syncProductsToCloudCatalog = useCallback(
-    async (products: Product[]): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified) {
-        throw new Error('Verified Google administrator sign-in required.');
+    async (products: CloudCatalogInput[]): Promise<number> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        throw new Error('Verified Store Admin Google sign-in required.');
       }
       let synced = 0;
       for (const product of products) {
-        const productId = sanitizeBlueprintId(String(product.id), BLUEPRINT_LIMITS.productIdMax);
-        const docPath = `storeCatalog/${productId}`;
+        const payload = buildCatalogPayload(product);
+        const docPath = `storeCatalog/${payload.productId}`;
         try {
-          await setDoc(doc(db, 'storeCatalog', productId), {
-            productId,
-            sku: sanitizeBlueprintString(product.sku, BLUEPRINT_LIMITS.skuMax) || `SKU-${productId}`,
-            name: sanitizeBlueprintString(product.name, BLUEPRINT_LIMITS.productNameMax),
-            slug: sanitizeBlueprintString(product.slug, BLUEPRINT_LIMITS.productNameMax),
-            categoryName: sanitizeBlueprintString(product.category_name, BLUEPRINT_LIMITS.categoryMax),
-            brandName: sanitizeBlueprintString(product.brand_name, BLUEPRINT_LIMITS.brandMax),
-            priceCentavos: Math.max(0, Math.round(product.sale_price_centavos ?? product.price_centavos)),
-            stockQty: Math.max(0, Math.round(product.stock_qty)),
-            status: product.status,
-            updatedAt: serverTimestamp(),
-          });
+          await setDoc(doc(db, 'storeCatalog', payload.productId), payload);
           synced += 1;
         } catch (error) {
           handleFirestoreError(error, OperationType.WRITE, docPath);
         }
       }
       return synced;
+    },
+    [firebaseUser, buildCatalogPayload]
+  );
+
+  const deleteProductsFromCloudCatalog = useCallback(
+    async (productIds: string[]): Promise<void> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+        return;
+      }
+      for (const rawId of productIds) {
+        const docId = sanitizeBlueprintId(rawId, BLUEPRINT_LIMITS.productIdMax);
+        if (!docId) continue;
+        const docPath = `storeCatalog/${docId}`;
+        try {
+          await deleteDoc(doc(db, 'storeCatalog', docId));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, docPath);
+        }
+      }
     },
     [firebaseUser]
   );
@@ -637,65 +852,68 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   );
 
   const syncStoreContactToCloud = useCallback(
-    async (input: {
-      storeName: string;
-      storeEmail: string;
-      storePhone: string;
-      storeAddress: string;
-      facebookUrl: string;
-      messengerUrl: string;
-    }): Promise<boolean> => {
+    async (rawInput: Record<string, unknown>): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
         return false;
       }
-      const normalizeHttpUrl = (raw: string) => {
-        const clean = sanitizeBlueprintString(raw, BLUEPRINT_LIMITS.socialUrlMax);
-        return /^https?:\/\/.+/i.test(clean) ? clean : '';
+
+      const pickStr = (snake: string, camel: string, fallback = '') =>
+        String(rawInput[snake] ?? rawInput[camel] ?? fallback);
+      const pickNum = (snake: string, camel: string, fallback = 0) =>
+        Math.max(0, Math.round(Number(rawInput[snake] ?? rawInput[camel] ?? fallback) || 0));
+      const pickBool = (snake: string, camel: string, fallback = true) => {
+        const v = rawInput[snake] ?? rawInput[camel];
+        if (v === undefined) return fallback;
+        return !(v === '0' || v === false || v === 0 || v === 'false');
       };
-      const storeName = sanitizeBlueprintString(input.storeName, BLUEPRINT_LIMITS.storeNameMax);
-      const storeEmail = sanitizeBlueprintString(input.storeEmail, BLUEPRINT_LIMITS.emailMax);
-      const storePhone = sanitizeBlueprintString(input.storePhone, BLUEPRINT_LIMITS.phoneMax);
-      const storeAddress = sanitizeBlueprintString(input.storeAddress, BLUEPRINT_LIMITS.storeAddressMax);
-      const facebookUrl = normalizeHttpUrl(input.facebookUrl);
-      const messengerUrl = normalizeHttpUrl(input.messengerUrl);
+
+      const fbRes = normalizeWebUrlClient(pickStr('facebook_url', 'facebookUrl'));
+      const msgRes = normalizeWebUrlClient(pickStr('messenger_url', 'messengerUrl'));
+      const shippingRaw = pickStr('shipping_mode', 'shippingMode', 'free');
+      const shippingMode: CloudStoreContact['shippingMode'] =
+        shippingRaw === 'flat' ? 'flat' : shippingRaw === 'distance' ? 'distance' : 'free';
+      const paymongoMode: CloudStoreContact['paymongoMode'] =
+        pickStr('paymongo_mode', 'paymongoMode', 'test') === 'live' ? 'live' : 'test';
+      const gcashMode: CloudStoreContact['gcashMode'] =
+        pickStr('gcash_mode', 'gcashMode', 'direct_qr') === 'paymongo' ? 'paymongo' : 'direct_qr';
+
+      const gcashQrRaw = pickStr('gcash_qr_url', 'gcashQrUrl').trim();
+      const bpiQrRaw = pickStr('bpi_qr_url', 'bpiQrUrl').trim();
+
+      const payload = {
+        settingId: 'public',
+        storeName: sanitizeBlueprintString(pickStr('store_name', 'storeName', 'DAVAO TECH BARGAIN'), BLUEPRINT_LIMITS.storeNameMax),
+        storeTagline: sanitizeBlueprintString(pickStr('store_tagline', 'storeTagline'), BLUEPRINT_LIMITS.storeTaglineMax),
+        storeEmail: sanitizeBlueprintString(pickStr('store_email', 'storeEmail'), BLUEPRINT_LIMITS.emailMax),
+        storePhone: sanitizeBlueprintString(pickStr('store_phone', 'storePhone'), BLUEPRINT_LIMITS.phoneMax),
+        storeAddress: sanitizeBlueprintString(pickStr('store_address', 'storeAddress'), BLUEPRINT_LIMITS.storeAddressMax),
+        facebookUrl: fbRes.valid ? sanitizeBlueprintString(fbRes.value, BLUEPRINT_LIMITS.socialUrlMax) : '',
+        messengerUrl: msgRes.valid ? sanitizeBlueprintString(msgRes.value, BLUEPRINT_LIMITS.socialUrlMax) : '',
+        shippingMode,
+        shippingBaseFeeCentavos: pickNum('shipping_base_fee_centavos', 'shippingBaseFeeCentavos', 0),
+        shippingFlatFeeCentavos: pickNum('shipping_flat_fee_centavos', 'shippingFlatFeeCentavos', 0),
+        freeShippingThresholdCentavos: pickNum('free_shipping_threshold_centavos', 'freeShippingThresholdCentavos', 0),
+        paymongoMode,
+        gcashEnabled: pickBool('gcash_enabled', 'gcashEnabled', true),
+        gcashMode,
+        gcashAccountName: sanitizeBlueprintString(pickStr('gcash_account_name', 'gcashAccountName'), BLUEPRINT_LIMITS.accountNameMax),
+        gcashAccountNumber: sanitizeBlueprintString(pickStr('gcash_account_number', 'gcashAccountNumber'), BLUEPRINT_LIMITS.accountNumberMax),
+        gcashQrUrl: gcashQrRaw.length <= BLUEPRINT_LIMITS.qrUrlMax ? gcashQrRaw : '',
+        gcashInstructions: sanitizeBlueprintString(pickStr('gcash_instructions', 'gcashInstructions'), BLUEPRINT_LIMITS.instructionsMax),
+        bpiEnabled: pickBool('bpi_enabled', 'bpiEnabled', true),
+        bpiAccountName: sanitizeBlueprintString(pickStr('bpi_account_name', 'bpiAccountName'), BLUEPRINT_LIMITS.accountNameMax),
+        bpiAccountNumber: sanitizeBlueprintString(pickStr('bpi_account_number', 'bpiAccountNumber'), BLUEPRINT_LIMITS.accountNumberMax),
+        bpiQrUrl: bpiQrRaw.length <= BLUEPRINT_LIMITS.qrUrlMax ? bpiQrRaw : '',
+        bpiInstructions: sanitizeBlueprintString(pickStr('bpi_instructions', 'bpiInstructions'), BLUEPRINT_LIMITS.instructionsMax),
+        codEnabled: pickBool('cod_enabled', 'codEnabled', true),
+        cashPaymentEnabled: pickBool('cash_payment_enabled', 'cashPaymentEnabled', true),
+        updatedAt: serverTimestamp(),
+      };
 
       const docPath = 'storeSettings/public';
       const ref = doc(db, 'storeSettings', 'public');
       try {
-        const snap = await getDoc(ref);
-        if (snap.exists()) {
-          const existingData = snap.data() as Partial<CloudStoreContact>;
-          if (
-            existingData.storeName === storeName &&
-            existingData.storeEmail === storeEmail &&
-            existingData.storePhone === storePhone &&
-            existingData.storeAddress === storeAddress &&
-            existingData.facebookUrl === facebookUrl &&
-            existingData.messengerUrl === messengerUrl
-          ) {
-            return true;
-          }
-          await updateDoc(ref, {
-            storeName,
-            storeEmail,
-            storePhone,
-            storeAddress,
-            facebookUrl,
-            messengerUrl,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await setDoc(ref, {
-            settingId: 'public',
-            storeName,
-            storeEmail,
-            storePhone,
-            storeAddress,
-            facebookUrl,
-            messengerUrl,
-            updatedAt: serverTimestamp(),
-          });
-        }
+        await setDoc(ref, payload);
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, docPath);
@@ -724,7 +942,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         saveCloudAddress,
         removeCloudAddress,
         submitCloudInquiry,
+        cloudCatalog,
         syncProductsToCloudCatalog,
+        syncSingleProductToCloudCatalog,
+        deleteProductsFromCloudCatalog,
         cloudStaffAccounts,
         syncStaffAccountsToCloud,
         deleteStaffAccountsFromCloud,

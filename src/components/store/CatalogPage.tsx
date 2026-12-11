@@ -64,7 +64,7 @@ export function CategoriesDirectoryPage() {
 }
 
 export function CatalogPage() {
-  const { route, recentlyViewed, navigate, recordProductView } = useApp();
+  const { route, recentlyViewed, navigate, recordProductView, mergeStoreProducts } = useApp();
   const params = new URLSearchParams(route.split('?')[1] || '');
 
   const [q, setQ] = useState(params.get('q') || '');
@@ -138,6 +138,18 @@ export function CatalogPage() {
     q || group || category || brand || minPrice || maxPrice || onSale || inStockOnly
   );
 
+  const displayedCatalogProducts = mergeStoreProducts(products, {
+    q,
+    group,
+    category,
+    brand,
+    minPrice: minPrice ? Number(minPrice) : 0,
+    maxPrice: maxPrice ? Number(maxPrice) : 0,
+    onSale,
+    inStock: inStockOnly,
+    sort,
+  });
+
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-white/10">
@@ -145,7 +157,7 @@ export function CatalogPage() {
           <h1 className="font-display text-3xl font-bold text-white">Hardware Catalog</h1>
           <div className="flex flex-wrap items-center gap-3 mt-1">
             <p className="text-sm text-slate-400 tabular-nums">
-              Showing {products.length} {products.length === 1 ? 'product' : 'products'}
+              Showing {displayedCatalogProducts.length} {displayedCatalogProducts.length === 1 ? 'product' : 'products'}
             </p>
             {hasQuerySelection && (
               <button
@@ -221,7 +233,7 @@ export function CatalogPage() {
               />
             ))}
           </div>
-        ) : products.length === 0 ? (
+        ) : displayedCatalogProducts.length === 0 ? (
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-12 text-center space-y-3">
             {hasQuerySelection ? (
               <>
@@ -252,7 +264,7 @@ export function CatalogPage() {
                 : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6'
             }
           >
-            {products.map((p) => (
+            {displayedCatalogProducts.map((p) => (
               <ProductCard key={p.id} product={p} layout={viewMode} />
             ))}
           </div>

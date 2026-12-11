@@ -38,6 +38,8 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     user,
     recordProductView,
     notify,
+    mergeStoreProducts,
+    findFallbackProductBySlug,
   } = useApp();
   const [product, setProduct] = useState<Product | null>(null);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
@@ -66,19 +68,34 @@ export function ProductDetailPage({ slug }: { slug: string }) {
       `/api/products/${encodeURIComponent(slug)}`
     )
       .then((res) => {
-        setProduct(res.product);
+        const healed = mergeStoreProducts([res.product])[0] || res.product;
+        setProduct(healed);
         setReviews(res.reviews);
-        setRelated(res.related);
+        setRelated(mergeStoreProducts(res.related || []));
         if (!silent) {
           setSelectedImage(0);
           setZoomed(false);
-          setSelectedVariantId(res.product.variants[0]?.id ?? null);
+          setSelectedVariantId(healed.variants[0]?.id ?? null);
           setQty(1);
         }
-        recordProductView(res.product);
+        recordProductView(healed);
       })
       .catch(() => {
-        if (!silent) setProduct(null);
+        const fallback = findFallbackProductBySlug(slug);
+        if (fallback) {
+          setProduct(fallback);
+          setReviews([]);
+          setRelated([]);
+          if (!silent) {
+            setSelectedImage(0);
+            setZoomed(false);
+            setSelectedVariantId(fallback.variants[0]?.id ?? null);
+            setQty(1);
+          }
+          recordProductView(fallback);
+        } else if (!silent) {
+          setProduct(null);
+        }
       })
       .finally(() => {
         if (!silent) setLoading(false);
@@ -93,10 +110,14 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     loadProduct(true);
   });
 
+  const activeProduct = product
+    ? (mergeStoreProducts([product])[0] || product)
+    : findFallbackProductBySlug(slug);
+
   useEffect(() => {
-    if (!product) return;
-    setQty((prev) => Math.min(Math.max(1, product.stock_qty), Math.max(1, prev)));
-  }, [product?.stock_qty]);
+    if (!activeProduct) return;
+    setQty((prev) => Math.min(Math.max(1, activeProduct.stock_qty), Math.max(1, prev)));
+  }, [activeProduct?.stock_qty]);
 
   if (loading) {
     return (
@@ -106,7 +127,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     );
   }
 
-  if (!product) {
+  if (!activeProduct) {
     return (
       <div className="max-w-3xl mx-auto px-4 py-20 text-center space-y-4">
         <h1 className="font-display text-2xl font-bold text-white">Product Not Found</h1>
@@ -120,11 +141,11 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     );
   }
 
-  const chosenVariant = product.variants.find((v) => v.id === selectedVariantId);
-  const basePrice = product.sale_price_centavos ?? product.price_centavos;
+  const chosenVariant = activeProduct.variants.find((v) => v.id === selectedVariantId);
+  const basePrice = activeProduct.sale_price_centavos ?? activeProduct.price_centavos;
   const finalPrice = basePrice + (chosenVariant?.price_delta_centavos || 0);
-  const inStock = product.stock_qty > 0 && product.status === 'Active';
-  const isSaved = wishlistIds.includes(product.id);
+  const inStock = activeProduct.stock_qty > 0 && activeProduct.status === 'Active';
+  const isSaved = wishlistIds.includes(activeProduct.id);
 
   const handleSubmitInquiry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,8 +157,8 @@ export function ProductDetailPage({ slug }: { slug: string }) {
           name: askName,
           email: askEmail,
           inquiryType: 'Product Inquiry',
-          referenceCode: product.sku,
-          subject: `Product Question: ${product.name}`,
+          referenceCode: activeProduct.sku,
+          subject: `Product Question: ${activeProduct.name}`,
           message: askMsg,
         }),
       });
@@ -154,7 +175,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch(`/api/products/${product.id}/reviews`, {
+      await apiFetch(`/api/products/${activeProduct.id}/reviews`, {
         method: 'POST',
         body: JSON.stringify({
           authorName: revAuthor,
@@ -206,8 +227,8 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               }}
             >
               <ProductImage
-                src={product.images[selectedImage]?.image_url}
-                alt={product.name}
+                src={activeProduct.images[selectedImage]?.image_url}
+                alt={activeProduct.name}
               />
             </div>
             <button
@@ -223,9 +244,9 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               {zoomed ? 'Reset Zoom' : 'Inspect Zoom'}
             </button>
           </div>
-          {product.images.length > 1 && (
+          {activeProduct.images.length > 1 && (
             <div className="grid grid-cols-4 sm:flex sm:flex-wrap gap-2.5 pb-1">
-              {product.images.map((img, idx) => (
+              {activeProduct.images.map((img, idx) => (
                 <button
                   key={img.id}
                   onClick={() => {
@@ -236,7 +257,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     selectedImage === idx ? 'border-[#0088FF]' : 'border-white/10'
                   }`}
                 >
-                  <ProductImage src={img.image_url} alt={img.alt_text || product.name} />
+                  <ProductImage src={img.image_url} alt={img.alt_text || activeProduct.name} />
                 </button>
               ))}
             </div>
@@ -247,13 +268,13 @@ export function ProductDetailPage({ slug }: { slug: string }) {
         <div className="lg:col-span-5 bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-6">
           <div className="space-y-2">
             <p className="text-xs text-slate-400">
-              {product.brand_name} · {product.category_name} · SKU {product.sku}
+              {activeProduct.brand_name} · {activeProduct.category_name} · SKU {activeProduct.sku}
             </p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-tight">
-              {product.name}
+              {activeProduct.name}
             </h1>
-            {product.model && (
-              <p className="text-xs font-mono text-slate-400">Model: {product.model}</p>
+            {activeProduct.model && (
+              <p className="text-xs font-mono text-slate-400">Model: {activeProduct.model}</p>
             )}
           </div>
 
@@ -262,9 +283,9 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               <span className="font-mono text-3xl font-bold tabular-nums text-white">
                 {formatPHP(finalPrice)}
               </span>
-              {product.sale_price_centavos && (
+              {activeProduct.sale_price_centavos && (
                 <span className="ml-3 font-mono text-sm tabular-nums text-slate-500 line-through">
-                  {formatPHP(product.price_centavos)}
+                  {formatPHP(activeProduct.price_centavos)}
                 </span>
               )}
             </div>
@@ -272,24 +293,24 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               className={`text-xs font-medium tabular-nums ${
                 !inStock
                   ? 'text-red-400'
-                  : product.stock_qty <= Math.max(1, product.low_stock_threshold)
+                  : activeProduct.stock_qty <= Math.max(1, activeProduct.low_stock_threshold)
                   ? 'text-amber-400'
                   : 'text-emerald-400'
               }`}
             >
-              {inStock ? `${product.stock_qty} left in stock` : 'Out of Stock'}
+              {inStock ? `${activeProduct.stock_qty} left in stock` : 'Out of Stock'}
             </span>
           </div>
 
-          <p className="text-sm text-slate-300 leading-relaxed">{product.description}</p>
+          <p className="text-sm text-slate-300 leading-relaxed">{activeProduct.description}</p>
 
-          {product.variants.length > 0 && (
+          {activeProduct.variants.length > 0 && (
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-2">
                 Select Edition / Variant
               </label>
               <div className="flex flex-wrap gap-2">
-                {product.variants.map((v) => (
+                {activeProduct.variants.map((v) => (
                   <button
                     key={v.id}
                     onClick={() => setSelectedVariantId(v.id)}
@@ -312,7 +333,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                 <div>
                   <span className="text-xs font-medium text-slate-300 block">Quantity</span>
                   <span className="text-[11px] text-slate-400 tabular-nums">
-                    {inStock ? `${product.stock_qty} left in stock` : 'Out of Stock'}
+                    {inStock ? `${activeProduct.stock_qty} left in stock` : 'Out of Stock'}
                   </span>
                 </div>
                 <div className="inline-flex items-center border border-white/15 rounded-lg bg-[#0B0E14]">
@@ -330,8 +351,8 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setQty((q) => Math.min(Math.max(1, product.stock_qty), q + 1))}
-                    disabled={!inStock || qty >= product.stock_qty}
+                    onClick={() => setQty((q) => Math.min(Math.max(1, activeProduct.stock_qty), q + 1))}
+                    disabled={!inStock || qty >= activeProduct.stock_qty}
                     aria-label="Increase quantity"
                     className="p-2.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                   >
@@ -350,13 +371,13 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-300">
               <ShieldCheck className="w-3.5 h-3.5 text-[#0088FF] shrink-0" />
-              <span>{product.warranty_info}</span>
+              <span>{activeProduct.warranty_info}</span>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
             <button
-              onClick={() => addToCart(product, qty, selectedVariantId)}
+              onClick={() => addToCart(activeProduct, qty, selectedVariantId)}
               disabled={!inStock}
               className="px-5 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-40 inline-flex items-center justify-center gap-2"
             >
@@ -366,7 +387,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             <button
               onClick={() => {
                 if (!inStock) return;
-                buyNow(product, qty, selectedVariantId);
+                buyNow(activeProduct, qty, selectedVariantId);
               }}
               disabled={!inStock}
               className="px-5 py-3 rounded-lg bg-white text-slate-950 text-sm font-semibold hover:bg-slate-200 disabled:opacity-40"
@@ -377,7 +398,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
             <button
-              onClick={() => toggleWishlist(product.id)}
+              onClick={() => toggleWishlist(activeProduct.id)}
               className={`px-4 py-2.5 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 ${
                 isSaved
                   ? 'border-[#0088FF] text-[#0088FF]'
@@ -428,7 +449,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             Technical Specifications
           </h2>
           <div className="bg-[#12161E] border border-white/10 rounded-xl divide-y divide-white/8">
-            {Object.entries(product.specs || {}).map(([key, val]) => (
+            {Object.entries(activeProduct.specs || {}).map(([key, val]) => (
               <div key={key} className="px-5 py-3 flex justify-between gap-4 text-sm">
                 <span className="text-slate-400">{key}</span>
                 <span className="text-white font-medium text-right">{val}</span>
@@ -443,7 +464,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               Customer Reviews ({reviews.length})
             </h2>
             <span className="text-sm font-mono tabular-nums text-slate-300">
-              {product.rating_avg.toFixed(1)} / 5.0 average
+              {activeProduct.rating_avg.toFixed(1)} / 5.0 average
             </span>
           </div>
 
@@ -539,7 +560,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
           <div className="w-full max-w-md bg-[#12161E] border border-white/15 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-semibold text-white">
-                Ask About {product.sku}
+                Ask About {activeProduct.sku}
               </h3>
               <button onClick={() => setAskModalOpen(false)} className="text-slate-400 hover:text-white">
                 <X className="w-4 h-4" />
@@ -585,7 +606,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
       {/* Compact Sticky Mobile Buy Bar */}
       <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0E121A]/95 backdrop-blur-md border-t border-white/12 px-3 py-2 flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-[11px] text-slate-400 truncate">{product.name}</p>
+          <p className="text-[11px] text-slate-400 truncate">{activeProduct.name}</p>
           <p className="font-mono text-sm font-bold tabular-nums text-white">
             {formatPHP(finalPrice * qty)}
           </p>
@@ -606,8 +627,8 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             </span>
             <button
               type="button"
-              onClick={() => setQty((q) => Math.min(Math.max(1, product.stock_qty), q + 1))}
-              disabled={!inStock || qty >= product.stock_qty}
+              onClick={() => setQty((q) => Math.min(Math.max(1, activeProduct.stock_qty), q + 1))}
+              disabled={!inStock || qty >= activeProduct.stock_qty}
               aria-label="Increase quantity"
               className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
             >
@@ -618,7 +639,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             type="button"
             onClick={() => {
               if (!inStock) return;
-              addToCart(product, qty, selectedVariantId);
+              addToCart(activeProduct, qty, selectedVariantId);
             }}
             disabled={!inStock}
             aria-label="Add to Cart"
@@ -630,7 +651,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
             type="button"
             onClick={() => {
               if (!inStock) return;
-              buyNow(product, qty, selectedVariantId);
+              buyNow(activeProduct, qty, selectedVariantId);
             }}
             disabled={!inStock}
             className="px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 whitespace-nowrap"

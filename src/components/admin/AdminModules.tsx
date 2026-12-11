@@ -45,11 +45,17 @@ import {
   markStaffDeletedInVault,
   upsertAdminStaffVault,
 } from '../../lib/staffVault.ts';
+import {
+  getAdminSettingsVault,
+  normalizeWebUrlClient,
+  saveAdminSettingsVault,
+} from '../../lib/storeVault.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boolean; canRefund: boolean }) {
   const { notify, settings, refreshSettings } = useApp();
+  const { isBootstrapAdmin, syncStoreContactToCloud } = useFirebase();
   const [data, setData] = useState<{
     transactions: Record<string, unknown>[];
     refunds: Record<string, unknown>[];
@@ -167,26 +173,39 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     if (uploadingQrFor || savingConfig) return;
     setSavingConfig(true);
     try {
-      await apiFetch('/api/admin/settings', {
+      const paymentPayload = {
+        gcash_enabled: gcashEnabled ? '1' : '0',
+        gcash_mode: gcashMode,
+        gcash_account_name: gcashAccountName.trim(),
+        gcash_account_number: gcashAccountNumber.trim(),
+        gcash_qr_url: gcashQrUrl.trim(),
+        gcash_instructions: gcashInstructions.trim(),
+        bpi_enabled: bpiEnabled ? '1' : '0',
+        bpi_account_name: bpiAccountName.trim(),
+        bpi_account_number: bpiAccountNumber.trim(),
+        bpi_qr_url: bpiQrUrl.trim(),
+        bpi_instructions: bpiInstructions.trim(),
+        cod_enabled: codEnabled ? '1' : '0',
+        cash_payment_enabled: cashPaymentEnabled ? '1' : '0',
+      };
+      const res = await apiFetch<{ message: string; settings?: Record<string, string> }>('/api/admin/settings', {
         method: 'PUT',
-        body: JSON.stringify({
-          gcash_enabled: gcashEnabled ? '1' : '0',
-          gcash_mode: gcashMode,
-          gcash_account_name: gcashAccountName.trim(),
-          gcash_account_number: gcashAccountNumber.trim(),
-          gcash_qr_url: gcashQrUrl.trim(),
-          gcash_instructions: gcashInstructions.trim(),
-          bpi_enabled: bpiEnabled ? '1' : '0',
-          bpi_account_name: bpiAccountName.trim(),
-          bpi_account_number: bpiAccountNumber.trim(),
-          bpi_qr_url: bpiQrUrl.trim(),
-          bpi_instructions: bpiInstructions.trim(),
-          cod_enabled: codEnabled ? '1' : '0',
-          cash_payment_enabled: cashPaymentEnabled ? '1' : '0',
-        }),
+        body: JSON.stringify(paymentPayload),
       });
+      const mergedSnapshot: Record<string, string> = {
+        ...(getAdminSettingsVault()?.settings || {}),
+        ...(Object.fromEntries(
+          Object.entries(settings).map(([k, v]) => [k, String(v ?? '')])
+        ) as Record<string, string>),
+        ...(res.settings || {}),
+        ...paymentPayload,
+      };
+      saveAdminSettingsVault(mergedSnapshot);
+      if (isBootstrapAdmin) {
+        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
+      }
       await refreshSettings();
-      notify('Online payment accounts & QR codes saved and synced to Customer Checkout.', 'success');
+      notify('Online payment accounts & QR codes saved permanently.', 'success');
       setEditModalOpen(false);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to save payment settings.', 'error');
@@ -2038,10 +2057,13 @@ export function AdminSettingsModule() {
     syncStoreContactToCloud,
   } = useFirebase();
   const [settings, setSettings] = useState<Record<string, string>>({});
+  const [paymongoMode, setPaymongoMode] = useState<'test' | 'live'>('test');
   const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>('free');
   const [baseShippingFeePeso, setBaseShippingFeePeso] = useState('0');
   const [shippingFeePeso, setShippingFeePeso] = useState('0');
   const [freeThresholdPeso, setFreeThresholdPeso] = useState('0');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
   const [inquiries, setInquiries] = useState<Record<string, unknown>[]>([]);
   const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
@@ -2073,31 +2095,54 @@ export function AdminSettingsModule() {
       pushStats?: { customer: number; admin: number; staff: number; total: number };
     }>('/api/admin/settings')
       .then((res) => {
-        const mergedAdminSettings: Record<string, string> = {
-          ...res.settings,
-          store_name: res.settings.store_name || cloudStoreContact?.storeName || 'DAVAO TECH BARGAIN',
-          store_email: res.settings.store_email || cloudStoreContact?.storeEmail || '',
-          store_phone: res.settings.store_phone || cloudStoreContact?.storePhone || '',
-          store_address: res.settings.store_address || cloudStoreContact?.storeAddress || '',
-          facebook_url: res.settings.facebook_url || cloudStoreContact?.facebookUrl || '',
-          messenger_url: res.settings.messenger_url || cloudStoreContact?.messengerUrl || '',
+        const localVault = getAdminSettingsVault()?.settings;
+        const pickVal = (...vals: Array<string | undefined | null>) => {
+          for (const v of vals) {
+            if (typeof v === 'string' && v.trim() !== '') return v.trim();
+          }
+          return '';
         };
+        const mergedAdminSettings: Record<string, string> = {
+          ...(localVault || {}),
+          ...res.settings,
+          store_name: pickVal(res.settings.store_name, cloudStoreContact?.storeName, localVault?.store_name) || 'DAVAO TECH BARGAIN',
+          store_tagline: pickVal(res.settings.store_tagline, cloudStoreContact?.storeTagline, localVault?.store_tagline),
+          store_email: pickVal(res.settings.store_email, cloudStoreContact?.storeEmail, localVault?.store_email),
+          store_phone: pickVal(res.settings.store_phone, cloudStoreContact?.storePhone, localVault?.store_phone),
+          store_address: pickVal(res.settings.store_address, cloudStoreContact?.storeAddress, localVault?.store_address),
+          facebook_url: pickVal(res.settings.facebook_url, cloudStoreContact?.facebookUrl, localVault?.facebook_url),
+          messenger_url: pickVal(res.settings.messenger_url, cloudStoreContact?.messengerUrl, localVault?.messenger_url),
+          gcash_qr_url: pickVal(res.settings.gcash_qr_url, cloudStoreContact?.gcashQrUrl, localVault?.gcash_qr_url),
+          bpi_qr_url: pickVal(res.settings.bpi_qr_url, cloudStoreContact?.bpiQrUrl, localVault?.bpi_qr_url),
+        };
+        const effectivePaymongoMode =
+          mergedAdminSettings.paymongo_mode === 'live' ||
+          (!res.settings.store_email && cloudStoreContact?.paymongoMode === 'live')
+            ? 'live'
+            : 'test';
+        mergedAdminSettings.paymongo_mode = effectivePaymongoMode;
+        const effectiveShippingMode =
+          res.settings.shipping_mode === 'flat' || res.settings.shipping_mode === 'distance'
+            ? res.settings.shipping_mode
+            : !res.settings.store_email && cloudStoreContact?.shippingMode
+            ? cloudStoreContact.shippingMode
+            : res.settings.shipping_mode === 'free'
+            ? 'free'
+            : localVault?.shipping_mode === 'flat' || localVault?.shipping_mode === 'distance'
+            ? localVault.shipping_mode
+            : 'free';
+
         setSettings(mergedAdminSettings);
-        setShippingMode(
-          res.settings.shipping_mode === 'flat'
-            ? 'flat'
-            : res.settings.shipping_mode === 'distance'
-            ? 'distance'
-            : 'free'
-        );
+        setPaymongoMode(effectivePaymongoMode);
+        setShippingMode(effectiveShippingMode);
         setBaseShippingFeePeso(
-          String(Number(res.settings.shipping_base_fee_centavos ?? '0') / 100)
+          String(Number(mergedAdminSettings.shipping_base_fee_centavos ?? cloudStoreContact?.shippingBaseFeeCentavos ?? '0') / 100)
         );
         setShippingFeePeso(
-          String(Number(res.settings.shipping_flat_fee_centavos ?? '0') / 100)
+          String(Number(mergedAdminSettings.shipping_flat_fee_centavos ?? cloudStoreContact?.shippingFlatFeeCentavos ?? '0') / 100)
         );
         setFreeThresholdPeso(
-          String(Number(res.settings.free_shipping_threshold_centavos ?? '0') / 100)
+          String(Number(mergedAdminSettings.free_shipping_threshold_centavos ?? cloudStoreContact?.freeShippingThresholdCentavos ?? '0') / 100)
         );
         setAuditLogs(res.auditLogs);
         setInquiries(res.inquiries);
@@ -2127,11 +2172,18 @@ export function AdminSettingsModule() {
     setSettings((prev) => ({
       ...prev,
       store_name: prev.store_name || cloudStoreContact.storeName || 'DAVAO TECH BARGAIN',
+      store_tagline: prev.store_tagline || cloudStoreContact.storeTagline || '',
       store_email: prev.store_email || cloudStoreContact.storeEmail || '',
       store_phone: prev.store_phone || cloudStoreContact.storePhone || '',
       store_address: prev.store_address || cloudStoreContact.storeAddress || '',
       facebook_url: prev.facebook_url || cloudStoreContact.facebookUrl || '',
       messenger_url: prev.messenger_url || cloudStoreContact.messengerUrl || '',
+      gcash_account_name: prev.gcash_account_name || cloudStoreContact.gcashAccountName || '',
+      gcash_account_number: prev.gcash_account_number || cloudStoreContact.gcashAccountNumber || '',
+      gcash_qr_url: prev.gcash_qr_url || cloudStoreContact.gcashQrUrl || '',
+      bpi_account_name: prev.bpi_account_name || cloudStoreContact.bpiAccountName || '',
+      bpi_account_number: prev.bpi_account_number || cloudStoreContact.bpiAccountNumber || '',
+      bpi_qr_url: prev.bpi_qr_url || cloudStoreContact.bpiQrUrl || '',
     }));
   }, [cloudStoreContact]);
 
@@ -2248,9 +2300,47 @@ export function AdminSettingsModule() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingSettings) return;
+    setSettingsError('');
+
+    const fbCheck = normalizeWebUrlClient(settings.facebook_url || '');
+    if (!fbCheck.valid) {
+      const msg = 'Please enter a valid Facebook Page URL (example: https://facebook.com/yourpage).';
+      setSettingsError(msg);
+      notify(msg, 'error');
+      return;
+    }
+    const msgCheck = normalizeWebUrlClient(settings.messenger_url || '');
+    if (!msgCheck.valid) {
+      const msg = 'Please enter a valid Messenger Link (example: https://m.me/yourpage).';
+      setSettingsError(msg);
+      notify(msg, 'error');
+      return;
+    }
+
+    let normalizedAddress = (settings.store_address || '').trim();
+    if (
+      /^(www\.)?(google\.[a-z.]+\/maps|maps\.google\.[a-z.]+|maps\.app\.goo\.gl|goo\.gl\/maps|share\.google|g\.page|waze\.com)/i.test(
+        normalizedAddress
+      )
+    ) {
+      const mapCheck = normalizeWebUrlClient(normalizedAddress);
+      if (mapCheck.valid) {
+        normalizedAddress = mapCheck.value;
+      }
+    }
+
+    setSavingSettings(true);
     try {
       const payload: Record<string, string> = {
-        ...settings,
+        store_name: (settings.store_name || 'DAVAO TECH BARGAIN').trim() || 'DAVAO TECH BARGAIN',
+        store_tagline: (settings.store_tagline || '').trim(),
+        store_email: (settings.store_email || '').trim(),
+        store_phone: (settings.store_phone || '').trim(),
+        store_address: normalizedAddress,
+        facebook_url: fbCheck.value,
+        messenger_url: msgCheck.value,
+        paymongo_mode: paymongoMode,
         shipping_mode: shippingMode,
         shipping_base_fee_centavos: String(
           shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
@@ -2261,26 +2351,67 @@ export function AdminSettingsModule() {
         free_shipping_threshold_centavos: String(
           shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
         ),
+        gcash_enabled: settings.gcash_enabled ?? '1',
+        gcash_mode: settings.gcash_mode ?? 'direct_qr',
+        gcash_account_name: settings.gcash_account_name ?? '',
+        gcash_account_number: settings.gcash_account_number ?? '',
+        gcash_qr_url: settings.gcash_qr_url ?? '',
+        gcash_instructions: settings.gcash_instructions ?? '',
+        bpi_enabled: settings.bpi_enabled ?? '1',
+        bpi_account_name: settings.bpi_account_name ?? '',
+        bpi_account_number: settings.bpi_account_number ?? '',
+        bpi_qr_url: settings.bpi_qr_url ?? '',
+        bpi_instructions: settings.bpi_instructions ?? '',
+        cod_enabled: settings.cod_enabled ?? '1',
+        cash_payment_enabled: settings.cash_payment_enabled ?? '1',
       };
-      await apiFetch('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
+
+      const res = await apiFetch<{ message: string; settings?: Record<string, string> }>(
+        '/api/admin/settings',
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const finalSnapshot: Record<string, string> = {
+        ...payload,
+        ...(res.settings || {}),
+        facebook_url: fbCheck.value,
+        messenger_url: msgCheck.value,
+        store_address: normalizedAddress,
+      };
+      setSettings((prev) => ({ ...prev, ...finalSnapshot }));
+      saveAdminSettingsVault(finalSnapshot);
+
+      let cloudSynced = false;
       if (isBootstrapAdmin) {
-        await syncStoreContactToCloud({
-          storeName: String(payload.store_name || 'DAVAO TECH BARGAIN'),
-          storeEmail: String(payload.store_email || ''),
-          storePhone: String(payload.store_phone || ''),
-          storeAddress: String(payload.store_address || ''),
-          facebookUrl: String(payload.facebook_url || ''),
-          messengerUrl: String(payload.messenger_url || ''),
-        }).catch(() => false);
+        try {
+          cloudSynced = await syncStoreContactToCloud(finalSnapshot);
+        } catch (cloudErr: unknown) {
+          notify(
+            cloudErr instanceof Error
+              ? `Saved locally, but Cloud Sync returned an error: ${cloudErr.message}`
+              : 'Saved locally, but Cloud Sync could not complete.',
+            'info'
+          );
+        }
       }
+
       await refreshSettings();
-      notify('Store contact & shipping fee settings saved.', 'success');
+      notify(
+        cloudSynced
+          ? 'Store Contact & Gateway Configuration saved and backed up to Cloud.'
+          : 'Store Contact & Gateway Configuration saved permanently.',
+        'success'
+      );
       load();
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Unable to save settings.', 'error');
+      const msg = err instanceof Error ? err.message : 'Unable to save settings.';
+      setSettingsError(msg);
+      notify(msg, 'error');
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -2327,6 +2458,12 @@ export function AdminSettingsModule() {
           </div>
         </div>
 
+        {settingsError && (
+          <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/35 text-xs text-red-200">
+            {settingsError}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
           <div>
             <label className="block text-slate-400 mb-1">Store Name</label>
@@ -2334,6 +2471,16 @@ export function AdminSettingsModule() {
               type="text"
               value={settings.store_name || ''}
               onChange={(e) => setSettings({ ...settings, store_name: e.target.value })}
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-slate-400 mb-1">Store Tagline</label>
+            <input
+              type="text"
+              value={settings.store_tagline || ''}
+              onChange={(e) => setSettings({ ...settings, store_tagline: e.target.value })}
+              placeholder="e.g. Precision Systems & Gaming Hardware"
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
           </div>
@@ -2357,35 +2504,51 @@ export function AdminSettingsModule() {
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
           </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Store Physical Address</label>
+          <div className="md:col-span-2">
+            <label className="block text-slate-400 mb-1">Store Physical Address or Google Maps Link</label>
             <input
               type="text"
               value={settings.store_address || ''}
               onChange={(e) => setSettings({ ...settings, store_address: e.target.value })}
-              placeholder="Enter official store address"
+              placeholder="Enter store address or Google Maps URL (https://maps.app.goo.gl/...)"
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
           </div>
           <div>
             <label className="block text-slate-400 mb-1">Official Facebook Page URL</label>
             <input
-              type="url"
+              type="text"
+              inputMode="url"
               value={settings.facebook_url || ''}
               onChange={(e) => setSettings({ ...settings, facebook_url: e.target.value })}
-              placeholder="https://facebook.com/..."
+              placeholder="https://facebook.com/yourpage"
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
           </div>
           <div>
             <label className="block text-slate-400 mb-1">Official Messenger Link</label>
             <input
-              type="url"
+              type="text"
+              inputMode="url"
               value={settings.messenger_url || ''}
               onChange={(e) => setSettings({ ...settings, messenger_url: e.target.value })}
-              placeholder="https://m.me/..."
+              placeholder="https://m.me/yourpage"
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
             />
+          </div>
+          <div>
+            <label className="block text-slate-400 mb-1">PayMongo Gateway Mode</label>
+            <select
+              value={paymongoMode}
+              onChange={(e) => setPaymongoMode(e.target.value === 'live' ? 'live' : 'test')}
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            >
+              <option value="test">Test / Sandbox Mode (Safe Testing)</option>
+              <option value="live">Live Production Mode</option>
+            </select>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Controls PayMongo checkout mode when enabled alongside GCash, BPI & COD accounts.
+            </p>
           </div>
           <div>
             <label className="block text-slate-400 mb-1">
@@ -2502,9 +2665,20 @@ export function AdminSettingsModule() {
           )}
         </div>
 
-        <button type="submit" className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB]">
-          Save Store Contact & Settings
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={savingSettings}
+            className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50"
+          >
+            {savingSettings ? 'Saving Settings...' : 'Save Store Contact & Settings'}
+          </button>
+          {!isBootstrapAdmin && (
+            <span className="text-[11px] text-amber-300/90">
+              Tip: Connect Google Cloud Sync above so changes also stay backed up across all browsers & Vercel deployments.
+            </span>
+          )}
+        </div>
       </form>
 
       {/* Web Push Broadcast & Subscriber Stats */}

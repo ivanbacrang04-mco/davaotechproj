@@ -10,7 +10,8 @@
 6. **Temporal Integrity**: `createdAt` must equal `request.time` on creation and remain immutable on update; `updatedAt` must equal `request.time` on creation and update.
 7. **Path & Size Hardening**: All document IDs (`userId`, `productId`, `addressId`, `inquiryId`, `staffKey`) must match `^[a-zA-Z0-9_-]+$` and be `<= 128` chars. Every string and numeric field enforces explicit type and range checks matching `firebase-blueprint.json`.
 8. **Staff Vault Isolation**: `/staffAccounts/{staffKey}` stores admin-managed staff records (with HMAC-signed hashed credential tokens, never plaintext passwords) and is strictly readable, writable, and deletable only by verified Store Admin (`isAdmin()` / `isBootstrapAdmin()`).
-9. **Read-Only Customer Store Contact**: `/storeSettings/public` exposes public storefront contact details (`storeName`, `storeEmail`, `storePhone`, `storeAddress`, `facebookUrl`, `messengerUrl`) for single-document `get` by customers, while blocking `list`, `delete`, and any non-admin `create` or `update`.
+9. **Read-Only Customer Store Contact & Public Gateway Settings**: `/storeSettings/public` exposes public storefront contact details, shipping mode/fees, and public GCash/BPI/COD display settings (zero secret keys) for single-document `get` by customers, while blocking `list`, `delete`, and any non-admin `create` or `update`.
+10. **Persistent Public Store Catalog**: `/storeCatalog/{productId}` mirrors admin-managed catalog products including compressed `primaryImageUrl` (`<= 500000` chars), readable by customers when `status == 'Active'` and strictly created, updated, or deleted only by verified Store Admin (`isAdmin()`).
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must Return `PERMISSION_DENIED`)
 
@@ -27,5 +28,5 @@
 11. **Immortal Field Mutation**: Verified customer updating `/users/cust_1/private/info` with changed `createdAt` or `uid`.
 12. **Terminal State Bypass**: Verified customer attempting to edit `/inquiries/inq_1` after `existing().status == 'Resolved'`.
 13. **Unauthorized Staff Vault Access**: Non-admin authenticated user attempting `get`, `list`, `create`, `update`, or `delete` on `/staffAccounts/staff_maria`.
-14. **Customer Store Contact Tampering**: Non-admin user attempting `create`, `update`, `delete`, or collection `list` on `/storeSettings/public`.
-
+14. **Customer Store Settings Tampering**: Non-admin user attempting `create`, `update`, `delete`, or collection `list` on `/storeSettings/public`.
+15. **Oversized Catalog Image Poisoning**: Admin or user attempting to write `primaryImageUrl` > `500000` bytes or ghost field into `/storeCatalog/prod_1`.

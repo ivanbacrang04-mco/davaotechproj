@@ -44,6 +44,18 @@ import {
   getStaffDeletedMap,
   upsertAdminStaffVault,
 } from '../../lib/staffVault.ts';
+import {
+  clearCatalogDeletedTombstone,
+  clearPendingCatalogCloudDeletes,
+  deriveProductDocId,
+  getAdminCatalogVault,
+  getAdminSettingsVault,
+  getCatalogDeletedMap,
+  getPendingCatalogCloudDeletes,
+  markCatalogDeletedInVault,
+  saveAdminSettingsVault,
+  upsertAdminCatalogVault,
+} from '../../lib/storeVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -68,12 +80,17 @@ type AdminTab =
   | 'settings';
 
 export function AdminDashboard() {
-  const { user, authRestoring, logoutSession, navigate, notify } = useApp();
+  const { user, authRestoring, logoutSession, navigate, notify, refreshSettings } = useApp();
   const {
     isBootstrapAdmin,
     cloudStaffAccounts,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
+    cloudCatalog,
+    syncProductsToCloudCatalog,
+    deleteProductsFromCloudCatalog,
+    cloudStoreContact,
+    syncStoreContactToCloud,
   } = useFirebase();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -184,6 +201,188 @@ export function AdminDashboard() {
       cancelled = true;
     };
   }, [user, isBootstrapAdmin, cloudStaffAccounts, syncStaffAccountsToCloud, deleteStaffAccountsFromCloud]);
+
+  useEffect(() => {
+    if (!user || (user.role !== 'Super Admin' && user.role !== 'Admin')) {
+      return;
+    }
+    let cancelled = false;
+
+    const reconcileCatalogAndSettings = async () => {
+      try {
+        // 1. Reconcile pending product cloud deletions
+        if (isBootstrapAdmin) {
+          const pendingProdDeletes = getPendingCatalogCloudDeletes();
+          if (pendingProdDeletes.length > 0) {
+            await deleteProductsFromCloudCatalog(pendingProdDeletes);
+            clearPendingCatalogCloudDeletes(pendingProdDeletes);
+          }
+        }
+
+        // 2. Seed catalog vault from cloud catalog (excluding explicitly deleted products)
+        const deletedMap = getCatalogDeletedMap();
+        const validCloudCatalog = isBootstrapAdmin
+          ? cloudCatalog.filter((c) => {
+              const docKey = deriveProductDocId(c.productId || c.id);
+              const skuKey = `sku_${deriveProductDocId(c.sku.toUpperCase())}`;
+              return !(docKey in deletedMap) && !(skuKey in deletedMap);
+            })
+          : [];
+        if (validCloudCatalog.length > 0) {
+          upsertAdminCatalogVault(validCloudCatalog);
+        }
+
+        const dbProducts = await apiFetch<Record<string, unknown>[]>('/api/admin/products');
+        if (cancelled) return;
+        const vaultItems = getAdminCatalogVault();
+        const dbBySku = new Map(
+          dbProducts.map((p) => [String(p.sku || '').trim().toUpperCase(), p])
+        );
+
+        const itemsToRestoreOrHeal = vaultItems.filter((v) => {
+          const existing = dbBySku.get(v.sku.toUpperCase());
+          if (!existing) return true;
+          const dbImg = String(existing.primary_image || '').trim();
+          const vaultImg = String(v.primaryImageUrl || '').trim();
+          return Boolean(
+            vaultImg &&
+              !vaultImg.startsWith('/uploads/') &&
+              (!dbImg || dbImg.startsWith('/uploads/'))
+          );
+        });
+
+        let latestProducts = dbProducts;
+        if (itemsToRestoreOrHeal.length > 0) {
+          const restoreRes = await apiFetch<{ restoredCount: number; healedCount: number }>(
+            '/api/admin/products/restore',
+            {
+              method: 'POST',
+              body: JSON.stringify({ items: itemsToRestoreOrHeal }),
+            }
+          );
+          if (!cancelled && (restoreRes.restoredCount > 0 || restoreRes.healedCount > 0)) {
+            latestProducts = await apiFetch<Record<string, unknown>[]>('/api/admin/products');
+            window.dispatchEvent(new CustomEvent('dtb:catalog-synced'));
+          }
+        }
+
+        const upsertedCatalog = upsertAdminCatalogVault(
+          latestProducts.filter((p) => {
+            const docKey = deriveProductDocId(String(p.id));
+            const skuKey = `sku_${deriveProductDocId(String(p.sku || '').toUpperCase())}`;
+            return !(docKey in deletedMap) && !(skuKey in deletedMap);
+          })
+        );
+
+        if (isBootstrapAdmin && upsertedCatalog.length > 0) {
+          const cloudById = new Map(cloudCatalog.map((c) => [c.productId, c]));
+          const dirtyForCloud = upsertedCatalog.filter((item) => {
+            const docId = deriveProductDocId(item.id ?? item.sku);
+            const cloudMatch = cloudById.get(docId);
+            if (!cloudMatch) return true;
+            return (
+              cloudMatch.name !== item.name ||
+              cloudMatch.priceCentavos !== item.priceCentavos ||
+              cloudMatch.stockQty !== item.stockQty ||
+              cloudMatch.status !== item.status ||
+              (item.primaryImageUrl && cloudMatch.primaryImageUrl !== item.primaryImageUrl)
+            );
+          });
+          if (dirtyForCloud.length > 0) {
+            await syncProductsToCloudCatalog(dirtyForCloud);
+          }
+        }
+
+        // 3. Reconcile Store Contact, Gateway, and QR Settings
+        const settingsRes = await apiFetch<{ settings: Record<string, string> }>('/api/admin/settings');
+        if (cancelled) return;
+        const dbSettings = settingsRes.settings || {};
+        const localVaultSettings = getAdminSettingsVault()?.settings;
+        const dbMissingContactOrQr =
+          !dbSettings.store_email &&
+          !dbSettings.store_phone &&
+          !dbSettings.facebook_url &&
+          !dbSettings.messenger_url &&
+          !dbSettings.gcash_qr_url &&
+          !dbSettings.bpi_qr_url;
+
+        if (dbMissingContactOrQr && (cloudStoreContact || localVaultSettings)) {
+          const restorePayload: Record<string, string> = {
+            store_name: cloudStoreContact?.storeName || localVaultSettings?.store_name || dbSettings.store_name || 'DAVAO TECH BARGAIN',
+            store_tagline: cloudStoreContact?.storeTagline || localVaultSettings?.store_tagline || dbSettings.store_tagline || '',
+            store_email: cloudStoreContact?.storeEmail || localVaultSettings?.store_email || '',
+            store_phone: cloudStoreContact?.storePhone || localVaultSettings?.store_phone || '',
+            store_address: cloudStoreContact?.storeAddress || localVaultSettings?.store_address || '',
+            facebook_url: cloudStoreContact?.facebookUrl || localVaultSettings?.facebook_url || '',
+            messenger_url: cloudStoreContact?.messengerUrl || localVaultSettings?.messenger_url || '',
+            shipping_mode: cloudStoreContact?.shippingMode || localVaultSettings?.shipping_mode || dbSettings.shipping_mode || 'free',
+            shipping_base_fee_centavos: String(cloudStoreContact?.shippingBaseFeeCentavos ?? localVaultSettings?.shipping_base_fee_centavos ?? dbSettings.shipping_base_fee_centavos ?? '0'),
+            shipping_flat_fee_centavos: String(cloudStoreContact?.shippingFlatFeeCentavos ?? localVaultSettings?.shipping_flat_fee_centavos ?? dbSettings.shipping_flat_fee_centavos ?? '0'),
+            free_shipping_threshold_centavos: String(cloudStoreContact?.freeShippingThresholdCentavos ?? localVaultSettings?.free_shipping_threshold_centavos ?? dbSettings.free_shipping_threshold_centavos ?? '0'),
+            paymongo_mode: cloudStoreContact?.paymongoMode || localVaultSettings?.paymongo_mode || dbSettings.paymongo_mode || 'test',
+            gcash_enabled: cloudStoreContact ? (cloudStoreContact.gcashEnabled ? '1' : '0') : (localVaultSettings?.gcash_enabled ?? dbSettings.gcash_enabled ?? '1'),
+            gcash_mode: cloudStoreContact?.gcashMode || localVaultSettings?.gcash_mode || dbSettings.gcash_mode || 'direct_qr',
+            gcash_account_name: cloudStoreContact?.gcashAccountName || localVaultSettings?.gcash_account_name || '',
+            gcash_account_number: cloudStoreContact?.gcashAccountNumber || localVaultSettings?.gcash_account_number || '',
+            gcash_qr_url: cloudStoreContact?.gcashQrUrl || localVaultSettings?.gcash_qr_url || '',
+            gcash_instructions: cloudStoreContact?.gcashInstructions || localVaultSettings?.gcash_instructions || '',
+            bpi_enabled: cloudStoreContact ? (cloudStoreContact.bpiEnabled ? '1' : '0') : (localVaultSettings?.bpi_enabled ?? dbSettings.bpi_enabled ?? '1'),
+            bpi_account_name: cloudStoreContact?.bpiAccountName || localVaultSettings?.bpi_account_name || '',
+            bpi_account_number: cloudStoreContact?.bpiAccountNumber || localVaultSettings?.bpi_account_number || '',
+            bpi_qr_url: cloudStoreContact?.bpiQrUrl || localVaultSettings?.bpi_qr_url || '',
+            bpi_instructions: cloudStoreContact?.bpiInstructions || localVaultSettings?.bpi_instructions || '',
+            cod_enabled: cloudStoreContact ? (cloudStoreContact.codEnabled ? '1' : '0') : (localVaultSettings?.cod_enabled ?? dbSettings.cod_enabled ?? '1'),
+            cash_payment_enabled: cloudStoreContact ? (cloudStoreContact.cashPaymentEnabled ? '1' : '0') : (localVaultSettings?.cash_payment_enabled ?? dbSettings.cash_payment_enabled ?? '1'),
+          };
+          const hasAnythingToRestore = Boolean(
+            restorePayload.store_email ||
+              restorePayload.store_phone ||
+              restorePayload.store_address ||
+              restorePayload.facebook_url ||
+              restorePayload.messenger_url ||
+              restorePayload.gcash_qr_url ||
+              restorePayload.bpi_qr_url
+          );
+          if (hasAnythingToRestore) {
+            await apiFetch('/api/admin/settings', {
+              method: 'PUT',
+              body: JSON.stringify(restorePayload),
+            });
+            saveAdminSettingsVault(restorePayload);
+            await refreshSettings();
+          }
+        } else if (!dbMissingContactOrQr) {
+          saveAdminSettingsVault(dbSettings);
+          if (
+            isBootstrapAdmin &&
+            (!cloudStoreContact ||
+              (!cloudStoreContact.facebookUrl && Boolean(dbSettings.facebook_url)) ||
+              (!cloudStoreContact.messengerUrl && Boolean(dbSettings.messenger_url)) ||
+              (!cloudStoreContact.storeEmail && Boolean(dbSettings.store_email)) ||
+              (!cloudStoreContact.gcashQrUrl && Boolean(dbSettings.gcash_qr_url)))
+          ) {
+            await syncStoreContactToCloud(dbSettings).catch(() => false);
+          }
+        }
+      } catch {
+        // ignore transient sync error
+      }
+    };
+
+    void reconcileCatalogAndSettings();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    isBootstrapAdmin,
+    cloudCatalog,
+    cloudStoreContact,
+    syncProductsToCloudCatalog,
+    deleteProductsFromCloudCatalog,
+    syncStoreContactToCloud,
+    refreshSettings,
+  ]);
 
   useLiveSync(['orders', 'payments', 'inventory', 'inquiries'], loadNotifications);
 
@@ -795,9 +994,16 @@ const OFFICIAL_CATEGORY_GROUPS = [
 
 function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const { categories, refreshCategories, brands, notify } = useApp();
+  const {
+    isBootstrapAdmin,
+    cloudCatalog,
+    syncSingleProductToCloudCatalog,
+    deleteProductsFromCloudCatalog,
+  } = useFirebase();
   const [products, setProducts] = useState<Record<string, unknown>[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<number | null>(null);
 
   const [catModalOpen, setCatModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -825,12 +1031,46 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const [savingProduct, setSavingProduct] = useState(false);
   const [description, setDescription] = useState('');
 
+  const resolveBestImageForProduct = (p: Record<string, unknown>): string => {
+    const raw = String(p.primary_image || '').trim();
+    if (raw && !raw.startsWith('/uploads/')) return raw;
+    const skuUpper = String(p.sku || '').trim().toUpperCase();
+    const vaultMatch = getAdminCatalogVault().find(
+      (v) => v.sku.toUpperCase() === skuUpper || String(v.id ?? '') === String(p.id ?? '')
+    );
+    if (vaultMatch?.primaryImageUrl && !vaultMatch.primaryImageUrl.startsWith('/uploads/')) {
+      return vaultMatch.primaryImageUrl;
+    }
+    const cloudMatch = cloudCatalog.find(
+      (c) => c.sku.toUpperCase() === skuUpper || c.productId === deriveProductDocId(String(p.id ?? ''))
+    );
+    if (cloudMatch?.primaryImageUrl && !cloudMatch.primaryImageUrl.startsWith('/uploads/')) {
+      return cloudMatch.primaryImageUrl;
+    }
+    return raw;
+  };
+
   const load = () => {
-    apiFetch<Record<string, unknown>[]>('/api/admin/products').then(setProducts).catch(() => {});
+    apiFetch<Record<string, unknown>[]>('/api/admin/products')
+      .then((rows) => {
+        if (!Array.isArray(rows)) return;
+        const healed = rows.map((r) => {
+          const bestImg = resolveBestImageForProduct(r);
+          return bestImg && bestImg !== String(r.primary_image || '')
+            ? { ...r, primary_image: bestImg }
+            : r;
+        });
+        setProducts(healed);
+        upsertAdminCatalogVault(healed);
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
     load();
+    const onSynced = () => load();
+    window.addEventListener('dtb:catalog-synced', onSynced);
+    return () => window.removeEventListener('dtb:catalog-synced', onSynced);
   }, []);
 
   useLiveSync(['products', 'inventory'], load);
@@ -881,7 +1121,8 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setWarrantyInfo(String(p.warranty_info || ''));
     setStatus(String(p.status));
     setIsFeatured(Number(p.is_featured) === 1);
-    setImageUrl(p.primary_image ? String(p.primary_image) : '/src/assets/images/pc_chassis_airflow_1796350821547.jpg');
+    const resolved = resolveBestImageForProduct(p);
+    setImageUrl(resolved || '/src/assets/images/pc_chassis_airflow_1796350821547.jpg');
     setUploadingImage(false);
     setDescription(String(p.description || ''));
     setModalOpen(true);
@@ -935,49 +1176,103 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     }
     setSavingProduct(true);
     try {
+      const cleanSku = sku.trim().toUpperCase();
+      const chosenBrandName = brands.find((b) => b.id === brandId)?.name || 'Davao Tech Bargain';
+      const chosenCatNames =
+        categories
+          .filter((c) => categoryIds.includes(c.id))
+          .map((c) => c.name)
+          .join(', ') || 'Laptops';
+
+      let savedId = editingId || 0;
+      let savedSlug = '';
+      let savedImageUrl = imageUrl.trim();
+
       if (editingId) {
-        await apiFetch(`/api/admin/products/${editingId}`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            name,
-            sku,
-            brandId,
-            categoryId: categoryIds[0],
-            categoryIds,
-            model,
-            pricePeso: Number(pricePeso),
-            salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-            stockQty: Number(stockQty),
-            warrantyInfo,
-            status,
-            isFeatured,
-            imageUrl: imageUrl.trim(),
-            description,
-          }),
-        });
-        notify('Product updated.', 'success');
+        const res = await apiFetch<{ id?: number; sku?: string; imageUrl?: string }>(
+          `/api/admin/products/${editingId}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              name,
+              sku: cleanSku,
+              brandId,
+              categoryId: categoryIds[0],
+              categoryIds,
+              model,
+              pricePeso: Number(pricePeso),
+              salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+              stockQty: Number(stockQty),
+              warrantyInfo,
+              status,
+              isFeatured,
+              imageUrl: savedImageUrl,
+              description,
+            }),
+          }
+        );
+        savedId = res.id || editingId;
+        savedImageUrl = res.imageUrl || savedImageUrl;
+        const existingRow = products.find((p) => Number(p.id) === savedId);
+        savedSlug = String(existingRow?.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`);
+        notify('Product updated permanently.', 'success');
       } else {
-        await apiFetch('/api/admin/products', {
-          method: 'POST',
-          body: JSON.stringify({
-            name,
-            sku,
-            brandId,
-            categoryId: categoryIds[0],
-            categoryIds,
-            model,
-            pricePeso: Number(pricePeso),
-            salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-            stockQty: Number(stockQty),
-            warrantyInfo,
-            status,
-            isFeatured,
-            imageUrl: imageUrl.trim(),
-            description,
-          }),
-        });
-        notify('Product created.', 'success');
+        const res = await apiFetch<{ id: number; sku?: string; slug?: string; imageUrl?: string }>(
+          '/api/admin/products',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name,
+              sku: cleanSku,
+              brandId,
+              categoryId: categoryIds[0],
+              categoryIds,
+              model,
+              pricePeso: Number(pricePeso),
+              salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+              stockQty: Number(stockQty),
+              warrantyInfo,
+              status,
+              isFeatured,
+              imageUrl: savedImageUrl,
+              description,
+            }),
+          }
+        );
+        savedId = res.id;
+        savedSlug = res.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`;
+        savedImageUrl = res.imageUrl || savedImageUrl;
+        notify('Product created permanently.', 'success');
       }
+
+      clearCatalogDeletedTombstone(savedId, cleanSku);
+      const vaultEntries = upsertAdminCatalogVault([
+        {
+          id: savedId,
+          sku: cleanSku,
+          name,
+          slug: savedSlug,
+          brand_id: brandId,
+          brand_name: chosenBrandName,
+          category_id: categoryIds[0],
+          category_ids: categoryIds,
+          category_name: chosenCatNames,
+          model,
+          description,
+          warranty_info: warrantyInfo,
+          price_centavos: Math.round(Number(pricePeso) * 100),
+          sale_price_centavos: salePricePeso ? Math.round(Number(salePricePeso) * 100) : null,
+          stock_qty: Number(stockQty),
+          status,
+          is_featured: isFeatured ? 1 : 0,
+          primary_image: savedImageUrl,
+        },
+      ]);
+
+      if (isBootstrapAdmin && vaultEntries[0]) {
+        void syncSingleProductToCloudCatalog(vaultEntries[0]).catch(() => false);
+      }
+
       setCatPickerOpen(false);
       setModalOpen(false);
       load();
@@ -985,6 +1280,28 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       notify(err instanceof Error ? err.message : 'Unable to save product.', 'error');
     } finally {
       setSavingProduct(false);
+    }
+  };
+
+  const handleDeleteProduct = async (p: Record<string, unknown>) => {
+    const pid = Number(p.id);
+    if (!Number.isFinite(pid) || deletingProductId === pid) return;
+    setDeletingProductId(pid);
+    try {
+      const res = await apiFetch<{ message: string; sku?: string }>(`/api/admin/products/${pid}`, {
+        method: 'DELETE',
+      });
+      const deletedKeys = markCatalogDeletedInVault(pid, String(res.sku || p.sku || ''));
+      if (isBootstrapAdmin && deletedKeys.length > 0) {
+        await deleteProductsFromCloudCatalog(deletedKeys).catch(() => {});
+        clearPendingCatalogCloudDeletes(deletedKeys);
+      }
+      notify(res.message, 'info');
+      load();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete product.', 'error');
+    } finally {
+      setDeletingProductId(null);
     }
   };
 
@@ -1155,16 +1472,11 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      const res = await apiFetch<{ message: string }>(`/api/admin/products/${String(p.id)}`, {
-                        method: 'DELETE',
-                      });
-                      notify(res.message, 'info');
-                      load();
-                    }}
-                    className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium"
+                    disabled={deletingProductId === Number(p.id)}
+                    onClick={() => void handleDeleteProduct(p)}
+                    className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium disabled:opacity-50"
                   >
-                    Delete
+                    {deletingProductId === Number(p.id) ? 'Deleting...' : 'Delete'}
                   </button>
                 </div>
               </div>
@@ -1229,16 +1541,12 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     Edit
                   </button>
                   <button
-                    onClick={async () => {
-                      const res = await apiFetch<{ message: string }>(`/api/admin/products/${String(p.id)}`, {
-                        method: 'DELETE',
-                      });
-                      notify(res.message, 'info');
-                      load();
-                    }}
-                    className="text-red-400 hover:underline"
+                    type="button"
+                    disabled={deletingProductId === Number(p.id)}
+                    onClick={() => void handleDeleteProduct(p)}
+                    className="text-red-400 hover:underline disabled:opacity-50"
                   >
-                    Delete
+                    {deletingProductId === Number(p.id) ? 'Deleting...' : 'Delete'}
                   </button>
                 </td>
               </tr>

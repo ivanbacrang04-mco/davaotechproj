@@ -713,6 +713,21 @@ function sanitizeText(value, maxLen = 500) {
   if (typeof value !== "string") return "";
   return value.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, maxLen);
 }
+function normalizeHttpUrlInput(raw, maxLen = 600) {
+  const clean = sanitizeText(raw, maxLen);
+  if (!clean) return { value: "", valid: true };
+  if (clean.startsWith("/")) return { value: clean, valid: false };
+  const candidate = /^https?:\/\//i.test(clean) ? clean : /^[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#].*)?$/i.test(clean) ? `https://${clean}` : clean;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { value: clean, valid: false };
+    }
+    return { value: parsed.toString().slice(0, maxLen), valid: true };
+  } catch {
+    return { value: clean, valid: false };
+  }
+}
 function isValidHttpUrl(url) {
   if (!url) return true;
   try {
@@ -4329,9 +4344,10 @@ adminRouter.post("/products", requirePermission("products.manage"), (req, res) =
       ).run(newId, stockQty, stockQty, req.authUser.id);
       return newId;
     })();
+    checkpointDatabase();
     logAudit(req, "CREATE_PRODUCT", "products", String(pid), { sku, name, categoryIds });
     emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
-    res.status(201).json({ id: pid, message: "Product created." });
+    res.status(201).json({ id: pid, sku, slug, imageUrl, message: "Product created." });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : "SKU or slug conflict." });
   }
@@ -4436,6 +4452,7 @@ adminRouter.put("/products/:id", requirePermission("products.manage"), (req, res
         }
       }
     })();
+    checkpointDatabase();
     logAudit(req, "UPDATE_PRODUCT", "products", String(pid), {
       sku,
       status: effectiveStatus,
@@ -4443,10 +4460,129 @@ adminRouter.put("/products/:id", requirePermission("products.manage"), (req, res
       imageUpdated: Boolean(imageUrl)
     });
     emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
-    res.json({ message: "Product updated.", imageUrl });
+    res.json({ id: pid, sku, message: "Product updated.", imageUrl });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : "Unable to update product." });
   }
+});
+adminRouter.post("/products/restore", requirePermission("products.manage"), (req, res) => {
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (rawItems.length === 0) {
+    return res.json({ restoredCount: 0, healedCount: 0 });
+  }
+  const defaultBrand = db.prepare("SELECT id FROM brands ORDER BY id ASC LIMIT 1").get();
+  const defaultCategory = db.prepare("SELECT id FROM categories ORDER BY display_order ASC, id ASC LIMIT 1").get();
+  const fallbackBrandId = defaultBrand?.id || 1;
+  const fallbackCategoryId = defaultCategory?.id || 1;
+  const isLocalUploadMissing = (imgUrl) => {
+    const clean = String(imgUrl || "").trim();
+    if (!clean) return true;
+    if (!clean.startsWith("/uploads/products/")) return false;
+    const fileName = clean.slice("/uploads/products/".length);
+    if (!/^[A-Za-z0-9._-]+$/.test(fileName)) return true;
+    const diskPath = path4.join(getUploadsRootDir(), "products", fileName);
+    if (fs4.existsSync(diskPath)) return false;
+    const inDb = db.prepare("SELECT 1 FROM uploaded_assets WHERE filename = ? LIMIT 1").get(fileName);
+    return !inDb;
+  };
+  let restoredCount = 0;
+  let healedCount = 0;
+  db.transaction(() => {
+    for (const raw of rawItems.slice(0, 150)) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw;
+      const sku = sanitizeText(item.sku, 60).toUpperCase();
+      const name = sanitizeText(item.name, 160);
+      if (!sku || !name) continue;
+      const candidateImage = resolveSafeImageUrl(item.primaryImageUrl ?? item.imageUrl, "");
+      const requestedId = Number(item.id ?? item.productId);
+      const existing = Number.isInteger(requestedId) && requestedId > 0 ? db.prepare("SELECT id, sku FROM products WHERE id = ? OR UPPER(sku) = UPPER(?) LIMIT 1").get(requestedId, sku) : db.prepare("SELECT id, sku FROM products WHERE UPPER(sku) = UPPER(?) LIMIT 1").get(sku);
+      if (existing) {
+        if (candidateImage) {
+          const curImg = db.prepare("SELECT id, image_url FROM product_images WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC, id DESC LIMIT 1").get(existing.id);
+          if (!curImg) {
+            db.prepare(
+              "INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)"
+            ).run(existing.id, candidateImage, name);
+            healedCount += 1;
+          } else if (isLocalUploadMissing(curImg.image_url) && curImg.image_url !== candidateImage) {
+            db.prepare("UPDATE product_images SET image_url = ?, alt_text = ?, is_primary = 1 WHERE id = ?").run(
+              candidateImage,
+              name,
+              curImg.id
+            );
+            healedCount += 1;
+          }
+        }
+        continue;
+      }
+      const requestedBrandId = Number(item.brandId ?? item.brand_id);
+      const brandExists = Number.isInteger(requestedBrandId) && requestedBrandId > 0 ? db.prepare("SELECT id FROM brands WHERE id = ?").get(requestedBrandId) : null;
+      const brandId = brandExists ? requestedBrandId : fallbackBrandId;
+      const parsedCats = parseCategoryIds({
+        categoryId: item.categoryId ?? item.category_id,
+        categoryIds: item.categoryIds ?? item.category_ids
+      }).filter((cid) => Boolean(db.prepare("SELECT id FROM categories WHERE id = ?").get(cid)));
+      const effectiveCatIds = parsedCats.length > 0 ? parsedCats : [fallbackCategoryId];
+      const categoryId = effectiveCatIds[0];
+      const priceCentavos = Math.max(100, Math.round(Number(item.priceCentavos ?? item.price_centavos ?? 0)));
+      const saleRaw = item.salePriceCentavos ?? item.sale_price_centavos;
+      const salePriceCentavos = saleRaw !== null && saleRaw !== void 0 && Number(saleRaw) > 0 ? Math.round(Number(saleRaw)) : null;
+      const stockQty = Math.max(0, Math.round(Number(item.stockQty ?? item.stock_qty ?? 0)));
+      const statusRaw = String(item.status || "Active");
+      const status = ["Active", "Inactive", "Out of Stock"].includes(statusRaw) ? statusRaw : "Active";
+      const isFeatured = item.isFeatured || item.is_featured === 1 ? 1 : 0;
+      const model = sanitizeText(item.model, 100);
+      const description = sanitizeText(item.description, 2e3);
+      const warrantyInfo = sanitizeText(item.warrantyInfo ?? item.warranty_info, 160) || "1 Year Local Warranty";
+      const baseSlug = sanitizeText(item.slug, 140).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${crypto5.randomBytes(2).toString("hex")}`;
+      let slug = baseSlug;
+      let suffix = 1;
+      while (db.prepare("SELECT id FROM products WHERE slug = ?").get(slug)) {
+        slug = `${baseSlug.slice(0, 120)}-${suffix++}`;
+      }
+      const info = db.prepare(
+        `INSERT INTO products (
+             sku, name, slug, brand_id, category_id, model, description,
+             specs_json, price_centavos, sale_price_centavos, warranty_info,
+             status, is_featured, is_new_arrival
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, 1)`
+      ).run(
+        sku,
+        name,
+        slug,
+        brandId,
+        categoryId,
+        model,
+        description,
+        priceCentavos,
+        salePriceCentavos,
+        warrantyInfo,
+        status,
+        isFeatured
+      );
+      const newId = Number(info.lastInsertRowid);
+      const insertCat = db.prepare("INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)");
+      for (const cid of effectiveCatIds) {
+        insertCat.run(newId, cid);
+      }
+      db.prepare("INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)").run(
+        newId,
+        candidateImage || "/src/assets/images/pc_chassis_airflow_1796350821547.jpg",
+        name
+      );
+      db.prepare("INSERT INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)").run(
+        newId,
+        stockQty
+      );
+      restoredCount += 1;
+    }
+  })();
+  if (restoredCount > 0 || healedCount > 0) {
+    checkpointDatabase();
+    emitLiveSync(["products", "inventory"], { source: "admin" });
+  }
+  res.json({ restoredCount, healedCount });
 });
 adminRouter.post("/upload-image", requirePermission("products.manage"), (req, res) => {
   const dataUrl = typeof req.body?.dataUrl === "string" ? req.body.dataUrl.trim() : "";
@@ -4469,19 +4605,25 @@ adminRouter.post("/upload-image", requirePermission("products.manage"), (req, re
   }
   const inlineDataUrl = `data:${mimeType};base64,${cleanedBase64}`;
   const fileName = `${crypto5.randomBytes(12).toString("hex")}.${ext}`;
+  const useInline = IS_VERCEL || inlineDataUrl.length <= 45e4;
   if (!IS_VERCEL) {
-    const uploadDir = path4.join(getUploadsRootDir(), "products");
-    fs4.mkdirSync(uploadDir, { recursive: true });
-    const resolvedPath = path4.resolve(uploadDir, fileName);
-    if (!resolvedPath.startsWith(uploadDir + path4.sep)) {
-      return res.status(400).json({ error: "Invalid upload destination." });
+    try {
+      const uploadDir = path4.join(getUploadsRootDir(), "products");
+      fs4.mkdirSync(uploadDir, { recursive: true });
+      const resolvedPath = path4.resolve(uploadDir, fileName);
+      if (!resolvedPath.startsWith(uploadDir + path4.sep)) {
+        return res.status(400).json({ error: "Invalid upload destination." });
+      }
+      fs4.writeFileSync(resolvedPath, buffer);
+    } catch {
     }
-    fs4.writeFileSync(resolvedPath, buffer);
+  }
+  if (!useInline || !IS_VERCEL) {
     db.prepare(
       "INSERT OR REPLACE INTO uploaded_assets (filename, mime_type, data) VALUES (?, ?, ?)"
     ).run(fileName, mimeType, buffer);
+    checkpointDatabase();
   }
-  const useInline = IS_VERCEL || buffer.length <= 400 * 1024;
   const imageUrl = useInline ? inlineDataUrl : `/uploads/products/${fileName}`;
   logAudit(req, "UPLOAD_PRODUCT_IMAGE", "product_images", fileName, {
     bytes: buffer.length,
@@ -4491,17 +4633,28 @@ adminRouter.post("/upload-image", requirePermission("products.manage"), (req, re
 });
 adminRouter.delete("/products/:id", requirePermission("products.manage"), (req, res) => {
   const pid = Number(req.params.id);
+  const existing = db.prepare("SELECT id, sku, slug FROM products WHERE id = ?").get(pid);
+  if (!existing) {
+    return res.status(404).json({ error: "Product not found." });
+  }
   const hasOrderItems = db.prepare("SELECT id FROM order_items WHERE product_id = ? LIMIT 1").get(pid);
   if (hasOrderItems) {
     db.prepare("UPDATE products SET status = 'Inactive', updated_at = datetime('now') WHERE id = ?").run(pid);
+    checkpointDatabase();
     logAudit(req, "ARCHIVE_PRODUCT", "products", String(pid));
     emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
-    return res.json({ message: "Product had historical orders and was marked Inactive." });
+    return res.json({
+      id: pid,
+      sku: existing.sku,
+      archived: true,
+      message: "Product had historical orders and was marked Inactive."
+    });
   }
   db.prepare("DELETE FROM products WHERE id = ?").run(pid);
+  checkpointDatabase();
   logAudit(req, "DELETE_PRODUCT", "products", String(pid));
   emitLiveSync(["products", "inventory"], { source: "admin", productId: pid });
-  res.json({ message: "Product deleted." });
+  res.json({ id: pid, sku: existing.sku, archived: false, message: "Product deleted." });
 });
 adminRouter.post("/brands", requirePermission("products.manage"), (req, res) => {
   const name = sanitizeText(req.body?.name, 80);
@@ -5474,9 +5627,12 @@ adminRouter.put("/settings", requirePermission("settings.manage"), (req, res) =>
     "cod_enabled",
     "cash_payment_enabled"
   ];
-  const payload = req.body || {};
+  const payload = { ...req.body || {} };
   if (payload.shipping_mode !== void 0) {
     payload.shipping_mode = payload.shipping_mode === "flat" ? "flat" : payload.shipping_mode === "distance" ? "distance" : "free";
+  }
+  if (payload.paymongo_mode !== void 0) {
+    payload.paymongo_mode = payload.paymongo_mode === "live" ? "live" : "test";
   }
   if (payload.gcash_mode !== void 0) {
     payload.gcash_mode = payload.gcash_mode === "paymongo" ? "paymongo" : "direct_qr";
@@ -5486,9 +5642,27 @@ adminRouter.put("/settings", requirePermission("settings.manage"), (req, res) =>
       payload[boolKey] = payload[boolKey] === "0" || payload[boolKey] === false || payload[boolKey] === 0 ? "0" : "1";
     }
   }
+  if (payload.store_address !== void 0) {
+    const rawAddr = sanitizeText(String(payload.store_address), 1e3);
+    if (/^(www\.)?(google\.[a-z.]+\/maps|maps\.google\.[a-z.]+|maps\.app\.goo\.gl|goo\.gl\/maps|share\.google|g\.page|waze\.com)/i.test(
+      rawAddr
+    )) {
+      const normalizedMap = normalizeHttpUrlInput(rawAddr, 1e3);
+      payload.store_address = normalizedMap.valid ? normalizedMap.value : rawAddr;
+    } else {
+      payload.store_address = rawAddr;
+    }
+  }
   for (const urlField of ["facebook_url", "messenger_url"]) {
-    if (payload[urlField] && !isValidHttpUrl(String(payload[urlField]))) {
-      return res.status(400).json({ error: `Invalid URL format for ${urlField}.` });
+    if (payload[urlField] !== void 0) {
+      const normalized = normalizeHttpUrlInput(payload[urlField], 600);
+      if (!normalized.valid) {
+        const label = urlField === "facebook_url" ? "Facebook Page URL" : "Messenger Link";
+        return res.status(400).json({
+          error: `Please enter a valid ${label} (for example: https://facebook.com/yourpage).`
+        });
+      }
+      payload[urlField] = normalized.value;
     }
   }
   for (const qrField of ["gcash_qr_url", "bpi_qr_url"]) {
@@ -5519,16 +5693,20 @@ adminRouter.put("/settings", requirePermission("settings.manage"), (req, res) =>
   );
   db.transaction(() => {
     for (const k of allowedKeys) {
-      if (payload[k] !== void 0) {
-        const maxLen = k === "gcash_qr_url" || k === "bpi_qr_url" ? 15e5 : 500;
+      if (payload[k] !== void 0 && payload[k] !== null) {
+        const maxLen = k === "gcash_qr_url" || k === "bpi_qr_url" ? 15e5 : k === "store_address" ? 1e3 : k === "facebook_url" || k === "messenger_url" || k === "gcash_instructions" || k === "bpi_instructions" ? 600 : 500;
         stmt.run(k, sanitizeText(String(payload[k]), maxLen), req.authUser.id);
       }
     }
   })();
+  const updatedRows = db.prepare("SELECT setting_key, setting_value FROM store_settings WHERE setting_key != 'vapid_private_key'").all();
+  const updatedSettings = {};
+  for (const r of updatedRows) updatedSettings[r.setting_key] = r.setting_value;
+  updatedSettings.paymongo_secret_configured = isPayMongoConfigured() ? "1" : "0";
   logAudit(req, "UPDATE_STORE_SETTINGS", "store_settings", "global");
   checkpointDatabase();
   emitLiveSync(["settings", "payments"], { source: "admin" });
-  res.json({ message: "Store settings saved." });
+  res.json({ message: "Store settings saved.", settings: updatedSettings });
 });
 adminRouter.put("/inquiries/:id", requirePermission("settings.manage"), (req, res) => {
   const id = Number(req.params.id);
