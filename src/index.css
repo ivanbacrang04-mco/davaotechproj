@@ -26,10 +26,10 @@
 
 @keyframes contactIcon3dFloat {
   0%, 100% {
-    transform: translateZ(14px) rotateX(4deg) rotateY(-6deg);
+    transform: translateZ(8px) rotateX(3deg) rotateY(-4deg);
   }
   50% {
-    transform: translateZ(20px) rotateX(-5deg) rotateY(7deg) translateY(-2px);
+    transform: translateZ(12px) rotateX(-3deg) rotateY(4deg) translateY(-1px);
   }
 }
 
@@ -44,37 +44,37 @@
     transform-style: preserve-3d;
     transform: perspective(1000px) rotateX(0deg) rotateY(0deg) translateZ(0px);
     transition:
-      transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 260ms cubic-bezier(0.16, 1, 0.3, 1),
       border-color 220ms ease,
       background-color 220ms ease,
-      box-shadow 280ms cubic-bezier(0.16, 1, 0.3, 1);
+      box-shadow 260ms cubic-bezier(0.16, 1, 0.3, 1);
     will-change: transform;
   }
 
   .contact-3d-card:hover,
   .contact-3d-card:focus-visible {
-    transform: perspective(1000px) rotateX(5deg) rotateY(-5deg) translateY(-3px) translateZ(10px);
+    transform: perspective(1000px) rotateX(3.5deg) rotateY(-3.5deg) translateY(-2px) translateZ(6px);
     box-shadow:
-      0 18px 34px -14px rgba(0, 136, 255, 0.3),
-      0 8px 18px -8px rgba(0, 0, 0, 0.7),
-      inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      0 12px 24px -12px rgba(0, 136, 255, 0.24),
+      0 4px 12px -6px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14);
   }
 
   .contact-3d-card:active {
-    transform: perspective(1000px) rotateX(2deg) rotateY(-2deg) translateY(-1px) scale(0.99);
+    transform: perspective(1000px) rotateX(1.5deg) rotateY(-1.5deg) translateY(-1px) scale(0.99);
   }
 
   .contact-3d-icon {
     transform-style: preserve-3d;
-    animation: contactIcon3dFloat 5.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    animation: contactIcon3dFloat 5.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
     transition:
-      transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
-      box-shadow 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 260ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 260ms cubic-bezier(0.16, 1, 0.3, 1),
       border-color 220ms ease;
     box-shadow:
-      0 10px 18px -8px rgba(0, 0, 0, 0.8),
-      0 4px 12px -4px rgba(0, 136, 255, 0.25),
-      inset 0 1px 0 rgba(255, 255, 255, 0.25);
+      0 6px 12px -6px rgba(0, 0, 0, 0.72),
+      0 2px 8px -4px rgba(0, 136, 255, 0.22),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22);
     will-change: transform;
   }
 
@@ -93,21 +93,21 @@
   .contact-3d-card:hover .contact-3d-icon,
   .contact-3d-card:focus-visible .contact-3d-icon {
     animation-play-state: paused;
-    transform: translateZ(26px) rotateX(-10deg) rotateY(12deg) scale(1.07);
+    transform: translateZ(16px) rotateX(-6deg) rotateY(8deg) scale(1.05);
     box-shadow:
-      0 16px 26px -10px rgba(0, 136, 255, 0.5),
-      0 6px 14px -6px rgba(0, 0, 0, 0.75),
-      inset 0 1px 0 rgba(255, 255, 255, 0.35);
+      0 10px 18px -8px rgba(0, 136, 255, 0.42),
+      0 4px 10px -4px rgba(0, 0, 0, 0.7),
+      inset 0 1px 0 rgba(255, 255, 255, 0.32);
   }
 
   .contact-3d-content {
-    transform: translateZ(10px);
-    transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform: translateZ(6px);
+    transition: transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .contact-3d-card:hover .contact-3d-content,
   .contact-3d-card:focus-visible .contact-3d-content {
-    transform: translateZ(18px);
+    transform: translateZ(12px);
   }
 
   .contact-3d-sheen {

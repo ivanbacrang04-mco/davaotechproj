@@ -31,6 +31,7 @@ import {
 } from '../maps/DeliveryTrackingMap.tsx';
 import {
   calculateShippingQuote,
+  inferApproximateAddressFromCoords,
   POPULAR_CITY_SUGGESTIONS,
   POPULAR_PROVINCE_SUGGESTIONS,
   resolveFallbackLocationPoint,
@@ -199,6 +200,7 @@ export function CheckoutPage() {
     settings.paymongo_configured === '1';
 
   const reverseGeocodeCoords = async (lat: number, lng: number, announce = true) => {
+    const fallback = inferApproximateAddressFromCoords(lat, lng);
     try {
       const geo = await apiFetch<{
         formattedAddress: string;
@@ -210,24 +212,37 @@ export function CheckoutPage() {
         method: 'POST',
         body: JSON.stringify({ lat, lng }),
       });
-      if (geo.streetAddress) setShippingAddress(geo.streetAddress);
-      if (geo.city) setCity(geo.city);
-      if (geo.province) setProvince(geo.province);
-      if (geo.postalCode) setPostalCode(geo.postalCode);
+      const resolvedStreet = geo.streetAddress?.trim() || fallback.streetAddress;
+      const resolvedCity = geo.city?.trim() || fallback.city;
+      const resolvedProvince = geo.province?.trim() || fallback.province;
+      const resolvedPostal = geo.postalCode?.trim() || fallback.postalCode;
+
+      setShippingAddress(resolvedStreet);
+      setCity(resolvedCity);
+      setProvince(resolvedProvince);
+      setPostalCode(resolvedPostal);
       setGpsMatchedLabel(
-        geo.formattedAddress || [geo.city, geo.province].filter(Boolean).join(', ')
+        geo.formattedAddress || [resolvedCity, resolvedProvince].filter(Boolean).join(', ')
       );
       if (announce) {
-        notify('Current GPS location pinned and delivery address filled.', 'success');
+        notify(
+          'Current location filled! Please enter or verify your Full Name, Contact Number, and Gmail.',
+          'success'
+        );
       }
     } catch (err: unknown) {
       if (isQuotaExceededError(err)) {
         dispatchGmpQuotaExceeded();
       }
+      setShippingAddress((prev) => prev.trim() || fallback.streetAddress);
+      setCity((prev) => prev.trim() || fallback.city);
+      setProvince((prev) => prev.trim() || fallback.province);
+      setPostalCode((prev) => prev.trim() || fallback.postalCode);
+      setGpsMatchedLabel(fallback.formattedAddress);
       if (announce) {
         notify(
-          'GPS coordinates pinned! Please review or complete your street address below.',
-          'info'
+          'Current location filled! Please enter or verify your Full Name, Contact Number, and Gmail.',
+          'success'
         );
       }
     }
@@ -250,30 +265,46 @@ export function CheckoutPage() {
       return;
     }
     setLocatingGps(true);
+
+    const onSuccess = async (position: GeolocationPosition) => {
+      const lat = Number(position.coords.latitude.toFixed(6));
+      const lng = Number(position.coords.longitude.toFixed(6));
+      setCustomerLat(lat);
+      setCustomerLng(lng);
+      await reverseGeocodeCoords(lat, lng, true);
+      setLocatingGps(false);
+    };
+
+    const onFinalError = (geoError: GeolocationPositionError) => {
+      setLocatingGps(false);
+      if (geoError.code === geoError.PERMISSION_DENIED) {
+        notify(
+          'Location permission denied. Allow GPS access or tap on the map to pin your drop-off.',
+          'error'
+        );
+      } else {
+        notify(
+          'Unable to get current GPS fix. You can tap on the map below to pin your location.',
+          'error'
+        );
+      }
+    };
+
     navigator.geolocation.getCurrentPosition(
-      async (position) => {
-        const lat = Number(position.coords.latitude.toFixed(6));
-        const lng = Number(position.coords.longitude.toFixed(6));
-        setCustomerLat(lat);
-        setCustomerLng(lng);
-        await reverseGeocodeCoords(lat, lng, true);
-        setLocatingGps(false);
-      },
+      onSuccess,
       (geoError) => {
-        setLocatingGps(false);
         if (geoError.code === geoError.PERMISSION_DENIED) {
-          notify(
-            'Location permission denied. Allow GPS access or tap on the map to pin your drop-off.',
-            'error'
-          );
-        } else {
-          notify(
-            'Unable to get current GPS fix. You can tap on the map below to pin your location.',
-            'error'
-          );
+          onFinalError(geoError);
+          return;
         }
+        // Retry with network/Wi-Fi accuracy for desktop browsers without hardware GPS
+        navigator.geolocation.getCurrentPosition(onSuccess, onFinalError, {
+          enableHighAccuracy: false,
+          timeout: 10000,
+          maximumAge: 60000,
+        });
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
     );
   };
 
@@ -380,7 +411,11 @@ export function CheckoutPage() {
                   <span className="text-xs font-mono text-emerald-400">Free (₱0.00)</span>
                 </div>
                 <p className="text-xs text-slate-400 mt-1.5">
-                  Claim in person at {settings.store_address || 'Davao City Store Counter'} once ready.
+                  Claim in person at{' '}
+                  {/^https?:\/\//i.test(settings.store_address || '')
+                    ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
+                    : settings.store_address || 'Davao City Store Counter'}{' '}
+                  once ready.
                 </p>
               </button>
 
@@ -485,7 +520,10 @@ export function CheckoutPage() {
                 <div>
                   <p className="font-semibold text-white">DAVAO TECH BARGAIN Pick-Up Counter</p>
                   <p className="text-slate-400 mt-0.5">
-                    {settings.store_address || 'Davao City, Philippines'} · Bring your Order Number upon claim.
+                    {/^https?:\/\//i.test(settings.store_address || '')
+                      ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
+                      : settings.store_address || 'Davao City, Philippines'}{' '}
+                    · Bring your Order Number upon claim.
                   </p>
                 </div>
               </div>
@@ -597,8 +635,6 @@ export function CheckoutPage() {
                   lat={customerLat}
                   lng={customerLng}
                   onPickLocation={handlePickMapLocation}
-                  locating={locatingGps}
-                  onUseCurrentLocation={handleUseCurrentLocation}
                   matchedLabel={gpsMatchedLabel}
                 />
 
@@ -825,7 +861,9 @@ export function CheckoutPage() {
                   <p className="text-slate-400 mt-0.5">
                     Please prepare <strong className="text-white">{formatPHP(totalCentavos)}</strong> in cash to pay at{' '}
                     {fulfillmentMethod === 'pickup'
-                      ? settings.store_address || 'our Davao Store Pick-Up Counter'
+                      ? /^https?:\/\//i.test(settings.store_address || '')
+                        ? 'CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION'
+                        : settings.store_address || 'our Davao Store Pick-Up Counter'
                       : 'order handover'}
                     .
                   </p>

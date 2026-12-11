@@ -431,40 +431,6 @@ export function CustomerAccountPage() {
             </div>
           )}
         </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-[#0E131D] border border-emerald-500/20 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold text-white">Staff Operations Portal</p>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Direct access to Inventory, Sales & Orders, and PayMongo Payment verification.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => navigate('/staff/login')}
-              className="px-4 py-2 rounded-lg border border-emerald-500/50 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
-            >
-              Staff Login
-            </button>
-          </div>
-
-          <div className="bg-[#0E131D] border border-white/10 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold text-white">Store Owner Admin Portal</p>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Restricted to the store administrator for inventory, PayMongo payments, and order management.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => navigate('/admin/login')}
-              className="px-4 py-2 rounded-lg border border-[#0088FF]/50 text-[#59B2FF] text-xs font-semibold hover:bg-[#0088FF]/10 whitespace-nowrap shrink-0"
-            >
-              Admin Login
-            </button>
-          </div>
-        </div>
       </div>
     );
   }

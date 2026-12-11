@@ -1,9 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
   ShoppingCart,
   Heart,
-  User,
   Menu,
   X,
   Trash2,
@@ -13,7 +12,6 @@ import {
   ArrowRight,
   Eye,
   ShieldCheck,
-  UserCheck,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
@@ -26,7 +24,6 @@ export function StoreHeader() {
   const {
     route,
     navigate,
-    user,
     cart,
     setCartOpen,
     wishlistIds,
@@ -39,11 +36,6 @@ export function StoreHeader() {
   const [searchQuery, setSearchQuery] = useState('');
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
-
-  const isAdminUser = Boolean(user && (user.role === 'Super Admin' || user.role === 'Admin'));
-  const isStaffUser = Boolean(
-    user && ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'].includes(user.role)
-  );
 
   const navItems = [
     { label: 'Home', path: '/' },
@@ -138,32 +130,6 @@ export function StoreHeader() {
             )}
           </button>
 
-          <button
-            onClick={() => navigate(isStaffUser ? '/staff' : '/staff/login')}
-            title={isStaffUser ? 'Open Staff Portal' : 'Staff Account Sign In'}
-            className={`hidden sm:inline-flex relative items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              isStaffUser
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25'
-                : 'text-slate-200 hover:text-emerald-300 hover:bg-white/5'
-            }`}
-          >
-            <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Staff</span>
-          </button>
-
-          <button
-            onClick={() => navigate(isAdminUser ? '/admin' : '/admin/login')}
-            title={isAdminUser ? 'Open Admin Console' : 'Admin Account Sign In'}
-            className={`hidden sm:inline-flex relative items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              isAdminUser
-                ? 'bg-[#0088FF]/15 text-[#59B2FF] border border-[#0088FF]/35 hover:bg-[#0088FF]/25'
-                : 'text-slate-200 hover:text-white hover:bg-white/5'
-            }`}
-          >
-            <User className="w-3.5 h-3.5 text-[#0088FF]" />
-            <span>Admin</span>
-          </button>
-
           <div className="hidden sm:flex items-center gap-2 shrink-0">
             <PushNotificationControl audience="customer" />
             <PWAInstallButton compact />
@@ -228,30 +194,6 @@ export function StoreHeader() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => navigate(isStaffUser ? '/staff' : '/staff/login')}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium ${
-              isStaffUser
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                : 'bg-white/5 text-emerald-300'
-            }`}
-          >
-            <UserCheck className="w-3 h-3" />
-            <span>Staff</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate(isAdminUser ? '/admin' : '/admin/login')}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium ${
-              isAdminUser
-                ? 'bg-[#0088FF]/15 text-[#59B2FF] border border-[#0088FF]/30'
-                : 'bg-white/5 text-[#59B2FF]'
-            }`}
-          >
-            <User className="w-3 h-3" />
-            <span>Admin</span>
-          </button>
           <PushNotificationControl audience="customer" />
           <PWAInstallButton compact />
         </div>
@@ -286,8 +228,6 @@ export function StoreHeader() {
             ...navItems,
             { label: `Wishlist (${wishlistIds.length})`, path: '/account?tab=wishlist' },
             { label: 'Support', path: '/support' },
-            { label: isStaffUser ? 'Staff Portal' : 'Staff Login', path: isStaffUser ? '/staff' : '/staff/login' },
-            { label: isAdminUser ? 'Admin Console' : 'Admin Login', path: isAdminUser ? '/admin' : '/admin/login' },
           ].map((item) => (
             <button
               key={item.path}
@@ -972,7 +912,50 @@ export function QuickViewModal() {
 }
 
 export function StoreFooter() {
-  const { navigate, settings } = useApp();
+  const { navigate, settings, user } = useApp();
+  const [portalAccessOpen, setPortalAccessOpen] = useState(false);
+  const tapCountRef = useRef(0);
+  const tapResetTimerRef = useRef<number | null>(null);
+
+  const isAdminUser = Boolean(user && (user.role === 'Super Admin' || user.role === 'Admin'));
+  const isStaffUser = Boolean(
+    user && ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'].includes(user.role)
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      if (e.altKey && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        navigate(isAdminUser ? '/admin' : '/admin/login');
+      } else if (e.altKey && e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        navigate(isStaffUser ? '/staff' : '/staff/login');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
+    };
+  }, [isAdminUser, isStaffUser, navigate]);
+
+  const handleHiddenPortalTap = () => {
+    tapCountRef.current += 1;
+    if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
+    if (tapCountRef.current >= 5) {
+      tapCountRef.current = 0;
+      setPortalAccessOpen(true);
+      return;
+    }
+    tapResetTimerRef.current = window.setTimeout(() => {
+      tapCountRef.current = 0;
+    }, 2800);
+  };
 
   return (
     <footer className="border-t border-white/10 bg-[#07090D] mt-20">
@@ -1051,12 +1034,63 @@ export function StoreFooter() {
 
       <div className="border-t border-white/8">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
-          <span>
+          <span onClick={handleHiddenPortalTap} className="select-none cursor-default">
             © {new Date().getFullYear()} DAVAO TECH BARGAIN. Data Privacy Act
             of 2012 (RA 10173) Compliant.
           </span>
         </div>
       </div>
+
+      {portalAccessOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+          <div
+            className="fixed inset-0"
+            onClick={() => setPortalAccessOpen(false)}
+          />
+          <div className="relative z-10 w-full max-w-sm bg-[#10141D] border border-white/15 rounded-xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-base font-semibold text-white">
+                Operations Portal Access
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPortalAccessOpen(false)}
+                aria-label="Close portal access"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Select the private portal to sign in.
+            </p>
+            <div className="grid grid-cols-1 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPortalAccessOpen(false);
+                  navigate(isAdminUser ? '/admin' : '/admin/login');
+                }}
+                className="w-full px-4 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] text-left flex items-center justify-between"
+              >
+                <span>{isAdminUser ? 'Open Admin Console' : 'Admin Login'}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPortalAccessOpen(false);
+                  navigate(isStaffUser ? '/staff' : '/staff/login');
+                }}
+                className="w-full px-4 py-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 text-left flex items-center justify-between"
+              >
+                <span>{isStaffUser ? 'Open Staff Portal' : 'Staff Login'}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </footer>
   );
 }

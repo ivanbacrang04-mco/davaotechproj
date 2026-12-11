@@ -521,6 +521,151 @@ function inferZoneFromCoords(lat: number, lng: number): Exclude<ShippingZoneId, 
   return 'ncr_luzon';
 }
 
+const PH_DEFAULT_POSTAL_BY_CITY: Record<string, string> = {
+  'davao city': '8000',
+  davao: '8000',
+  panabo: '8105',
+  tagum: '8100',
+  samal: '8119',
+  digos: '8002',
+  mati: '8200',
+  'general santos': '9500',
+  koronadal: '9506',
+  kidapawan: '9400',
+  'cotabato city': '9600',
+  'cagayan de oro': '9000',
+  iligan: '9200',
+  butuan: '8600',
+  surigao: '8400',
+  zamboanga: '7000',
+  'cebu city': '6000',
+  cebu: '6000',
+  mandaue: '6014',
+  'lapu lapu': '6015',
+  iloilo: '5000',
+  bacolod: '6100',
+  tacloban: '6500',
+  manila: '1000',
+  'quezon city': '1100',
+  makati: '1200',
+  taguig: '1630',
+  pasig: '1600',
+  baguio: '2600',
+};
+
+const PH_DEFAULT_PROVINCE_BY_CITY: Record<string, string> = {
+  'davao city': 'Davao del Sur',
+  davao: 'Davao del Sur',
+  panabo: 'Davao del Norte',
+  tagum: 'Davao del Norte',
+  samal: 'Davao del Norte',
+  digos: 'Davao del Sur',
+  mati: 'Davao Oriental',
+  'general santos': 'South Cotabato',
+  koronadal: 'South Cotabato',
+  kidapawan: 'Cotabato',
+  'cotabato city': 'Maguindanao del Norte',
+  'cagayan de oro': 'Misamis Oriental',
+  iligan: 'Lanao del Norte',
+  butuan: 'Agusan del Norte',
+  surigao: 'Surigao del Norte',
+  zamboanga: 'Zamboanga del Sur',
+  'cebu city': 'Cebu',
+  cebu: 'Cebu',
+  mandaue: 'Cebu',
+  iloilo: 'Iloilo',
+  bacolod: 'Negros Occidental',
+  tacloban: 'Leyte',
+  manila: 'Metro Manila',
+  'quezon city': 'Metro Manila',
+  makati: 'Metro Manila',
+  taguig: 'Metro Manila',
+  pasig: 'Metro Manila',
+  baguio: 'Benguet',
+};
+
+export function inferPhilippinePostalCode(city: string, province: string): string {
+  const cityNorm = normalizeLoc(city);
+  const provNorm = normalizeLoc(province);
+  if (cityNorm && PH_DEFAULT_POSTAL_BY_CITY[cityNorm]) {
+    return PH_DEFAULT_POSTAL_BY_CITY[cityNorm];
+  }
+  for (const [k, code] of Object.entries(PH_DEFAULT_POSTAL_BY_CITY)) {
+    if (cityNorm.includes(k)) return code;
+  }
+  if (provNorm.includes('davao del sur')) return '8000';
+  if (provNorm.includes('davao del norte')) return '8100';
+  if (provNorm.includes('davao de oro') || provNorm.includes('compostela')) return '8800';
+  if (provNorm.includes('davao oriental')) return '8200';
+  if (provNorm.includes('davao occidental')) return '8012';
+  if (provNorm.includes('metro manila') || provNorm === 'ncr') return '1000';
+  if (provNorm.includes('cebu')) return '6000';
+  return '8000';
+}
+
+export function inferApproximateAddressFromCoords(
+  lat: number,
+  lng: number
+): {
+  formattedAddress: string;
+  streetAddress: string;
+  city: string;
+  province: string;
+  postalCode: string;
+} {
+  // Check Davao City barangays/districts first if within 35 km of Davao Hub
+  const distToHub = haversineKm(STORE_ORIGIN.lat, STORE_ORIGIN.lng, lat, lng);
+  if (distToHub <= 35) {
+    let bestDistrict = DAVAO_DISTRICTS.poblacion;
+    let bestKm = Number.POSITIVE_INFINITY;
+    for (const pt of Object.values(DAVAO_DISTRICTS)) {
+      const d = haversineKm(lat, lng, pt.lat, pt.lng);
+      if (d < bestKm) {
+        bestKm = d;
+        bestDistrict = pt;
+      }
+    }
+    const districtName = bestDistrict.label.replace(/,\s*Davao City$/i, '').trim();
+    const streetAddress = `Brgy. ${districtName} Area (GPS ${lat.toFixed(5)}, ${lng.toFixed(5)})`;
+    return {
+      formattedAddress: `${districtName}, Davao City, Davao del Sur 8000`,
+      streetAddress,
+      city: 'Davao City',
+      province: 'Davao del Sur',
+      postalCode: '8000',
+    };
+  }
+
+  let bestCityKey = 'davao city';
+  let bestCityPoint = PH_CITIES['davao city'];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const [key, pt] of Object.entries(PH_CITIES)) {
+    const d = haversineKm(lat, lng, pt.lat, pt.lng);
+    if (d < bestDist) {
+      bestDist = d;
+      bestCityKey = key;
+      bestCityPoint = pt;
+    }
+  }
+
+  const labelParts = bestCityPoint.label.split(',').map((s) => s.trim()).filter(Boolean);
+  const city = labelParts[0] || 'Davao City';
+  const province =
+    labelParts[1] ||
+    PH_DEFAULT_PROVINCE_BY_CITY[bestCityKey] ||
+    (bestCityPoint.zone === 'ncr_luzon' ? 'Metro Manila' : 'Davao del Sur');
+  const postalCode = inferPhilippinePostalCode(city, province);
+  const streetAddress = `Near ${city} (GPS ${lat.toFixed(5)}, ${lng.toFixed(5)})`;
+
+  return {
+    formattedAddress: `${city}, ${province} ${postalCode}`,
+    streetAddress,
+    city,
+    province,
+    postalCode,
+  };
+}
+
 export function calculateShippingQuote(params: {
   fulfillmentMethod: 'pickup' | 'delivery';
   subtotalCentavos: number;

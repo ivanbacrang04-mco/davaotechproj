@@ -12,7 +12,6 @@ import {
   Clock,
   Crosshair,
   ExternalLink,
-  LocateFixed,
   MapPin,
   Navigation,
   Phone,
@@ -272,15 +271,11 @@ export function CheckoutLocationPickerMap({
   lat,
   lng,
   onPickLocation,
-  locating,
-  onUseCurrentLocation,
   matchedLabel,
 }: {
   lat: number | null;
   lng: number | null;
   onPickLocation: (coords: { lat: number; lng: number }, shouldReverseGeocode?: boolean) => void;
-  locating: boolean;
-  onUseCurrentLocation: () => void;
   matchedLabel?: string;
 }) {
   const [panKey, setPanKey] = useState(0);
@@ -311,25 +306,16 @@ export function CheckoutLocationPickerMap({
           <p className="text-[11px] text-slate-400 truncate">
             {hasPinnedCustomer
               ? `Pinned: ${(lat as number).toFixed(5)}, ${(lng as number).toFixed(5)}${matchedLabel ? ` · ${matchedLabel}` : ''}`
-              : 'Tap "Use Current Location" or tap anywhere on the map to pin your drop-off.'}
+              : 'Tap anywhere on the map or drag the pin to adjust your drop-off.'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onUseCurrentLocation}
-          disabled={locating}
-          className="px-3 py-2 rounded-lg bg-[#00B14F] text-white text-xs font-semibold hover:bg-[#009A44] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 shrink-0"
-        >
-          <LocateFixed className={`w-3 h-3 ${locating ? 'animate-spin' : ''}`} />
-          {locating ? 'Locating GPS...' : 'Use Current Location'}
-        </button>
       </div>
 
       {!GOOGLE_MAPS_API_KEY ? (
         <div className="p-4">
           <MapsKeyMissingFallback
             title="Google Maps Preview Unavailable"
-            subtitle="You can still use GPS or enter your address above."
+            subtitle="You can still use Use Current Location above or enter your address manually."
           />
         </div>
       ) : (

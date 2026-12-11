@@ -27,6 +27,8 @@ import {
 } from './push.ts';
 import {
   calculateShippingQuote,
+  inferApproximateAddressFromCoords,
+  inferPhilippinePostalCode,
   resolveFallbackLocationPoint,
   STORE_ORIGIN,
 } from '../shared/shipping.ts';
@@ -58,36 +60,151 @@ interface GoogleAddressComponent {
   types: string[];
 }
 
-function parseGeocodeResult(result: {
+interface GoogleGeocodeEntry {
   formatted_address?: string;
+  types?: string[];
   geometry?: { location?: { lat?: number; lng?: number } };
   address_components?: GoogleAddressComponent[];
-}) {
-  const comps = result.address_components || [];
-  const pick = (...types: string[]) =>
-    comps.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
+}
+
+function isPlusCodeText(val: string): boolean {
+  return /^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,}/i.test(val.trim());
+}
+
+function normalizePhProvince(city: string, rawProvince: string): string {
+  const c = city.toLowerCase();
+  const p = rawProvince.trim();
+  if (c.includes('davao city') && (!p || p.toLowerCase() === 'davao region' || p.toLowerCase() === 'region xi')) {
+    return 'Davao del Sur';
+  }
+  if (p.toLowerCase() === 'national capital region' || p.toLowerCase() === 'ncr') {
+    return 'Metro Manila';
+  }
+  return p;
+}
+
+function parseGeocodeResult(result: GoogleGeocodeEntry) {
+  return parseGoogleGeocodeResults([result]);
+}
+
+function parseGoogleGeocodeResults(results: GoogleGeocodeEntry[]) {
+  const allComps = results.flatMap((r) => r.address_components || []);
+  const pick = (...types: string[]) => {
+    for (const r of results) {
+      const found = (r.address_components || []).find(
+        (c) => types.some((t) => c.types.includes(t)) && !c.types.includes('plus_code')
+      );
+      if (found?.long_name && !isPlusCodeText(found.long_name)) return found.long_name;
+    }
+    const fallback = allComps.find(
+      (c) => types.some((t) => c.types.includes(t)) && !c.types.includes('plus_code')
+    );
+    return fallback?.long_name && !isPlusCodeText(fallback.long_name) ? fallback.long_name : '';
+  };
 
   const streetNumber = pick('street_number');
   const route = pick('route');
-  const sublocality = pick('sublocality_level_1', 'sublocality', 'neighborhood');
-  const city = pick('locality') || pick('administrative_area_level_2');
-  const province = pick('administrative_area_level_1') || pick('administrative_area_level_2');
+  const premise = pick('premise', 'subpremise', 'establishment', 'point_of_interest');
+  const sublocality = pick(
+    'sublocality_level_2',
+    'sublocality_level_1',
+    'sublocality',
+    'neighborhood'
+  );
+  const city =
+    pick('locality') ||
+    pick('administrative_area_level_3') ||
+    pick('administrative_area_level_2');
+  const rawProvince =
+    pick('administrative_area_level_2') || pick('administrative_area_level_1');
   const postalCode = pick('postal_code');
 
-  const streetParts = [[streetNumber, route].filter(Boolean).join(' '), sublocality].filter(Boolean);
-  const formatted = result.formatted_address || '';
+  const streetLine = [streetNumber, route].filter(Boolean).join(' ');
+  const streetParts = Array.from(
+    new Set([streetLine || premise, sublocality].filter(Boolean))
+  );
+  const nonPlusFormatted =
+    results.find((r) => r.formatted_address && !isPlusCodeText(r.formatted_address))
+      ?.formatted_address ||
+    results[0]?.formatted_address ||
+    '';
+  const cleanedFormatted = nonPlusFormatted
+    .replace(/^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,}\s*,?\s*/i, '')
+    .trim();
   const streetAddress =
     streetParts.join(', ') ||
-    formatted.split(',').slice(0, 2).join(',').trim();
+    cleanedFormatted.split(',').slice(0, 2).join(',').trim();
+
+  const resolvedCity = city || (cleanedFormatted.includes('Davao') ? 'Davao City' : '');
+  const resolvedProvince = normalizePhProvince(
+    resolvedCity,
+    rawProvince || (cleanedFormatted.includes('Davao') ? 'Davao del Sur' : '')
+  );
 
   return {
-    formattedAddress: formatted,
+    formattedAddress: cleanedFormatted || nonPlusFormatted,
     streetAddress,
-    city: city || (formatted.includes('Davao') ? 'Davao City' : ''),
-    province: province || (formatted.includes('Davao') ? 'Davao del Sur' : ''),
-    postalCode: postalCode || '',
-    lat: Number(result.geometry?.location?.lat),
-    lng: Number(result.geometry?.location?.lng),
+    city: resolvedCity,
+    province: resolvedProvince,
+    postalCode: postalCode || (resolvedCity ? inferPhilippinePostalCode(resolvedCity, resolvedProvince) : ''),
+    lat: Number(results[0]?.geometry?.location?.lat),
+    lng: Number(results[0]?.geometry?.location?.lng),
+  };
+}
+
+async function reverseGeocodeViaNominatim(lat: number, lng: number) {
+  const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&addressdetails=1&zoom=18&accept-language=en`;
+  const resp = await fetch(url, {
+    headers: {
+      'User-Agent': 'DavaoTechBargainStore/1.0 (https://circuit-enthusiast.local)',
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!resp.ok) return null;
+  const data = (await resp.json()) as {
+    display_name?: string;
+    address?: Record<string, string | undefined>;
+  };
+  const addr = data.address || {};
+  const houseNumber = addr.house_number || '';
+  const road = addr.road || addr.pedestrian || addr.footway || addr.residential || '';
+  const area =
+    addr.neighbourhood ||
+    addr.quarter ||
+    addr.suburb ||
+    addr.village ||
+    addr.hamlet ||
+    addr.city_district ||
+    '';
+  const poi = addr.building || addr.amenity || addr.shop || '';
+  const line = [houseNumber, road].filter(Boolean).join(' ');
+  const streetParts = Array.from(new Set([line || poi, area].filter(Boolean)));
+  const city =
+    addr.city ||
+    addr.town ||
+    addr.municipality ||
+    addr.county ||
+    (addr.state_district?.includes('Davao') ? 'Davao City' : '') ||
+    '';
+  const rawProvince =
+    addr.province ||
+    (city.toLowerCase().includes('davao') ? 'Davao del Sur' : '') ||
+    addr.state ||
+    addr.region ||
+    '';
+  const province = normalizePhProvince(city, rawProvince);
+  const postalCode = addr.postcode || '';
+  const streetAddress =
+    streetParts.join(', ') ||
+    (data.display_name ? data.display_name.split(',').slice(0, 2).join(',').trim() : '');
+
+  return {
+    formattedAddress: data.display_name || [streetAddress, city, province].filter(Boolean).join(', '),
+    streetAddress,
+    city,
+    province,
+    postalCode,
   };
 }
 
@@ -446,66 +563,88 @@ storeRouter.post('/coupons/validate', (req, res) => {
   });
 });
 
-// Google Geocoding REST API server proxies (keeps REST calls off browser CORS & shields API key usage)
+// Reverse Geocoding Proxy (Google Geocoding REST API -> Nominatim fallback -> PH coordinate fallback)
 storeRouter.post('/maps/reverse-geocode', async (req, res) => {
   const coords = parseOptionalCoord(req.body?.lat, req.body?.lng);
   if (!coords) {
     return res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
   }
   const apiKey = getMapsRestApiKey();
-  if (!apiKey) {
-    return res.status(503).json({ error: 'Google Maps API key is not configured on the server.' });
+
+  let formattedAddress = '';
+  let streetAddress = '';
+  let city = '';
+  let province = '';
+  let postalCode = '';
+
+  if (apiKey) {
+    try {
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const data = (await response.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: GoogleGeocodeEntry[];
+      };
+
+      if (
+        response.status === 429 ||
+        data.status === 'OVER_QUERY_LIMIT' ||
+        data.status === 'OVER_DAILY_LIMIT'
+      ) {
+        return res.status(429).json({
+          error: data.error_message || 'Google Maps Geocoding quota exceeded.',
+          quotaExceeded: true,
+        });
+      }
+
+      if (data.status === 'OK' && data.results && data.results.length > 0) {
+        const parsed = parseGoogleGeocodeResults(data.results);
+        formattedAddress = parsed.formattedAddress;
+        streetAddress = parsed.streetAddress;
+        city = parsed.city;
+        province = parsed.province;
+        postalCode = parsed.postalCode;
+      }
+    } catch {
+      // Fall through to Nominatim / local PH coordinate lookup
+    }
   }
 
-  try {
-    const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(url);
-    const data = (await response.json()) as {
-      status?: string;
-      error_message?: string;
-      results?: {
-        formatted_address?: string;
-        geometry?: { location?: { lat?: number; lng?: number } };
-        address_components?: GoogleAddressComponent[];
-      }[];
-    };
-
-    if (
-      response.status === 429 ||
-      data.status === 'OVER_QUERY_LIMIT' ||
-      data.status === 'OVER_DAILY_LIMIT'
-    ) {
-      return res.status(429).json({
-        error: data.error_message || 'Google Maps Geocoding quota exceeded.',
-        quotaExceeded: true,
-      });
+  if (!streetAddress || !city || !province || !postalCode) {
+    try {
+      const nom = await reverseGeocodeViaNominatim(coords.lat, coords.lng);
+      if (nom) {
+        formattedAddress = formattedAddress || nom.formattedAddress;
+        streetAddress = streetAddress || nom.streetAddress;
+        city = city || nom.city;
+        province = province || nom.province;
+        postalCode = postalCode || nom.postalCode;
+      }
+    } catch {
+      // Fall through to local PH coordinate lookup
     }
-
-    if (data.status === 'OK' && data.results && data.results.length > 0) {
-      const parsed = parseGeocodeResult(data.results[0]);
-      return res.json({
-        ...parsed,
-        lat: coords.lat,
-        lng: coords.lng,
-      });
-    }
-
-    // Fallback when address lookup yields ZERO_RESULTS or server REST key is referrer-restricted
-    return res.json({
-      lat: coords.lat,
-      lng: coords.lng,
-      formattedAddress: `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`,
-      streetAddress: '',
-      city: '',
-      province: '',
-      postalCode: '',
-      fallbackNotice: data.error_message || data.status || 'ZERO_RESULTS',
-    });
-  } catch (err: unknown) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to reverse-geocode location.',
-    });
   }
+
+  const approx = inferApproximateAddressFromCoords(coords.lat, coords.lng);
+  const finalCity = city || approx.city;
+  const finalProvince = normalizePhProvince(finalCity, province) || approx.province;
+  const finalPostalCode =
+    postalCode || inferPhilippinePostalCode(finalCity, finalProvince) || approx.postalCode;
+  const finalStreetAddress = streetAddress || approx.streetAddress;
+  const finalFormatted =
+    formattedAddress ||
+    [finalStreetAddress, finalCity, finalProvince, finalPostalCode].filter(Boolean).join(', ');
+
+  return res.json({
+    lat: coords.lat,
+    lng: coords.lng,
+    formattedAddress: finalFormatted,
+    streetAddress: finalStreetAddress,
+    city: finalCity,
+    province: finalProvince,
+    postalCode: finalPostalCode,
+  });
 });
 
 storeRouter.post('/maps/geocode', async (req, res) => {
