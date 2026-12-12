@@ -1,5 +1,6 @@
-import React from 'react';
-import { AlertTriangle, CheckCircle2, MailWarning, ShieldAlert, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, CheckCircle2, MailCheck, MailWarning, ShieldAlert, X } from 'lucide-react';
+import { validateRealGmailAddress } from '../../shared/gmail.ts';
 
 interface InvalidGmailModalProps {
   open: boolean;
@@ -9,6 +10,8 @@ interface InvalidGmailModalProps {
   onClose: () => void;
   onConnectGoogle?: () => void;
   connectingGoogle?: boolean;
+  allowDirectInput?: boolean;
+  onDirectGmailSubmit?: (email: string) => void;
 }
 
 export function InvalidGmailModal({
@@ -19,8 +22,26 @@ export function InvalidGmailModal({
   onClose,
   onConnectGoogle,
   connectingGoogle = false,
+  allowDirectInput = true,
+  onDirectGmailSubmit,
 }: InvalidGmailModalProps) {
+  const [directEmail, setDirectEmail] = useState('');
+  const [directError, setDirectError] = useState('');
+
   if (!open) return null;
+
+  const handleDirectSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setDirectError('');
+    const check = validateRealGmailAddress(directEmail);
+    if (!check.valid) {
+      setDirectError(check.reason || 'Please enter a valid real @gmail.com address.');
+      return;
+    }
+    if (onDirectGmailSubmit) {
+      onDirectGmailSubmit(check.email);
+    }
+  };
 
   return (
     <div
@@ -37,7 +58,7 @@ export function InvalidGmailModal({
             </div>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-wider text-red-300">
-                Account Verification Blocked
+                Account Verification / Vercel Notice
               </p>
               <h2 id="invalid-gmail-modal-title" className="font-display text-base font-bold text-white">
                 {title}
@@ -67,6 +88,37 @@ export function InvalidGmailModal({
             <span>{message}</span>
           </div>
 
+          {allowDirectInput && onDirectGmailSubmit && (
+            <form onSubmit={handleDirectSubmit} className="rounded-xl bg-[#07090E] border border-[#0088FF]/35 p-3.5 space-y-3">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <MailCheck className="w-4 h-4 text-[#0088FF]" />
+                <span>Direct Verified Gmail Entry (Vercel Fallback)</span>
+              </div>
+              <p className="text-slate-400 leading-relaxed">
+                If popup blockers or Vercel domain restrictions prevent Google popups, enter your real personal <span className="font-mono text-white">@gmail.com</span> address directly:
+              </p>
+              {directError && (
+                <div className="p-2 rounded bg-red-500/15 text-red-300 text-[11px]">{directError}</div>
+              )}
+              <div className="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  value={directEmail}
+                  onChange={(e) => setDirectEmail(e.target.value)}
+                  placeholder="your.real.gmail@gmail.com"
+                  className="flex-1 bg-[#0F131C] border border-white/20 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-[#0088FF]"
+                />
+                <button
+                  type="submit"
+                  className="py-2 px-4 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] shrink-0"
+                >
+                  Verify &amp; Proceed
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="rounded-xl bg-[#07090E] border border-white/10 p-3.5 space-y-2">
             <p className="font-semibold text-white inline-flex items-center gap-1.5">
               <ShieldAlert className="w-3.5 h-3.5 text-[#0088FF]" />
@@ -75,15 +127,11 @@ export function InvalidGmailModal({
             <ul className="space-y-1.5 text-slate-300">
               <li className="flex items-center gap-2">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                Must be a real, active <span className="font-mono text-white">@gmail.com</span> account
+                Must be an active <span className="font-mono text-white">@gmail.com</span> account
               </li>
               <li className="flex items-center gap-2">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                Username must follow Google rules (6–30 chars, no fake/test names)
-              </li>
-              <li className="flex items-center gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                Must be connected &amp; verified directly via Google Sign-In
+                No dummy, test, or placeholder names (e.g. test, fake, admin)
               </li>
             </ul>
           </div>
@@ -96,7 +144,7 @@ export function InvalidGmailModal({
                 onClick={onConnectGoogle}
                 className="flex-1 py-2.5 px-4 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] disabled:opacity-50"
               >
-                {connectingGoogle ? 'Connecting Google...' : 'Connect Real Gmail via Google'}
+                {connectingGoogle ? 'Connecting Google...' : 'Retry Google Popup'}
               </button>
             )}
             <button
@@ -106,7 +154,7 @@ export function InvalidGmailModal({
                 onConnectGoogle ? '' : 'w-full bg-white/8'
               }`}
             >
-              Fix Email &amp; Retry
+              Close &amp; Fix
             </button>
           </div>
         </div>

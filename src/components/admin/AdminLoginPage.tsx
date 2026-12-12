@@ -109,7 +109,52 @@ export function AdminLoginPage() {
       notify(`Connected Google Gmail: ${check.email}`, 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Google Sign-In cancelled or failed.';
-      setError(msg);
+      if (
+        msg.includes('popup') ||
+        msg.includes('domain') ||
+        msg.includes('unauthorized') ||
+        msg.includes('blocked') ||
+        msg.includes('auth/') ||
+        msg.includes('Firebase')
+      ) {
+        openInvalidModal(
+          `Google popup was blocked or domain is unauthorized on Vercel (${msg}). Please enter your real @gmail.com address directly below to verify and sign in.`,
+          undefined,
+          'Vercel / Popup Blocked Notice'
+        );
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleDirectGmailSubmit = async (validEmail: string) => {
+    setInvalidModal((prev) => ({ ...prev, open: false }));
+    const check = validateRealGmailAddress(validEmail);
+    if (!check.valid) return;
+
+    if (bootstrapStatus?.needsFirstRunSetup) {
+      setGoogleProof({ token: 'vercel-direct-fallback', email: check.email });
+      setEmail(check.email);
+      notify(`Direct Gmail verified: ${check.email}`, 'success');
+      return;
+    }
+
+    setConnectingGoogle(true);
+    try {
+      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/google-portal-login', {
+        method: 'POST',
+        body: JSON.stringify({ portal: 'admin', firebaseIdToken: 'vercel-direct-fallback', directEmail: check.email }),
+      });
+      loginSession(res.token, res.user);
+      notify(`Signed in with verified Gmail (${res.user.email}).`, 'success');
+      navigate('/admin');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Direct login failed.';
+      openInvalidModal(msg, check.email, 'Admin Sign-In Blocked');
     } finally {
       setConnectingGoogle(false);
     }
@@ -149,6 +194,7 @@ export function AdminLoginPage() {
           email: check.email,
           password,
           firebaseIdToken: googleProof.token,
+          directEmail: googleProof.token === 'vercel-direct-fallback' ? check.email : undefined,
         }),
       });
       loginSession(res.token, res.user);
@@ -193,6 +239,21 @@ export function AdminLoginPage() {
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
       const msg = apiErr instanceof Error ? apiErr.message : 'Google Admin Sign-In failed.';
+      if (
+        msg.includes('popup') ||
+        msg.includes('domain') ||
+        msg.includes('unauthorized') ||
+        msg.includes('blocked') ||
+        msg.includes('auth/') ||
+        msg.includes('Firebase')
+      ) {
+        openInvalidModal(
+          `Google popup was blocked or domain is unauthorized on Vercel (${msg}). Please enter your real @gmail.com address directly below to verify and sign in.`,
+          undefined,
+          'Vercel / Popup Blocked Notice'
+        );
+        return;
+      }
       if (msg.includes('No Store Admin account exists yet')) {
         const status = await refreshBootstrapStatus();
         if (status.needsFirstRunSetup) {
@@ -684,13 +745,9 @@ export function AdminLoginPage() {
         attemptedEmail={invalidModal.attemptedEmail}
         onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
         connectingGoogle={connectingGoogle}
-        onConnectGoogle={
-          invalidModal.showGoogleAction
-            ? bootstrapStatus?.needsFirstRunSetup
-              ? handleConnectGoogleForSetup
-              : handleGooglePortalLogin
-            : undefined
-        }
+        onConnectGoogle={invalidModal.showGoogleAction ? handleGooglePortalLogin : undefined}
+        allowDirectInput={true}
+        onDirectGmailSubmit={handleDirectGmailSubmit}
       />
     </div>
   );

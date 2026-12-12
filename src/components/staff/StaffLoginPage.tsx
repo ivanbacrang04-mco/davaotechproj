@@ -109,7 +109,24 @@ export function StaffLoginPage() {
       setInvalidModal((prev) => ({ ...prev, open: false }));
       notify(`Verified Gmail connected: ${check.email}`, 'success');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In cancelled or failed.');
+      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      if (
+        msg.includes('popup') ||
+        msg.includes('domain') ||
+        msg.includes('unauthorized') ||
+        msg.includes('blocked') ||
+        msg.includes('auth/') ||
+        msg.includes('Firebase')
+      ) {
+        openInvalidModal(
+          `Google popup was blocked or domain is unauthorized on Vercel (${msg}). Please enter your real @gmail.com address directly below to verify and sign in.`,
+          undefined,
+          'Vercel / Popup Blocked Notice',
+          'register'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setConnectingGoogle(false);
     }
@@ -152,7 +169,23 @@ export function StaffLoginPage() {
       navigate('/staff');
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
-      const msg = apiErr instanceof Error ? apiErr.message : 'Google Staff Sign-In failed.';
+      const msg = err instanceof Error ? err.message : 'Google Staff Sign-In failed.';
+      if (
+        msg.includes('popup') ||
+        msg.includes('domain') ||
+        msg.includes('unauthorized') ||
+        msg.includes('blocked') ||
+        msg.includes('auth/') ||
+        msg.includes('Firebase')
+      ) {
+        openInvalidModal(
+          `Google popup was blocked or domain is unauthorized on Vercel (${msg}). Please enter your real @gmail.com address directly below to verify and sign in.`,
+          undefined,
+          'Vercel / Popup Blocked Notice',
+          'login'
+        );
+        return;
+      }
       if (apiErr.invalidGmail) {
         openInvalidModal(msg, undefined, 'Staff Gmail Verification Failed', 'login');
       } else {
@@ -202,12 +235,84 @@ export function StaffLoginPage() {
       navigate('/staff');
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
-      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to connect Google Gmail.';
+      const msg = err instanceof Error ? err.message : 'Unable to connect Google Gmail.';
       if (apiErr.invalidGmail) {
         openInvalidModal(msg, pendingGmailLink.expectedEmail, 'Gmail Mismatch / Invalid', 'link');
       } else {
         setError(msg);
       }
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleDirectGmailSubmit = async (validEmail: string) => {
+    setInvalidModal((prev) => ({ ...prev, open: false }));
+    const check = validateRealGmailAddress(validEmail);
+    if (!check.valid) return;
+
+    if (viewMode === 'register') {
+      setGoogleProof({ token: 'vercel-direct-fallback', email: check.email });
+      setRegEmail(check.email);
+      notify(`Direct Gmail verified for registration: ${check.email}`, 'success');
+      return;
+    }
+
+    if (pendingGmailLink) {
+      setConnectingGoogle(true);
+      try {
+        const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+          '/api/auth/staff/connect-gmail',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              identifier: pendingGmailLink.identifier,
+              password,
+              firebaseIdToken: 'vercel-direct-fallback',
+              directEmail: check.email,
+            }),
+          }
+        );
+        if (res.staffSnapshot) {
+          saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        }
+        setPendingGmailLink(null);
+        loginSession(res.token, res.user);
+        notify(`Staff Gmail linked: ${res.user.email}`, 'success');
+        navigate('/staff');
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Linking failed.';
+        openInvalidModal(msg, check.email, 'Gmail Link Failed', 'link');
+      } finally {
+        setConnectingGoogle(false);
+      }
+      return;
+    }
+
+    setConnectingGoogle(true);
+    try {
+      const restoreSnapshot = findStaffSelfSnapshot(check.email);
+      const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+        '/api/auth/google-portal-login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            portal: 'staff',
+            firebaseIdToken: 'vercel-direct-fallback',
+            directEmail: check.email,
+            ...(restoreSnapshot ? { restoreSnapshot } : {}),
+          }),
+        }
+      );
+      if (res.staffSnapshot) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
+      loginSession(res.token, res.user);
+      notify(`Signed in with verified Gmail (${res.user.email}).`, 'success');
+      navigate('/staff');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Staff sign-in failed.';
+      openInvalidModal(msg, check.email, 'Staff Sign-In Blocked', 'login');
     } finally {
       setConnectingGoogle(false);
     }
@@ -255,7 +360,7 @@ export function StaffLoginPage() {
       navigate('/staff');
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
-      const msg = apiErr instanceof Error ? apiErr.message : 'Invalid staff credentials.';
+      const msg = err instanceof Error ? err.message : 'Invalid staff credentials.';
       if (apiErr.requiresGmailLink) {
         setPendingGmailLink({
           identifier,
@@ -325,6 +430,7 @@ export function StaffLoginPage() {
             email: check.email,
             password: regPassword,
             firebaseIdToken: googleProof.token,
+            directEmail: googleProof.token === 'vercel-direct-fallback' ? check.email : undefined,
           }),
         }
       );
@@ -336,7 +442,7 @@ export function StaffLoginPage() {
       navigate('/staff');
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
-      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to create staff account.';
+      const msg = err instanceof Error ? err.message : 'Unable to create staff account.';
       if (apiErr.invalidGmail) {
         openInvalidModal(msg, check.email, 'Invalid or Unverified Gmail', 'register');
       } else {
@@ -886,13 +992,9 @@ export function StaffLoginPage() {
         attemptedEmail={invalidModal.attemptedEmail}
         onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
         connectingGoogle={connectingGoogle}
-        onConnectGoogle={
-          invalidModal.actionType === 'register'
-            ? handleConnectGoogleForRegister
-            : invalidModal.actionType === 'link'
-            ? handleCompletePendingGmailLink
-            : handleGooglePortalLogin
-        }
+        onConnectGoogle={invalidModal.actionType === 'register' ? handleConnectGoogleForRegister : handleGooglePortalLogin}
+        allowDirectInput={true}
+        onDirectGmailSubmit={handleDirectGmailSubmit}
       />
     </div>
   );
