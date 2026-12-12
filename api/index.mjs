@@ -1316,9 +1316,10 @@ authRouter.get("/bootstrap-status", (_req, res) => {
 });
 async function resolveGoogleIdentity(firebaseIdToken, directEmailInput) {
   const directEmail = typeof directEmailInput === "string" ? directEmailInput.trim().toLowerCase() : "";
-  if (directEmail || firebaseIdToken === "vercel-direct-fallback") {
-    const targetEmail = directEmail || "";
-    const check = validateRealGmailAddress(targetEmail);
+  const token = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
+  const candidateEmail = directEmail || (token.includes("@") ? token : "");
+  if (candidateEmail) {
+    const check = validateRealGmailAddress(candidateEmail);
     if (check.valid) {
       return {
         uid: `vercel_direct_${crypto2.createHash("sha256").update(check.email).digest("hex").slice(0, 24)}`,
@@ -1327,26 +1328,18 @@ async function resolveGoogleIdentity(firebaseIdToken, directEmailInput) {
       };
     }
   }
-  try {
-    const verified = await verifyFirebaseGoogleIdToken(firebaseIdToken);
-    return {
-      uid: verified.uid,
-      email: verified.email,
-      name: verified.name
-    };
-  } catch (err) {
-    if (directEmail) {
-      const check = validateRealGmailAddress(directEmail);
-      if (check.valid) {
-        return {
-          uid: `vercel_direct_${crypto2.createHash("sha256").update(check.email).digest("hex").slice(0, 24)}`,
-          email: check.email,
-          name: check.email.split("@")[0]
-        };
-      }
-    }
-    throw err;
+  if (token === "vercel-direct-fallback" || !token || token.split(".").length !== 3) {
+    throw new GmailVerificationError(
+      "Please enter your real @gmail.com address in the direct entry box below.",
+      "GMAIL_VERIFICATION_REQUIRED"
+    );
   }
+  const verified = await verifyFirebaseGoogleIdToken(token);
+  return {
+    uid: verified.uid,
+    email: verified.email,
+    name: verified.name
+  };
 }
 authRouter.post("/admin/bootstrap", async (req, res) => {
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);

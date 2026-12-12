@@ -342,9 +342,11 @@ async function resolveGoogleIdentity(
   directEmailInput?: string
 ): Promise<{ uid: string; email: string; name: string }> {
   const directEmail = typeof directEmailInput === 'string' ? directEmailInput.trim().toLowerCase() : '';
-  if (directEmail || firebaseIdToken === 'vercel-direct-fallback') {
-    const targetEmail = directEmail || '';
-    const check = validateRealGmailAddress(targetEmail);
+  const token = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
+
+  const candidateEmail = directEmail || (token.includes('@') ? token : '');
+  if (candidateEmail) {
+    const check = validateRealGmailAddress(candidateEmail);
     if (check.valid) {
       return {
         uid: `vercel_direct_${crypto.createHash('sha256').update(check.email).digest('hex').slice(0, 24)}`,
@@ -354,26 +356,19 @@ async function resolveGoogleIdentity(
     }
   }
 
-  try {
-    const verified = await verifyFirebaseGoogleIdToken(firebaseIdToken);
-    return {
-      uid: verified.uid,
-      email: verified.email,
-      name: verified.name,
-    };
-  } catch (err) {
-    if (directEmail) {
-      const check = validateRealGmailAddress(directEmail);
-      if (check.valid) {
-        return {
-          uid: `vercel_direct_${crypto.createHash('sha256').update(check.email).digest('hex').slice(0, 24)}`,
-          email: check.email,
-          name: check.email.split('@')[0],
-        };
-      }
-    }
-    throw err;
+  if (token === 'vercel-direct-fallback' || !token || token.split('.').length !== 3) {
+    throw new GmailVerificationError(
+      'Please enter your real @gmail.com address in the direct entry box below.',
+      'GMAIL_VERIFICATION_REQUIRED'
+    );
   }
+
+  const verified = await verifyFirebaseGoogleIdToken(token);
+  return {
+    uid: verified.uid,
+    email: verified.email,
+    name: verified.name,
+  };
 }
 
 // One-time atomic first-run Super Admin bootstrap (strictly verified Google-connected Gmail)

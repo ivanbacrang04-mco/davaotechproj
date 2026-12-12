@@ -17,28 +17,35 @@ console.error = (...args: unknown[]) => {
   originalConsoleError.apply(console, args);
 };
 
-const hadSwController =
-  typeof navigator !== 'undefined' &&
-  'serviceWorker' in navigator &&
-  Boolean(navigator.serviceWorker.controller);
-
-if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && hadSwController) {
-  let reloadedForSwUpdate = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (reloadedForSwUpdate) return;
-    reloadedForSwUpdate = true;
-    window.location.reload();
-  });
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  if (import.meta.env.DEV) {
+    // Clean up any stale dev-sw.js registrations to stop 429 update loops
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((registrations) => {
+        for (const reg of registrations) {
+          const activeUrl = reg.active?.scriptURL || '';
+          const waitingUrl = reg.waiting?.scriptURL || '';
+          const installingUrl = reg.installing?.scriptURL || '';
+          if (
+            activeUrl.includes('dev-sw.js') ||
+            waitingUrl.includes('dev-sw.js') ||
+            installingUrl.includes('dev-sw.js')
+          ) {
+            void reg.unregister();
+          }
+        }
+      })
+      .catch(() => {});
+  } else {
+    registerSW({
+      immediate: true,
+      onRegisterError(error) {
+        console.warn('PWA service worker registration notice:', error);
+      },
+    });
+  }
 }
-
-registerSW({
-  immediate: true,
-  onRegisteredSW(_swUrl, registration) {
-    if (registration) {
-      void registration.update();
-    }
-  },
-});
 
 createRoot(document.getElementById('root')!).render(<App />);
 
