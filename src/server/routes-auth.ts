@@ -17,6 +17,7 @@ import {
   type TokenPayload,
 } from './security.ts';
 import { validateRealGmailAddress } from '../shared/gmail.ts';
+import { sendPasswordResetEmail } from './email.ts';
 import type { RoleName } from '../shared/types.ts';
 
 export const ALLOWED_STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
