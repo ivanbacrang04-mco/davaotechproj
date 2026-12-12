@@ -683,6 +683,7 @@ export function AdminDashboard() {
                       )}
                     </div>
                   </div>
+                  <PushNotificationControl audience="admin" variant="panel" />
                   {notifications.length === 0 ? (
                     <p className="text-xs text-slate-400 py-3 text-center">No alerts.</p>
                   ) : (
@@ -740,7 +741,6 @@ export function AdminDashboard() {
               <p className="text-[11px] text-[#0088FF]">{user.role}</p>
             </div>
 
-            <PushNotificationControl audience="admin" />
             <PWAInstallButton compact />
           </div>
         </header>

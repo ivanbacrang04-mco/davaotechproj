@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   Bike,
   CheckCircle2,
   ClipboardList,
@@ -20,6 +21,7 @@ import {
   ShoppingBag,
   Square,
   Store,
+  Trash2,
   Truck,
   UserCheck,
   X,
@@ -41,11 +43,46 @@ type StaffTab = 'operations' | 'orders' | 'tracking' | 'inventory' | 'payments' 
 const STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'];
 
 export function StaffDashboard() {
-  const { user, authRestoring, logoutSession, navigate } = useApp();
+  const { user, authRestoring, logoutSession, navigate, notify } = useApp();
   const [activeTab, setActiveTab] = useState<StaffTab>('operations');
   const [focusedTrackingOrderId, setFocusedTrackingOrderId] = useState<number | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
+  const [deletingNotifs, setDeletingNotifs] = useState(false);
+
+  const loadNotifications = () => {
+    if (!user || user.role === 'Customer') return;
+    apiFetch<Record<string, unknown>[]>('/api/notifications?audience=admin')
+      .then((list) => {
+        if (Array.isArray(list)) setNotifications(list);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (!user || user.role === 'Customer') return;
+    loadNotifications();
+  }, [user?.id, user?.role]);
+
+  useLiveSync(['orders', 'products', 'inquiries', 'settings'], loadNotifications);
+
+  const unreadCount = notifications.filter((n) => Number(n.is_read) === 0).length;
+
+  const handleDeleteSingleNotif = async (id: number) => {
+    if (deletingNotifs) return;
+    setDeletingNotifs(true);
+    try {
+      await apiFetch(`/api/notifications/${id}?audience=admin`, { method: 'DELETE' });
+      setNotifications((prev) => prev.filter((n) => Number(n.id) !== id));
+      notify('Notification deleted.', 'info');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to delete notification.', 'error');
+    } finally {
+      setDeletingNotifs(false);
+    }
+  };
 
   if (authRestoring) {
     return (
@@ -236,7 +273,88 @@ export function StaffDashboard() {
               />
             </div>
 
-            <PushNotificationControl audience="staff" />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Staff notifications"
+                className="p-2 rounded-lg text-slate-300 hover:bg-white/5 relative"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 text-[10px] font-mono text-emerald-400">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="fixed left-4 right-4 top-16 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-[#0F131C] border border-white/15 rounded-xl shadow-2xl p-3.5 sm:p-4 z-50 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+                    <span className="text-xs font-semibold text-white">
+                      Staff Notifications
+                      {notifications.length > 0 && (
+                        <span className="text-slate-400 font-normal ml-1">
+                          ({notifications.length})
+                        </span>
+                      )}
+                    </span>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch('/api/notifications/read-all', {
+                            method: 'POST',
+                            body: JSON.stringify({ audience: 'admin' }),
+                          });
+                          loadNotifications();
+                        }}
+                        className="text-[11px] text-[#0088FF] hover:underline"
+                      >
+                        Mark read
+                      </button>
+                    )}
+                  </div>
+                  <PushNotificationControl audience="staff" variant="panel" />
+                  {notifications.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-3 text-center">No notifications.</p>
+                  ) : (
+                    <div className="max-h-72 overflow-y-auto space-y-1.5 pr-0.5">
+                      {notifications.map((n) => {
+                        const nid = Number(n.id);
+                        const isUnread = Number(n.is_read) === 0;
+                        return (
+                          <div
+                            key={String(n.id)}
+                            className="flex items-start gap-2 p-2 rounded-lg border bg-[#07090E]/60 border-white/8 text-xs"
+                          >
+                            <div className="flex-1 min-w-0">
+                              <p className="font-medium text-white flex items-center gap-1.5">
+                                {isUnread && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                                )}
+                                <span className="truncate">{String(n.title)}</span>
+                              </p>
+                              <p className="text-slate-400 mt-0.5 break-words">{String(n.message)}</p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={deletingNotifs}
+                              onClick={() => handleDeleteSingleNotif(nid)}
+                              title="Delete notification"
+                              aria-label={`Delete ${String(n.title)}`}
+                              className="p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-500/10 shrink-0 disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <PWAInstallButton compact />
           </div>
         </header>

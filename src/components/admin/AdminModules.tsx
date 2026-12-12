@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
-  BellRing,
   CheckCircle2,
   Download,
   Edit3,
@@ -12,7 +11,6 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldCheck,
   Smartphone,
   Trash2,
@@ -2076,14 +2074,6 @@ export function AdminSettingsModule() {
   const [showAdminDeletePw, setShowAdminDeletePw] = useState(false);
   const [adminDeleteConfirmText, setAdminDeleteConfirmText] = useState('');
   const [deletingAdminAccount, setDeletingAdminAccount] = useState(false);
-  const [pushStats, setPushStats] = useState({ customer: 0, admin: 0, staff: 0, total: 0 });
-  const [broadcast, setBroadcast] = useState({
-    target: 'customer',
-    title: '',
-    message: '',
-    url: '/shop',
-  });
-  const [broadcasting, setBroadcasting] = useState(false);
   const [syncingCloud, setSyncingCloud] = useState(false);
 
   const load = () => {
@@ -2092,7 +2082,6 @@ export function AdminSettingsModule() {
       auditLogs: Record<string, unknown>[];
       inquiries: Record<string, unknown>[];
       staffMembers?: Record<string, unknown>[];
-      pushStats?: { customer: number; admin: number; staff: number; total: number };
     }>('/api/admin/settings')
       .then((res) => {
         const localVault = getAdminSettingsVault()?.settings;
@@ -2155,7 +2144,6 @@ export function AdminSettingsModule() {
             void syncStaffAccountsToCloud(upserted).catch(() => {});
           }
         }
-        if (res.pushStats) setPushStats(res.pushStats);
       })
       .catch(() => {});
   };
@@ -2273,28 +2261,6 @@ export function AdminSettingsModule() {
       notify(err instanceof Error ? err.message : 'Unable to delete Admin account.', 'error');
     } finally {
       setDeletingAdminAccount(false);
-    }
-  };
-
-  const handleBroadcast = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBroadcasting(true);
-    try {
-      const res = await apiFetch<{ message: string; pushStats?: typeof pushStats }>(
-        '/api/admin/push/broadcast',
-        {
-          method: 'POST',
-          body: JSON.stringify(broadcast),
-        }
-      );
-      if (res.pushStats) setPushStats(res.pushStats);
-      setBroadcast({ target: broadcast.target, title: '', message: '', url: '/shop' });
-      notify(res.message, 'success');
-      load();
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Unable to send push broadcast.', 'error');
-    } finally {
-      setBroadcasting(false);
     }
   };
 
@@ -2679,82 +2645,6 @@ export function AdminSettingsModule() {
             </span>
           )}
         </div>
-      </form>
-
-      {/* Web Push Broadcast & Subscriber Stats */}
-      <form onSubmit={handleBroadcast} className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <BellRing className="w-3.5 h-3.5 text-[#0088FF]" />
-            <h3 className="text-sm font-semibold text-white">Send Push Notification</h3>
-          </div>
-          <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-400">
-            <span>Customers: {pushStats.customer}</span>
-            <span>Staff: {pushStats.staff}</span>
-            <span>Admin: {pushStats.admin}</span>
-            <span className="text-[#0088FF]">Total Subscribed: {pushStats.total}</span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-          <div>
-            <label className="block text-slate-400 mb-1">Target Audience</label>
-            <select
-              value={broadcast.target}
-              onChange={(e) => setBroadcast({ ...broadcast, target: e.target.value })}
-              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-            >
-              <option value="customer">Customers Only</option>
-              <option value="staff">Staff Only</option>
-              <option value="all">All Subscribed Devices</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Notification Title</label>
-            <input
-              type="text"
-              required
-              maxLength={100}
-              value={broadcast.title}
-              onChange={(e) => setBroadcast({ ...broadcast, title: e.target.value })}
-              placeholder="e.g. New Gaming Laptop Restock!"
-              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Target Page Path</label>
-            <input
-              type="text"
-              maxLength={120}
-              value={broadcast.url}
-              onChange={(e) => setBroadcast({ ...broadcast, url: e.target.value })}
-              placeholder="/shop"
-              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
-            />
-          </div>
-        </div>
-
-        <div className="text-xs">
-          <label className="block text-slate-400 mb-1">Notification Message</label>
-          <textarea
-            rows={2}
-            required
-            maxLength={260}
-            value={broadcast.message}
-            onChange={(e) => setBroadcast({ ...broadcast, message: e.target.value })}
-            placeholder="Write the push alert message to deliver to subscribed browsers and installed PWA apps..."
-            className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </div>
-
-        <button
-          type="submit"
-          disabled={broadcasting}
-          className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center gap-1.5"
-        >
-          <Send className="w-3 h-3" />
-          {broadcasting ? 'Sending...' : 'Send Push Notification'}
-        </button>
       </form>
 
       {/* Firebase Cloud & Catalog Mirror */}

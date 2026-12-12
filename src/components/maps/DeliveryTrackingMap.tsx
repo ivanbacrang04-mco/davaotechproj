@@ -28,10 +28,11 @@ const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 const MAP_ID = 'DEMO_MAP_ID';
 
-const DARK_TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
-const DARK_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors &copy; CARTO';
 const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const OSM_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors';
+const ESRI_STREET_TILE_URL =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+const ESRI_TILE_ATTRIBUTION = 'Tiles &copy; Esri &mdash; OpenStreetMap contributors';
 
 export function dispatchGmpQuotaExceeded() {
   window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
@@ -89,24 +90,30 @@ function GmpStatusMonitor({ onUnavailable }: { onUnavailable: () => void }) {
 }
 
 function attachDarkTilesWithFallback(map: L.Map) {
-  let switchedToOsm = false;
-  const darkLayer = L.tileLayer(DARK_TILE_URL, {
-    attribution: DARK_TILE_ATTRIBUTION,
-    subdomains: 'abcd',
-    maxZoom: 20,
+  let switchedToFallback = false;
+  const primaryLayer = L.tileLayer(OSM_TILE_URL, {
+    attribution: OSM_TILE_ATTRIBUTION,
+    maxZoom: 19,
   });
 
-  darkLayer.on('tileerror', () => {
-    if (switchedToOsm) return;
-    switchedToOsm = true;
-    map.removeLayer(darkLayer);
-    L.tileLayer(OSM_TILE_URL, {
-      attribution: OSM_TILE_ATTRIBUTION,
+  primaryLayer.on('tileerror', () => {
+    if (switchedToFallback) return;
+    switchedToFallback = true;
+    map.removeLayer(primaryLayer);
+    L.tileLayer(ESRI_STREET_TILE_URL, {
+      attribution: ESRI_TILE_ATTRIBUTION,
       maxZoom: 19,
     }).addTo(map);
   });
 
-  darkLayer.addTo(map);
+  primaryLayer.addTo(map);
+  window.setTimeout(() => {
+    try {
+      map.invalidateSize();
+    } catch {
+      // Ignore if unmounted
+    }
+  }, 150);
 }
 
 function createStoreDivIcon(label = 'Store Hub') {
@@ -1328,7 +1335,7 @@ export function StoreHubLocationMap({
       interactive: true,
     })
       .bindPopup(
-        `<strong>${escapeHtml(storeOrigin.name)}</strong><br/>${escapeHtml(
+        `<strong>CIRCUIT ENTHUSIAST COMPUTER STORE</strong><br/><span style="color:#60a5fa;">${escapeHtml(storeOrigin.name)}</span><br/>${escapeHtml(
           storeOrigin.addressLabel || STORE_ORIGIN.addressLabel
         )}`
       )

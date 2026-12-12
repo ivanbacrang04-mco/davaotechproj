@@ -16,6 +16,7 @@ import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP } from '../../lib/api.ts';
 import { ProductCard } from './ProductCard.tsx';
 import { StoreContactCards } from './StoreContactCards.tsx';
+import { PushNotificationControl } from '../PWAControls.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function CustomerAccountPage() {
@@ -835,6 +836,7 @@ export function CustomerAccountPage() {
 
       {activeTab === 'notifications' && (
         <div className="space-y-3">
+          <PushNotificationControl audience="customer" variant="panel" />
           <button
             onClick={async () => {
               await apiFetch('/api/notifications/read-all', {
@@ -848,19 +850,23 @@ export function CustomerAccountPage() {
           >
             Mark all as read
           </button>
-          {notifications.map((n) => (
-            <div
-              key={String(n.id)}
-              className={`p-4 rounded-xl border ${
-                Number(n.is_read) === 0
-                  ? 'border-[#0088FF]/40 bg-[#0F1B2E]'
-                  : 'border-white/10 bg-[#12161E]'
-              }`}
-            >
-              <p className="text-sm font-semibold text-white">{String(n.title)}</p>
-              <p className="text-xs text-slate-300 mt-1">{String(n.message)}</p>
-            </div>
-          ))}
+          {notifications.length === 0 ? (
+            <p className="text-xs text-slate-400 py-4">No notifications yet.</p>
+          ) : (
+            notifications.map((n) => (
+              <div
+                key={String(n.id)}
+                className={`p-4 rounded-xl border ${
+                  Number(n.is_read) === 0
+                    ? 'border-[#0088FF]/40 bg-[#0F1B2E]'
+                    : 'border-white/10 bg-[#12161E]'
+                }`}
+              >
+                <p className="text-sm font-semibold text-white">{String(n.title)}</p>
+                <p className="text-xs text-slate-300 mt-1">{String(n.message)}</p>
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>

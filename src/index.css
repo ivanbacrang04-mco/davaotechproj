@@ -141,6 +141,10 @@
     z-index: 0;
   }
 
+  .grab-leaflet-map .leaflet-tile-pane {
+    filter: invert(92%) hue-rotate(180deg) brightness(94%) contrast(92%) saturate(85%);
+  }
+
   .grab-leaflet-map .leaflet-control-zoom {
     border: 1px solid rgba(255, 255, 255, 0.14) !important;
     border-radius: 0.65rem !important;
