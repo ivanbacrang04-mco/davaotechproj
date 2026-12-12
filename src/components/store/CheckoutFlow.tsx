@@ -59,6 +59,26 @@ interface SavedAddress {
 type CheckoutStep = 1 | 2 | 3 | 4;
 
 const TRACKED_ORDERS_STORAGE_KEY = 'dtb_tracked_order_numbers';
+const TRACKED_ORDERS_CACHE_KEY = 'dtb_tracked_orders_cache';
+
+interface TrackedOrderSummary {
+  id: number;
+  order_number: string;
+  order_status: string;
+  payment_status: string;
+  shipping_method: string;
+  total_centavos: number;
+  created_at: string;
+  rider_status: string | null;
+}
+
+interface TrackingRecordPayload {
+  order: Record<string, unknown>;
+  items: Record<string, unknown>[];
+  payment: Record<string, unknown> | null;
+  storeOrigin?: { name: string; lat: number; lng: number; addressLabel?: string; mapsUrl?: string };
+  fallbackCustomerLocation?: { lat: number; lng: number; label: string; isEstimated: boolean };
+}
 
 function getTrackedOrderNumbers(): string[] {
   try {
@@ -84,6 +104,65 @@ function rememberTrackedOrderNumber(orderNumber: string) {
   } catch {
     // ignore storage errors
   }
+}
+
+function getTrackedOrdersCache(): TrackingRecordPayload[] {
+  try {
+    const raw = window.localStorage.getItem(TRACKED_ORDERS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry) => entry && typeof entry === 'object' && entry.order && entry.order.order_number)
+      .slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+function saveTrackedOrderSnapshot(payload: TrackingRecordPayload) {
+  const clean = String(payload?.order?.order_number || '').trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,40}$/.test(clean)) return;
+  rememberTrackedOrderNumber(clean);
+  try {
+    const existing = getTrackedOrdersCache().filter(
+      (entry) => String(entry?.order?.order_number || '').trim().toUpperCase() !== clean
+    );
+    const next = [
+      {
+        ...payload,
+        storeOrigin: payload.storeOrigin || STORE_ORIGIN,
+      },
+      ...existing,
+    ].slice(0, 12);
+    window.localStorage.setItem(TRACKED_ORDERS_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getCachedTrackedOrder(orderNumber: string): TrackingRecordPayload | null {
+  const clean = String(orderNumber || '').trim().toUpperCase();
+  if (!clean) return null;
+  return (
+    getTrackedOrdersCache().find(
+      (entry) => String(entry?.order?.order_number || '').trim().toUpperCase() === clean
+    ) || null
+  );
+}
+
+function toTrackedOrderSummary(payload: TrackingRecordPayload): TrackedOrderSummary {
+  const ord = payload.order || {};
+  return {
+    id: Number(ord.id || 0),
+    order_number: String(ord.order_number || ''),
+    order_status: String(ord.order_status || 'Processing'),
+    payment_status: String(ord.payment_status || 'Pending'),
+    shipping_method: String(ord.shipping_method || 'Door-to-Door Delivery'),
+    total_centavos: Number(ord.total_centavos || 0),
+    created_at: String(ord.created_at || new Date().toISOString()),
+    rider_status: ord.rider_status ? String(ord.rider_status) : null,
+  };
 }
 
 export function CheckoutPage() {
@@ -467,7 +546,48 @@ export function CheckoutPage() {
         }),
       });
 
-      rememberTrackedOrderNumber(res.orderNumber);
+      const resolvedShippingMethod =
+        fulfillmentMethod === 'pickup' ? 'Store Pick Up' : 'Door-to-Door Delivery';
+      saveTrackedOrderSnapshot({
+        order: {
+          id: Date.now(),
+          order_number: res.orderNumber,
+          customer_name: customerName.trim(),
+          customer_email: customerEmail.trim(),
+          customer_phone: customerPhone.trim(),
+          shipping_address: fulfillmentMethod === 'delivery' ? shippingAddress.trim() : STORE_ORIGIN.addressLabel,
+          city: fulfillmentMethod === 'delivery' ? city.trim() : 'Davao City',
+          province: fulfillmentMethod === 'delivery' ? province.trim() : 'Davao del Sur',
+          postal_code: fulfillmentMethod === 'delivery' ? postalCode.trim() : '8000',
+          shipping_method: resolvedShippingMethod,
+          order_status:
+            paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
+              ? 'Processing'
+              : 'Pending Payment',
+          payment_status: 'Pending',
+          subtotal_centavos: subtotalCentavos,
+          discount_centavos: 0,
+          shipping_fee_centavos: shippingFeeCentavos,
+          total_centavos: totalCentavos,
+          customer_lat: fulfillmentMethod === 'delivery' ? customerLat : STORE_ORIGIN.lat,
+          customer_lng: fulfillmentMethod === 'delivery' ? customerLng : STORE_ORIGIN.lng,
+          created_at: new Date().toISOString(),
+          is_simulated: res.isSimulated ? 1 : 0,
+        },
+        items: cart.map((item, idx) => ({
+          id: idx + 1,
+          product_id: item.product_id,
+          product_name: item.product_name,
+          quantity: item.quantity,
+          unit_price_centavos: item.unit_price_centavos,
+          line_total_centavos: item.unit_price_centavos * item.quantity,
+        })),
+        payment: {
+          payment_method: paymentMethod,
+          provider: usePayMongoGcash ? 'PayMongo' : 'Store Direct QR',
+        },
+        storeOrigin: STORE_ORIGIN,
+      });
       clearCart();
       if (res.checkoutUrl.startsWith('http')) {
         window.location.href = res.checkoutUrl;
@@ -1641,8 +1761,17 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
     })
       .catch(() => {})
       .finally(() => {
-        apiFetch<typeof data>(`/api/orders/track/${encodeURIComponent(orderNumber)}`)
-          .then(setData)
+        apiFetch<TrackingRecordPayload>(`/api/orders/track/${encodeURIComponent(orderNumber)}`)
+          .then((res) => {
+            saveTrackedOrderSnapshot(res);
+            setData(res);
+          })
+          .catch(() => {
+            const cached = getCachedTrackedOrder(orderNumber);
+            if (cached) {
+              setData(cached);
+            }
+          })
           .finally(() => setVerifying(false));
       });
   }, [orderNumber]);
@@ -1834,25 +1963,6 @@ const TIMELINE_STEPS: OrderStatus[] = [
   'Delivered',
 ];
 
-interface TrackedOrderSummary {
-  id: number;
-  order_number: string;
-  order_status: string;
-  payment_status: string;
-  shipping_method: string;
-  total_centavos: number;
-  created_at: string;
-  rider_status: string | null;
-}
-
-interface TrackingRecordPayload {
-  order: Record<string, unknown>;
-  items: Record<string, unknown>[];
-  payment: Record<string, unknown> | null;
-  storeOrigin?: { name: string; lat: number; lng: number; addressLabel?: string; mapsUrl?: string };
-  fallbackCustomerLocation?: { lat: number; lng: number; label: string; isEstimated: boolean };
-}
-
 export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?: string }) {
   const { navigate, user } = useApp();
   const [lookupInput, setLookupInput] = useState(initialOrderNumber || '');
@@ -1870,10 +1980,17 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
       const res = await apiFetch<TrackingRecordPayload>(
         `/api/orders/track/${encodeURIComponent(clean)}`
       );
-      rememberTrackedOrderNumber(clean);
+      saveTrackedOrderSnapshot(res);
       setRecord(res);
       setLookupInput(clean);
     } catch (err: unknown) {
+      const cached = getCachedTrackedOrder(clean);
+      if (cached) {
+        setRecord(cached);
+        setLookupInput(clean);
+        setError('');
+        return;
+      }
       setRecord(null);
       setError(err instanceof Error ? err.message : 'Order not found.');
     }
@@ -1881,6 +1998,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
 
   const loadAutoTracking = async (silent = false) => {
     if (!silent) setLoadingAuto(true);
+    const cachedList = getTrackedOrdersCache();
     try {
       const auto = await apiFetch<{
         orders: TrackedOrderSummary[];
@@ -1889,18 +2007,40 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
         method: 'POST',
         body: JSON.stringify({ recentOrderNumbers: getTrackedOrderNumbers() }),
       });
-      setMyOrders(Array.isArray(auto.orders) ? auto.orders : []);
+
+      const serverOrders = Array.isArray(auto.orders) ? auto.orders : [];
+      if (auto.activeTracking) {
+        saveTrackedOrderSnapshot(auto.activeTracking);
+      }
+
+      const mergedOrders = [...serverOrders];
+      for (const cachedEntry of cachedList) {
+        const num = String(cachedEntry.order?.order_number || '').trim().toUpperCase();
+        if (num && !mergedOrders.some((o) => o.order_number.toUpperCase() === num)) {
+          mergedOrders.push(toTrackedOrderSummary(cachedEntry));
+        }
+      }
+
+      setMyOrders(mergedOrders);
       if (!initialOrderNumber) {
-        if (auto.activeTracking) {
-          setRecord(auto.activeTracking);
-          setLookupInput(String(auto.activeTracking.order?.order_number || ''));
+        const resolvedTracking = auto.activeTracking || cachedList[0] || null;
+        if (resolvedTracking) {
+          setRecord(resolvedTracking);
+          setLookupInput(String(resolvedTracking.order?.order_number || ''));
           setError('');
         } else {
           setRecord(null);
         }
       }
     } catch {
-      // ignore background auto-load error
+      if (cachedList.length > 0) {
+        setMyOrders(cachedList.map(toTrackedOrderSummary));
+        if (!initialOrderNumber) {
+          setRecord(cachedList[0]);
+          setLookupInput(String(cachedList[0].order?.order_number || ''));
+          setError('');
+        }
+      }
     } finally {
       if (!silent) setLoadingAuto(false);
     }

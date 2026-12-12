@@ -17,7 +17,7 @@ import { useApp } from '../../context/AppContext.tsx';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { formatPHP } from '../../lib/api.ts';
 import { calculateShippingQuote } from '../../shared/shipping.ts';
-import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
+import { PushNotificationControl } from '../PWAControls.tsx';
 import { StoreContactCards } from './StoreContactCards.tsx';
 
 export function StoreHeader() {
@@ -133,7 +133,6 @@ export function StoreHeader() {
 
           <div className="hidden sm:flex items-center gap-2 shrink-0">
             <PushNotificationControl audience="customer" />
-            <PWAInstallButton compact />
           </div>
 
           <button
@@ -198,7 +197,6 @@ export function StoreHeader() {
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <PushNotificationControl audience="customer" />
-          <PWAInstallButton compact />
         </div>
       </div>
 
@@ -257,9 +255,6 @@ export function StoreHeader() {
           )}
           <div className="pt-2 border-t border-white/10 space-y-2">
             <PushNotificationControl audience="customer" variant="menu-item" />
-            <div className="px-3 pt-1">
-              <PWAInstallButton />
-            </div>
           </div>
         </div>
       )}

@@ -29,7 +29,7 @@ import {
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
-import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
+import { PushNotificationControl } from '../PWAControls.tsx';
 import {
   dispatchGmpQuotaExceeded,
   GrabStyleTrackingMap,
@@ -355,7 +355,6 @@ export function StaffDashboard() {
               )}
             </div>
 
-            <PWAInstallButton compact />
           </div>
         </header>
 

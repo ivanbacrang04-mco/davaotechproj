@@ -57,7 +57,7 @@ import {
   upsertAdminCatalogVault,
 } from '../../lib/storeVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
-import { PWAInstallButton, PushNotificationControl } from '../PWAControls.tsx';
+import { PushNotificationControl } from '../PWAControls.tsx';
 import {
   AdminCustomersModule,
   AdminPaymentsModule,
@@ -741,7 +741,6 @@ export function AdminDashboard() {
               <p className="text-[11px] text-[#0088FF]">{user.role}</p>
             </div>
 
-            <PWAInstallButton compact />
           </div>
         </header>
 

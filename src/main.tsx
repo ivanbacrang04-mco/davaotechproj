@@ -17,7 +17,28 @@ console.error = (...args: unknown[]) => {
   originalConsoleError.apply(console, args);
 };
 
-registerSW({immediate: true});
+const hadSwController =
+  typeof navigator !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  Boolean(navigator.serviceWorker.controller);
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && hadSwController) {
+  let reloadedForSwUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloadedForSwUpdate) return;
+    reloadedForSwUpdate = true;
+    window.location.reload();
+  });
+}
+
+registerSW({
+  immediate: true,
+  onRegisteredSW(_swUrl, registration) {
+    if (registration) {
+      void registration.update();
+    }
+  },
+});
 
 createRoot(document.getElementById('root')!).render(<App />);
 
