@@ -32,6 +32,7 @@ import {
   CheckoutLocationPickerMap,
   dispatchGmpQuotaExceeded,
   GrabStyleTrackingMap,
+  StoreHubLocationMap,
 } from '../maps/DeliveryTrackingMap.tsx';
 import {
   calculateShippingQuote,
@@ -56,6 +57,34 @@ interface SavedAddress {
 }
 
 type CheckoutStep = 1 | 2 | 3 | 4;
+
+const TRACKED_ORDERS_STORAGE_KEY = 'dtb_tracked_order_numbers';
+
+function getTrackedOrderNumbers(): string[] {
+  try {
+    const raw = window.localStorage.getItem(TRACKED_ORDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((v) => String(v || '').trim().toUpperCase())
+      .filter((v) => /^[A-Z0-9-]{4,40}$/.test(v))
+      .slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+function rememberTrackedOrderNumber(orderNumber: string) {
+  const clean = String(orderNumber || '').trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,40}$/.test(clean)) return;
+  try {
+    const next = [clean, ...getTrackedOrderNumbers().filter((n) => n !== clean)].slice(0, 12);
+    window.localStorage.setItem(TRACKED_ORDERS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function CheckoutPage() {
   const { cart, updateCartQty, removeFromCart, clearCart, user, settings, navigate, notify } = useApp();
@@ -438,6 +467,7 @@ export function CheckoutPage() {
         }),
       });
 
+      rememberTrackedOrderNumber(res.orderNumber);
       clearCart();
       if (res.checkoutUrl.startsWith('http')) {
         window.location.href = res.checkoutUrl;
@@ -1603,6 +1633,7 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
   const [verifying, setVerifying] = useState(true);
 
   useEffect(() => {
+    rememberTrackedOrderNumber(orderNumber);
     setVerifying(true);
     // Always perform a trusted backend verification check rather than trusting URL redirect
     apiFetch(`/api/payments/verify-order/${encodeURIComponent(orderNumber)}`, {
@@ -1803,41 +1834,95 @@ const TIMELINE_STEPS: OrderStatus[] = [
   'Delivered',
 ];
 
+interface TrackedOrderSummary {
+  id: number;
+  order_number: string;
+  order_status: string;
+  payment_status: string;
+  shipping_method: string;
+  total_centavos: number;
+  created_at: string;
+  rider_status: string | null;
+}
+
+interface TrackingRecordPayload {
+  order: Record<string, unknown>;
+  items: Record<string, unknown>[];
+  payment: Record<string, unknown> | null;
+  storeOrigin?: { name: string; lat: number; lng: number; addressLabel?: string; mapsUrl?: string };
+  fallbackCustomerLocation?: { lat: number; lng: number; label: string; isEstimated: boolean };
+}
+
 export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?: string }) {
-  const { navigate } = useApp();
+  const { navigate, user } = useApp();
   const [lookupInput, setLookupInput] = useState(initialOrderNumber || '');
-  const [record, setRecord] = useState<{
-    order: Record<string, unknown>;
-    items: Record<string, unknown>[];
-    payment: Record<string, unknown> | null;
-    storeOrigin?: { name: string; lat: number; lng: number };
-    fallbackCustomerLocation?: { lat: number; lng: number; label: string; isEstimated: boolean };
-  } | null>(null);
+  const [myOrders, setMyOrders] = useState<TrackedOrderSummary[]>([]);
+  const [record, setRecord] = useState<TrackingRecordPayload | null>(null);
+  const [loadingAuto, setLoadingAuto] = useState(true);
+  const [showManualLookup, setShowManualLookup] = useState(false);
   const [error, setError] = useState('');
 
   const fetchOrder = async (num: string) => {
-    if (!num.trim()) return;
+    const clean = num.trim().toUpperCase();
+    if (!clean) return;
     setError('');
     try {
-      const res = await apiFetch<typeof record>(`/api/orders/track/${encodeURIComponent(num.trim())}`);
+      const res = await apiFetch<TrackingRecordPayload>(
+        `/api/orders/track/${encodeURIComponent(clean)}`
+      );
+      rememberTrackedOrderNumber(clean);
       setRecord(res);
+      setLookupInput(clean);
     } catch (err: unknown) {
       setRecord(null);
       setError(err instanceof Error ? err.message : 'Order not found.');
     }
   };
 
+  const loadAutoTracking = async (silent = false) => {
+    if (!silent) setLoadingAuto(true);
+    try {
+      const auto = await apiFetch<{
+        orders: TrackedOrderSummary[];
+        activeTracking: TrackingRecordPayload | null;
+      }>('/api/orders/track-auto', {
+        method: 'POST',
+        body: JSON.stringify({ recentOrderNumbers: getTrackedOrderNumbers() }),
+      });
+      setMyOrders(Array.isArray(auto.orders) ? auto.orders : []);
+      if (!initialOrderNumber) {
+        if (auto.activeTracking) {
+          setRecord(auto.activeTracking);
+          setLookupInput(String(auto.activeTracking.order?.order_number || ''));
+          setError('');
+        } else {
+          setRecord(null);
+        }
+      }
+    } catch {
+      // ignore background auto-load error
+    } finally {
+      if (!silent) setLoadingAuto(false);
+    }
+  };
+
   useEffect(() => {
     if (initialOrderNumber) {
       setLookupInput(initialOrderNumber);
-      fetchOrder(initialOrderNumber);
+      void Promise.all([fetchOrder(initialOrderNumber), loadAutoTracking(true)]).finally(() =>
+        setLoadingAuto(false)
+      );
+    } else {
+      void loadAutoTracking(false);
     }
-  }, [initialOrderNumber]);
+  }, [initialOrderNumber, user?.id]);
 
   useLiveSync(['orders', 'payments'], () => {
-    const targetNum = String(record?.order?.order_number || lookupInput || '').trim();
+    const targetNum = String(record?.order?.order_number || initialOrderNumber || '').trim();
     if (targetNum) {
       void fetchOrder(targetNum);
+    } else {
+      void loadAutoTracking(true);
     }
   });
 
@@ -1930,32 +2015,101 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
       : 0;
 
   return (
-    <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-6 sm:space-y-8">
-      <div>
-        <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Order Tracking</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Enter your order reference number (e.g. DTB-2026-...) to view live Grab-style delivery tracking, route ETA, and order status.
-        </p>
-      </div>
-
-      <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-3">
-        <div className="relative flex-1">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={lookupInput}
-            onChange={(e) => setLookupInput(e.target.value)}
-            placeholder="Order Number (e.g. DTB-2026-...)"
-            className="w-full bg-[#12161E] border border-white/15 rounded-lg pl-10 pr-4 py-2.5 text-sm text-white uppercase font-mono"
-          />
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Live Order Tracking</h1>
+          <p className="text-sm text-slate-400 mt-1">
+            {myOrders.length > 0 || record
+              ? 'Showing your latest orders and live delivery map automatically.'
+              : 'Your orders and live delivery route map appear here automatically once placed.'}
+          </p>
         </div>
         <button
-          type="submit"
-          className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] whitespace-nowrap"
+          type="button"
+          onClick={() => setShowManualLookup((v) => !v)}
+          className="self-start sm:self-auto px-3 py-1.5 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/60 inline-flex items-center gap-1.5"
         >
-          Track Order
+          <Search className="w-3 h-3 text-[#0088FF]" />
+          {showManualLookup ? 'Hide Reference Lookup' : 'Lookup Another Order #'}
         </button>
-      </form>
+      </div>
+
+      {(showManualLookup || Boolean(error)) && (
+        <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={lookupInput}
+              onChange={(e) => setLookupInput(e.target.value)}
+              placeholder="Order Number (e.g. DTB-2026-...)"
+              className="w-full bg-[#12161E] border border-white/15 rounded-lg pl-10 pr-4 py-2.5 text-sm text-white uppercase font-mono"
+            />
+          </div>
+          <button
+            type="submit"
+            className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] whitespace-nowrap"
+          >
+            Track Order
+          </button>
+        </form>
+      )}
+
+      {/* Automatic Order Switcher */}
+      {myOrders.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-xs font-semibold text-slate-300 uppercase tracking-wide">
+            Your Orders ({myOrders.length})
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {myOrders.map((ord) => {
+              const isSelected =
+                String(record?.order?.order_number || '').toUpperCase() ===
+                ord.order_number.toUpperCase();
+              return (
+                <button
+                  key={ord.order_number}
+                  type="button"
+                  onClick={() => {
+                    if (initialOrderNumber) {
+                      navigate(`/track/${encodeURIComponent(ord.order_number)}`);
+                    } else {
+                      void fetchOrder(ord.order_number);
+                    }
+                  }}
+                  className={`text-left p-3 rounded-xl border transition-colors text-xs space-y-1 ${
+                    isSelected
+                      ? 'bg-[#101B16] border-[#00B14F] ring-1 ring-[#00B14F]/40'
+                      : 'bg-[#12161E] border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-white">{ord.order_number}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                        ord.order_status === 'Delivered'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : ord.order_status === 'Out for Delivery'
+                          ? 'bg-[#00B14F]/20 text-[#4ADE80]'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {ord.rider_status || ord.order_status}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-slate-400 pt-0.5">
+                    <span className="truncate">{ord.shipping_method}</span>
+                    <span className="font-mono font-semibold text-slate-200 tabular-nums">
+                      {formatPHP(Number(ord.total_centavos))}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl border border-red-500/30 bg-red-500/10 text-sm text-red-300 flex items-center gap-2">
@@ -1964,7 +2118,33 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
         </div>
       )}
 
-      {record && (
+      {loadingAuto && !record ? (
+        <div className="bg-[#12161E] border border-white/10 rounded-xl p-10 text-center text-sm text-slate-300">
+          Loading your active orders and live delivery map...
+        </div>
+      ) : !record ? (
+        <div className="space-y-6">
+          <div className="bg-[#12161E] border border-white/10 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="font-display text-lg font-bold text-white">No Recent Orders Found Yet</h2>
+              <p className="text-xs text-slate-400">
+                Place an order or check out as a customer and your live Grab-style tracking map will appear here automatically.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigate('/shop')}
+                className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB]"
+              >
+                Shop Now
+              </button>
+            </div>
+          </div>
+
+          <StoreHubLocationMap subtitle="D. Suazo St., Brgy. 28-C, Poblacion District, Davao City · Store Dispatch & Pick-Up Hub" />
+        </div>
+      ) : (
         <div className="bg-[#12161E] border border-white/10 rounded-xl p-5 sm:p-8 space-y-6 sm:space-y-8">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-5">
             <div>
@@ -2033,7 +2213,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
             </div>
           )}
 
-          {isDeliveryOrder && (
+          {isDeliveryOrder ? (
             <GrabStyleTrackingMap
               mode="customer"
               orderNumber={String(record.order.order_number)}
@@ -2048,6 +2228,12 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
               riderPhone={record.order.rider_phone ? String(record.order.rider_phone) : undefined}
               riderStatus={record.order.rider_status ? String(record.order.rider_status) : undefined}
               riderUpdatedAt={record.order.rider_updated_at ? String(record.order.rider_updated_at) : null}
+            />
+          ) : (
+            <StoreHubLocationMap
+              orderNumber={String(record.order.order_number)}
+              storeOrigin={record.storeOrigin || STORE_ORIGIN}
+              subtitle="Store Pick-Up Counter · D. Suazo St., Brgy. 28-C, Poblacion District, Davao City"
             />
           )}
 

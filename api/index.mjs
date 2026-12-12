@@ -312,7 +312,7 @@ function seedStoreSettings() {
     ["store_tagline", "Precision PC Hardware & Custom Engineering"],
     ["store_email", ""],
     ["store_phone", ""],
-    ["store_address", "Davao City, Philippines"],
+    ["store_address", "https://maps.app.goo.gl/bhTvj13Rauw4yZA49"],
     ["facebook_url", ""],
     ["messenger_url", ""],
     ["shipping_mode", "free"],
@@ -2048,10 +2048,12 @@ function buildSignedSandboxWebhookPayload(params) {
 // src/shared/shipping.ts
 var STORE_ORIGIN = {
   name: "DAVAO TECH BARGAIN Hub",
+  addressLabel: "D. Suazo St., Brgy. 28-C, Poblacion District, Davao City",
+  mapsUrl: "https://maps.app.goo.gl/bhTvj13Rauw4yZA49",
   city: "Davao City",
   province: "Davao del Sur",
-  lat: 7.0731,
-  lng: 125.6128
+  lat: 7.0712293,
+  lng: 125.6187042
 };
 var DAVAO_DISTRICTS = {
   poblacion: { lat: 7.0644, lng: 125.6078, zone: "davao_city", label: "Poblacion, Davao City", roadFactor: 1.2 },
@@ -2080,8 +2082,8 @@ var DAVAO_DISTRICTS = {
   calinan: { lat: 7.1886, lng: 125.4518, zone: "davao_city", label: "Calinan, Davao City", roadFactor: 1.2 }
 };
 var PH_CITIES = {
-  "davao city": { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
-  davao: { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+  "davao city": { lat: 7.0712293, lng: 125.6187042, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+  davao: { lat: 7.0712293, lng: 125.6187042, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
   // Davao Region
   samal: { lat: 7.0752, lng: 125.7089, zone: "davao_region", label: "Island Garden City of Samal", roadFactor: 1.35 },
   igacos: { lat: 7.0752, lng: 125.7089, zone: "davao_region", label: "Island Garden City of Samal", roadFactor: 1.35 },
@@ -2305,7 +2307,7 @@ function resolveFromPostalCode(postalRaw) {
   const zip = Number(digits.slice(0, 4));
   if (!Number.isFinite(zip)) return null;
   if (zip >= 8e3 && zip <= 8001) {
-    return { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City (ZIP 8000)", roadFactor: 1.15 };
+    return { lat: 7.0712293, lng: 125.6187042, zone: "davao_city", label: "Davao City (ZIP 8000)", roadFactor: 1.15 };
   }
   if (zip >= 8002 && zip <= 8099) {
     return { lat: 6.75, lng: 125.35, zone: "davao_region", label: "Davao del Sur / Occidental", roadFactor: 1.25 };
@@ -2353,7 +2355,7 @@ function resolveGeoPoint(addressInput) {
       }
     }
     return {
-      point: { lat: 7.0731, lng: 125.6128, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
+      point: { lat: 7.0712293, lng: 125.6187042, zone: "davao_city", label: "Davao City", roadFactor: 1.15 },
       isEstimated: false
     };
   }
@@ -3869,6 +3871,25 @@ storeRouter.post("/payments/verify-order/:orderNumber", async (req, res) => {
     res.status(502).json({ error: err instanceof Error ? err.message : "Verification error." });
   }
 });
+function hydrateTrackingRecord(order) {
+  const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(Number(order.id));
+  const payment = db.prepare(
+    "SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1"
+  ).get(Number(order.id));
+  const fallbackCustomerLocation = resolveFallbackLocationPoint({
+    shippingAddress: String(order.shipping_address || ""),
+    city: String(order.city || ""),
+    province: String(order.province || ""),
+    postalCode: String(order.postal_code || "")
+  });
+  return {
+    order,
+    items,
+    payment,
+    storeOrigin: STORE_ORIGIN,
+    fallbackCustomerLocation
+  };
+}
 storeRouter.get("/orders/track/:orderNumber", (req, res) => {
   const orderNumber = sanitizeText(req.params.orderNumber, 60).toUpperCase();
   const order = db.prepare(
@@ -3882,22 +3903,65 @@ storeRouter.get("/orders/track/:orderNumber", (req, res) => {
   if (!order) {
     return res.status(404).json({ error: "Order not found. Check your order reference number." });
   }
-  const items = db.prepare("SELECT * FROM order_items WHERE order_id = ?").all(Number(order.id));
-  const payment = db.prepare(
-    "SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1"
-  ).get(Number(order.id));
-  const fallbackCustomerLocation = resolveFallbackLocationPoint({
-    shippingAddress: String(order.shipping_address || ""),
-    city: String(order.city || ""),
-    province: String(order.province || ""),
-    postalCode: String(order.postal_code || "")
-  });
+  res.json(hydrateTrackingRecord(order));
+});
+storeRouter.post("/orders/track-auto", (req, res) => {
+  const authUser = optionalAuth(req);
+  const rawRecent = Array.isArray(req.body?.recentOrderNumbers) ? req.body.recentOrderNumbers : [];
+  const recentOrderNumbers = Array.from(
+    new Set(
+      rawRecent.map((v) => sanitizeText(String(v || ""), 60).toUpperCase()).filter((v) => /^[A-Z0-9-]{4,40}$/.test(v))
+    )
+  ).slice(0, 12);
+  const baseSelect = `
+    SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+           s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+           s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at
+    FROM orders o
+    LEFT JOIN shipping s ON s.order_id = o.id
+  `;
+  let orderRows = [];
+  if (authUser && recentOrderNumbers.length > 0) {
+    const placeholders = recentOrderNumbers.map(() => "?").join(",");
+    orderRows = db.prepare(
+      `${baseSelect}
+         WHERE o.user_id = ? OR UPPER(o.order_number) IN (${placeholders})
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 25`
+    ).all(authUser.id, ...recentOrderNumbers);
+  } else if (authUser) {
+    orderRows = db.prepare(
+      `${baseSelect}
+         WHERE o.user_id = ?
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 25`
+    ).all(authUser.id);
+  } else if (recentOrderNumbers.length > 0) {
+    const placeholders = recentOrderNumbers.map(() => "?").join(",");
+    orderRows = db.prepare(
+      `${baseSelect}
+         WHERE UPPER(o.order_number) IN (${placeholders})
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 12`
+    ).all(...recentOrderNumbers);
+  }
+  const activePriorityOrder = orderRows.find((o) => {
+    const st = String(o.order_status || "");
+    return st !== "Delivered" && st !== "Cancelled" && st !== "Refunded";
+  }) || orderRows[0];
   res.json({
-    order,
-    items,
-    payment,
-    storeOrigin: STORE_ORIGIN,
-    fallbackCustomerLocation
+    orders: orderRows.map((o) => ({
+      id: o.id,
+      order_number: o.order_number,
+      order_status: o.order_status,
+      payment_status: o.payment_status,
+      shipping_method: o.shipping_method || "Door-to-Door Delivery",
+      total_centavos: o.total_centavos,
+      created_at: o.created_at,
+      rider_status: o.rider_status || null
+    })),
+    activeTracking: activePriorityOrder ? hydrateTrackingRecord(activePriorityOrder) : null,
+    storeOrigin: STORE_ORIGIN
   });
 });
 storeRouter.post("/inquiries", (req, res) => {

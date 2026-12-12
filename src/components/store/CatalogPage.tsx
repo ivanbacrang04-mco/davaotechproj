@@ -19,7 +19,7 @@ export function CategoriesDirectoryPage() {
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-12">
       <div>
         <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
-          All Hardware Categories
+          Product Categories
         </h1>
         <p className="text-sm text-slate-400 mt-2">
           Select any department or specialized component category to browse our live inventory.
@@ -151,10 +151,48 @@ export function CatalogPage() {
   });
 
   return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-7">
+      <section className="rounded-xl border border-white/10 bg-gradient-to-br from-[#121824] via-[#0E131D] to-[#090B0F] p-5 sm:p-7 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div className="space-y-2 max-w-3xl">
+          <p className="text-xs font-medium tracking-wide text-[#0088FF]">
+            Laptops · Desktop · Davao City Hub
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl lg:text-4xl font-bold text-white tracking-tight [text-wrap:balance]">
+            QUALITY HARDWARE & LAPTOPS AT BARGAIN VALUE
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            Brand new and pre-owned laptops, desktops, components, and accessories with verified store warranties and GCash, BPI, Cash on Delivery, and Cash Payment support.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setOnSale(true);
+              navigate('/shop?onSale=1');
+            }}
+            className={`px-4 py-2.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              onSale
+                ? 'bg-[#0088FF] text-white'
+                : 'bg-[#0088FF]/15 border border-[#0088FF]/40 text-[#66B8FF] hover:bg-[#0088FF]/25'
+            }`}
+          >
+            Bargain Offers
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/categories')}
+            className="px-4 py-2.5 rounded-lg border border-white/15 text-slate-100 text-xs font-medium hover:bg-white/5 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            Product Categories
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </section>
+
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-white/10">
         <div>
-          <h1 className="font-display text-3xl font-bold text-white">Hardware Catalog</h1>
+          <h2 className="font-display text-xl sm:text-2xl font-bold text-white">Hardware Catalog</h2>
           <div className="flex flex-wrap items-center gap-3 mt-1">
             <p className="text-sm text-slate-400 tabular-nums">
               Showing {displayedCatalogProducts.length} {displayedCatalogProducts.length === 1 ? 'product' : 'products'}

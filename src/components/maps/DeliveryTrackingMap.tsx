@@ -417,7 +417,9 @@ function CheckoutLeafletLocationPickerMap({
       icon: createStoreDivIcon('Store Hub'),
       interactive: true,
     })
-      .bindPopup(`<strong>${escapeHtml(STORE_ORIGIN.name)}</strong><br/>Davao City Hub`)
+      .bindPopup(
+        `<strong>${escapeHtml(STORE_ORIGIN.name)}</strong><br/>${escapeHtml(STORE_ORIGIN.addressLabel)}`
+      )
       .addTo(map);
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
@@ -1213,7 +1215,7 @@ export function GrabStyleTrackingMap({
                 >
                   <div className="text-slate-900 text-xs space-y-0.5 p-0.5">
                     <p className="font-bold">{storeOrigin.name}</p>
-                    <p>Dispatch Origin · Davao City</p>
+                    <p>{STORE_ORIGIN.addressLabel}</p>
                   </div>
                 </InfoWindow>
               )}
@@ -1289,6 +1291,143 @@ export function GrabStyleTrackingMap({
           </a>
         </div>
       </div>
+    </div>
+  );
+}
+
+export function StoreHubLocationMap({
+  orderNumber,
+  storeOrigin = STORE_ORIGIN,
+  subtitle,
+}: {
+  orderNumber?: string;
+  storeOrigin?: { name: string; lat: number; lng: number; addressLabel?: string; mapsUrl?: string };
+  subtitle?: string;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const { useFallbackMap, markGmpUnavailable } = useGmpFallbackTrigger();
+  const [recenterKey, setRecenterKey] = useState(0);
+
+  const mapsLink =
+    storeOrigin.mapsUrl ||
+    STORE_ORIGIN.mapsUrl ||
+    `https://www.google.com/maps/search/?api=1&query=${storeOrigin.lat},${storeOrigin.lng}`;
+
+  useEffect(() => {
+    if (!useFallbackMap || !containerRef.current || mapRef.current) return;
+    const map = L.map(containerRef.current, {
+      center: [storeOrigin.lat, storeOrigin.lng],
+      zoom: 16,
+      zoomControl: true,
+    });
+    attachDarkTilesWithFallback(map);
+
+    L.marker([storeOrigin.lat, storeOrigin.lng], {
+      icon: createStoreDivIcon('CIRCUIT ENTHUSIAST STORE'),
+      interactive: true,
+    })
+      .bindPopup(
+        `<strong>${escapeHtml(storeOrigin.name)}</strong><br/>${escapeHtml(
+          storeOrigin.addressLabel || STORE_ORIGIN.addressLabel
+        )}`
+      )
+      .addTo(map)
+      .openPopup();
+
+    mapRef.current = map;
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+  }, [useFallbackMap, storeOrigin.lat, storeOrigin.lng, storeOrigin.name, storeOrigin.addressLabel]);
+
+  useEffect(() => {
+    if (mapRef.current && recenterKey > 0) {
+      mapRef.current.setView([storeOrigin.lat, storeOrigin.lng], 16, { animate: true });
+    }
+  }, [recenterKey, storeOrigin.lat, storeOrigin.lng]);
+
+  return (
+    <div className="rounded-xl border border-[#0088FF]/35 bg-[#0B0E14] overflow-hidden">
+      <div className="p-4 bg-[#101622] border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-[#0088FF]/15 border border-[#0088FF]/40 flex items-center justify-center shrink-0">
+            <Store className="w-4 h-4 text-[#0088FF]" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-bold text-white">
+                CIRCUIT ENTHUSIAST COMPUTER STORE LOCATION
+              </span>
+              {orderNumber && (
+                <span className="px-2 py-0.5 rounded bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-mono text-[#66B8FF]">
+                  {orderNumber}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5 truncate">
+              {subtitle || STORE_ORIGIN.addressLabel}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setRecenterKey((k) => k + 1)}
+            title="Center on Store"
+            className="p-2 rounded-lg border border-white/15 bg-[#090B0F] text-slate-200 hover:text-white hover:border-[#0088FF]"
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+          </button>
+          <a
+            href={mapsLink}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/40 text-[#59B2FF] hover:bg-[#0088FF]/25 inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap"
+          >
+            <ExternalLink className="w-3 h-3" />
+            Open in Google Maps
+          </a>
+        </div>
+      </div>
+
+      {useFallbackMap ? (
+        <div className="relative w-full h-[270px] sm:h-[320px]">
+          <div ref={containerRef} className="grab-leaflet-map w-full h-full" />
+        </div>
+      ) : (
+        <div className="relative w-full h-[270px] sm:h-[320px]">
+          <APIProvider
+            apiKey={GOOGLE_MAPS_API_KEY}
+            libraries={['marker', 'routes']}
+            language="en"
+            region="PH"
+          >
+            <GmpStatusMonitor onUnavailable={markGmpUnavailable} />
+            <GoogleMap
+              mapId={MAP_ID}
+              internalUsageAttributionIds={ATTRIBUTION_IDS}
+              defaultCenter={{ lat: storeOrigin.lat, lng: storeOrigin.lng }}
+              defaultZoom={16}
+              gestureHandling="greedy"
+              streetViewControl={false}
+              mapTypeControl={false}
+            >
+              <CheckoutPanHelper lat={storeOrigin.lat} lng={storeOrigin.lng} panKey={recenterKey} />
+              <AdvancedMarker
+                position={{ lat: storeOrigin.lat, lng: storeOrigin.lng }}
+                title={storeOrigin.name}
+              >
+                <div className="px-2.5 py-1 rounded-lg bg-[#090B0F] border border-[#0088FF] text-[10px] font-semibold text-white shadow-lg flex items-center gap-1.5">
+                  <Store className="w-3 h-3 text-[#0088FF]" />
+                  CIRCUIT ENTHUSIAST STORE
+                </div>
+              </AdvancedMarker>
+            </GoogleMap>
+          </APIProvider>
+        </div>
+      )}
     </div>
   );
 }

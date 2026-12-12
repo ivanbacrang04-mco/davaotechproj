@@ -34,13 +34,15 @@ interface GeoPoint {
   roadFactor?: number;
 }
 
-// Origin: DAVAO TECH BARGAIN Store Hub (Davao City, Davao del Sur)
+// Origin: DAVAO TECH BARGAIN Store Hub (D. Suazo St., Poblacion District, Davao City)
 export const STORE_ORIGIN = {
   name: 'DAVAO TECH BARGAIN Hub',
+  addressLabel: 'D. Suazo St., Brgy. 28-C, Poblacion District, Davao City',
+  mapsUrl: 'https://maps.app.goo.gl/bhTvj13Rauw4yZA49',
   city: 'Davao City',
   province: 'Davao del Sur',
-  lat: 7.0731,
-  lng: 125.6128,
+  lat: 7.0712293,
+  lng: 125.6187042,
 };
 
 const DAVAO_DISTRICTS: Record<string, GeoPoint> = {
@@ -71,8 +73,8 @@ const DAVAO_DISTRICTS: Record<string, GeoPoint> = {
 };
 
 const PH_CITIES: Record<string, GeoPoint> = {
-  'davao city': { lat: 7.0731, lng: 125.6128, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
-  davao: { lat: 7.0731, lng: 125.6128, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
+  'davao city': { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
+  davao: { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
   // Davao Region
   samal: { lat: 7.0752, lng: 125.7089, zone: 'davao_region', label: 'Island Garden City of Samal', roadFactor: 1.35 },
   igacos: { lat: 7.0752, lng: 125.7089, zone: 'davao_region', label: 'Island Garden City of Samal', roadFactor: 1.35 },
@@ -369,7 +371,7 @@ function resolveFromPostalCode(postalRaw: string): GeoPoint | null {
   if (!Number.isFinite(zip)) return null;
 
   if (zip >= 8000 && zip <= 8001) {
-    return { lat: 7.0731, lng: 125.6128, zone: 'davao_city', label: 'Davao City (ZIP 8000)', roadFactor: 1.15 };
+    return { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City (ZIP 8000)', roadFactor: 1.15 };
   }
   if (zip >= 8002 && zip <= 8099) {
     return { lat: 6.75, lng: 125.35, zone: 'davao_region', label: 'Davao del Sur / Occidental', roadFactor: 1.25 };
@@ -429,7 +431,7 @@ function resolveGeoPoint(addressInput: {
       }
     }
     return {
-      point: { lat: 7.0731, lng: 125.6128, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
+      point: { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
       isEstimated: false,
     };
   }

@@ -7,6 +7,7 @@ import {
   Phone,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
+import { STORE_ORIGIN } from '../../shared/shipping.ts';
 
 interface StoreContactCardsProps {
   variant?: 'footer' | 'support';
@@ -48,11 +49,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
   const phoneHref = phone.replace(/[^+\d]/g, '');
   const address = settings.store_address?.trim() || '';
   const isDirectAddressUrl = /^https?:\/\//i.test(address);
-  const locationHref = isDirectAddressUrl
-    ? address
-    : address
-    ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`
-    : undefined;
+  const locationHref = isDirectAddressUrl ? address : STORE_ORIGIN.mapsUrl;
   const fbUrl = /^https?:\/\//i.test(settings.facebook_url?.trim() || '')
     ? settings.facebook_url!.trim()
     : '';
@@ -89,14 +86,13 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
       id: 'location',
       label: 'Location',
       value: STORE_LOCATION_DISPLAY_LABEL,
-      actionHint: address ? 'Open Map' : 'Details',
+      actionHint: 'Open Map',
       delayClass: 'contact-3d-icon-delay-2',
       accentClass:
         'bg-gradient-to-br from-amber-500/25 via-orange-500/15 to-[#0B1220] border-amber-400/40 text-amber-300',
       icon: <MapPin className="w-3.5 h-3.5" />,
       href: locationHref,
-      external: Boolean(locationHref),
-      onClick: locationHref ? undefined : () => navigate('/support'),
+      external: true,
     },
   ];
 

@@ -1557,6 +1557,30 @@ storeRouter.post('/payments/verify-order/:orderNumber', async (req, res) => {
   }
 });
 
+function hydrateTrackingRecord(order: Record<string, unknown>) {
+  const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(Number(order.id));
+  const payment = db
+    .prepare(
+      'SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1'
+    )
+    .get(Number(order.id));
+
+  const fallbackCustomerLocation = resolveFallbackLocationPoint({
+    shippingAddress: String(order.shipping_address || ''),
+    city: String(order.city || ''),
+    province: String(order.province || ''),
+    postalCode: String(order.postal_code || ''),
+  });
+
+  return {
+    order,
+    items,
+    payment,
+    storeOrigin: STORE_ORIGIN,
+    fallbackCustomerLocation,
+  };
+}
+
 // Order Tracking (public by exact order number or authenticated customer)
 storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
   const orderNumber = sanitizeText(req.params.orderNumber, 60).toUpperCase();
@@ -1574,26 +1598,83 @@ storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
   if (!order) {
     return res.status(404).json({ error: 'Order not found. Check your order reference number.' });
   }
-  const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(Number(order.id));
-  const payment = db
-    .prepare(
-      'SELECT transaction_ref, provider, payment_method, amount_centavos, status, is_simulated, raw_metadata_json, verified_at, created_at FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1'
-    )
-    .get(Number(order.id));
 
-  const fallbackCustomerLocation = resolveFallbackLocationPoint({
-    shippingAddress: String(order.shipping_address || ''),
-    city: String(order.city || ''),
-    province: String(order.province || ''),
-    postalCode: String(order.postal_code || ''),
-  });
+  res.json(hydrateTrackingRecord(order));
+});
+
+// Auto Order Tracking (loads authenticated customer orders and/or recent browser order refs automatically)
+storeRouter.post('/orders/track-auto', (req: AuthedRequest, res) => {
+  const authUser = optionalAuth(req);
+  const rawRecent = Array.isArray(req.body?.recentOrderNumbers) ? req.body.recentOrderNumbers : [];
+  const recentOrderNumbers = Array.from(
+    new Set(
+      rawRecent
+        .map((v: unknown) => sanitizeText(String(v || ''), 60).toUpperCase())
+        .filter((v: string) => /^[A-Z0-9-]{4,40}$/.test(v))
+    )
+  ).slice(0, 12) as string[];
+
+  const baseSelect = `
+    SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
+           s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
+           s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at
+    FROM orders o
+    LEFT JOIN shipping s ON s.order_id = o.id
+  `;
+
+  let orderRows: Record<string, unknown>[] = [];
+
+  if (authUser && recentOrderNumbers.length > 0) {
+    const placeholders = recentOrderNumbers.map(() => '?').join(',');
+    orderRows = db
+      .prepare(
+        `${baseSelect}
+         WHERE o.user_id = ? OR UPPER(o.order_number) IN (${placeholders})
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 25`
+      )
+      .all(authUser.id, ...recentOrderNumbers) as Record<string, unknown>[];
+  } else if (authUser) {
+    orderRows = db
+      .prepare(
+        `${baseSelect}
+         WHERE o.user_id = ?
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 25`
+      )
+      .all(authUser.id) as Record<string, unknown>[];
+  } else if (recentOrderNumbers.length > 0) {
+    const placeholders = recentOrderNumbers.map(() => '?').join(',');
+    orderRows = db
+      .prepare(
+        `${baseSelect}
+         WHERE UPPER(o.order_number) IN (${placeholders})
+         ORDER BY o.created_at DESC, o.id DESC
+         LIMIT 12`
+      )
+      .all(...recentOrderNumbers) as Record<string, unknown>[];
+  }
+
+  // Prefer the newest active delivery/transit order, or fall back to newest order overall
+  const activePriorityOrder =
+    orderRows.find((o) => {
+      const st = String(o.order_status || '');
+      return st !== 'Delivered' && st !== 'Cancelled' && st !== 'Refunded';
+    }) || orderRows[0];
 
   res.json({
-    order,
-    items,
-    payment,
+    orders: orderRows.map((o) => ({
+      id: o.id,
+      order_number: o.order_number,
+      order_status: o.order_status,
+      payment_status: o.payment_status,
+      shipping_method: o.shipping_method || 'Door-to-Door Delivery',
+      total_centavos: o.total_centavos,
+      created_at: o.created_at,
+      rider_status: o.rider_status || null,
+    })),
+    activeTracking: activePriorityOrder ? hydrateTrackingRecord(activePriorityOrder) : null,
     storeOrigin: STORE_ORIGIN,
-    fallbackCustomerLocation,
   });
 });
 

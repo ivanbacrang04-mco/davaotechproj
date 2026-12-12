@@ -38,9 +38,8 @@ export function StoreHeader() {
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const navItems = [
-    { label: 'Home', path: '/' },
     { label: 'Shop', path: '/shop' },
-    { label: 'Categories', path: '/categories' },
+    { label: 'Product Categories', path: '/categories' },
     { label: 'Track Order', path: '/track' },
   ];
 
@@ -69,7 +68,9 @@ export function StoreHeader() {
         <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
           {navItems.map((item) => {
             const active =
-              item.path === '/' ? route === '/' : route.startsWith(item.path);
+              item.path === '/shop'
+                ? route === '/' || route.startsWith('/shop')
+                : route.startsWith(item.path);
             return (
               <button
                 key={item.path}
@@ -160,7 +161,9 @@ export function StoreHeader() {
             type="button"
             onClick={() => navigate('/shop')}
             className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
-              route.startsWith('/shop') ? 'bg-[#0088FF] text-white' : 'bg-white/5 text-slate-200'
+              route === '/' || route.startsWith('/shop')
+                ? 'bg-[#0088FF] text-white'
+                : 'bg-white/5 text-slate-200'
             }`}
           >
             Shop

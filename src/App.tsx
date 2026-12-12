@@ -8,7 +8,6 @@ import {
   StoreFooter,
   StoreHeader,
 } from './components/store/HeaderFooter.tsx';
-import { HomePage } from './components/store/HomePage.tsx';
 import { CatalogPage, CategoriesDirectoryPage } from './components/store/CatalogPage.tsx';
 import { ProductDetailPage } from './components/store/ProductDetailPage.tsx';
 import {
@@ -48,8 +47,8 @@ function AppRouter() {
     return <StaffDashboard />;
   }
 
-  // Public Customer Storefront Interface
-  let page = <HomePage />;
+  // Public Customer Storefront Interface (direct to Shop)
+  let page = <CatalogPage />;
   if (pathname === '/shop') {
     page = <CatalogPage />;
   } else if (pathname === '/categories') {
