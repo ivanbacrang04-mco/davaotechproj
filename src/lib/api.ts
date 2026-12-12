@@ -57,7 +57,14 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
 
   if (!res.ok || jsonParseFailed) {
-    const errObj = data as { error?: string; quotaExceeded?: boolean };
+    const errObj = data as {
+      error?: string;
+      quotaExceeded?: boolean;
+      code?: string;
+      invalidGmail?: boolean;
+      requiresGmailLink?: boolean;
+      expectedEmail?: string;
+    };
     const message =
       jsonParseFailed && res.ok
         ? 'Unexpected server response'
@@ -65,9 +72,17 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     const err = new Error(message) as Error & {
       status?: number;
       quotaExceeded?: boolean;
+      code?: string;
+      invalidGmail?: boolean;
+      requiresGmailLink?: boolean;
+      expectedEmail?: string;
     };
     err.status = res.status;
     err.quotaExceeded = Boolean(errObj.quotaExceeded || res.status === 429);
+    if (errObj.code) err.code = errObj.code;
+    if (errObj.invalidGmail) err.invalidGmail = true;
+    if (errObj.requiresGmailLink) err.requiresGmailLink = true;
+    if (errObj.expectedEmail) err.expectedEmail = errObj.expectedEmail;
     throw err;
   }
   return data as T;

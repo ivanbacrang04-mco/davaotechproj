@@ -139,7 +139,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
         <span className="contact-3d-sheen" aria-hidden="true" />
         <span
           className={`contact-3d-icon ${tile.delayClass} shrink-0 rounded-lg border flex items-center justify-center ${
-            compact ? 'w-7 h-7' : 'w-8 h-8'
+            compact ? 'w-6 h-6' : 'w-7 h-7'
           } ${tile.accentClass}`}
           aria-hidden="true"
         >

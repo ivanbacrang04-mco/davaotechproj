@@ -1,12 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, ShieldCheck } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
+import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
+import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
+import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
 import type { UserSession } from '../../shared/types.ts';
+
+type ApiErr = Error & {
+  invalidGmail?: boolean;
+  requiresGmailLink?: boolean;
+  expectedEmail?: string;
+  noAdminYet?: boolean;
+};
 
 export function AdminLoginPage() {
   const { user, loginSession, navigate, notify } = useApp();
+  const { loginWithGoogle } = useFirebase();
   const [bootstrapStatus, setBootstrapStatus] = useState<{
     needsFirstRunSetup: boolean;
     envPasscodeConfigured: boolean;
@@ -27,50 +38,221 @@ export function AdminLoginPage() {
   const [resetHint, setResetHint] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
+  const [googleProof, setGoogleProof] = useState<{ token: string; email: string } | null>(null);
+  const [invalidModal, setInvalidModal] = useState<{
+    open: boolean;
+    title?: string;
+    message: string;
+    attemptedEmail?: string;
+    showGoogleAction?: boolean;
+  }>({ open: false, message: '' });
+
+  const refreshBootstrapStatus = () =>
+    apiFetch<NonNullable<typeof bootstrapStatus>>('/api/auth/bootstrap-status')
+      .then((s) => {
+        setBootstrapStatus(s);
+        return s;
+      })
+      .catch(() => {
+        const fallback = { needsFirstRunSetup: false, envPasscodeConfigured: false, superAdminExists: true };
+        setBootstrapStatus(fallback);
+        return fallback;
+      });
 
   useEffect(() => {
     if (user && (user.role === 'Super Admin' || user.role === 'Admin')) {
       navigate('/admin');
       return;
     }
-    apiFetch<typeof bootstrapStatus>('/api/auth/bootstrap-status')
-      .then(setBootstrapStatus)
-      .catch(() => setBootstrapStatus({ needsFirstRunSetup: false, envPasscodeConfigured: false, superAdminExists: true }));
+    void refreshBootstrapStatus();
   }, [user, navigate]);
+
+  const openInvalidModal = (
+    message: string,
+    attemptedEmail?: string,
+    title?: string,
+    showGoogleAction = true
+  ) => {
+    setInvalidModal({
+      open: true,
+      title: title || 'Invalid or Unverified Gmail Account',
+      message,
+      attemptedEmail,
+      showGoogleAction,
+    });
+  };
+
+  const handleConnectGoogleForSetup = async () => {
+    setError('');
+    setConnectingGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        setGoogleProof(null);
+        openInvalidModal(
+          check.reason || 'This Google account does not have a valid real @gmail.com address.',
+          rawEmail || undefined,
+          'Invalid Google Gmail Rejected'
+        );
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      setGoogleProof({ token: idToken, email: check.email });
+      setEmail(check.email);
+      if (!fullName.trim() && fbUser.displayName) {
+        setFullName(fbUser.displayName);
+      }
+      setInvalidModal((prev) => ({ ...prev, open: false }));
+      notify(`Connected Google Gmail: ${check.email}`, 'success');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Google Sign-In cancelled or failed.';
+      setError(msg);
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+
+    const targetEmail = (googleProof?.email || email).trim().toLowerCase();
+    const check = validateRealGmailAddress(targetEmail);
+    if (!check.valid) {
+      openInvalidModal(
+        check.reason || 'Only real @gmail.com accounts are allowed for Store Admin.',
+        targetEmail || undefined,
+        'Invalid Admin Gmail Address'
+      );
+      return;
+    }
+
+    if (!googleProof?.token || googleProof.email !== check.email) {
+      openInvalidModal(
+        `You must connect & verify ${check.email} via Google Sign-In before claiming the Super Admin account.`,
+        check.email,
+        'Google Gmail Connection Required'
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
       const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/admin/bootstrap', {
         method: 'POST',
-        body: JSON.stringify({ fullName, username, email, password }),
+        body: JSON.stringify({
+          fullName,
+          username,
+          email: check.email,
+          password,
+          firebaseIdToken: googleProof.token,
+        }),
       });
       loginSession(res.token, res.user);
-      notify('Super Admin account initialized and signed in.', 'success');
+      notify(`Super Admin initialized & connected to ${res.user.email}.`, 'success');
       navigate('/admin');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to initialize Super Admin.');
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to initialize Super Admin.';
+      if (apiErr.invalidGmail) {
+        openInvalidModal(msg, check.email, 'Invalid or Unverified Gmail');
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleGooglePortalLogin = async () => {
+    setError('');
+    setConnectingGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        openInvalidModal(
+          check.reason || 'Only real @gmail.com accounts can sign in as Store Admin.',
+          rawEmail || undefined,
+          'Invalid Google Account'
+        );
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/google-portal-login', {
+        method: 'POST',
+        body: JSON.stringify({ portal: 'admin', firebaseIdToken: idToken }),
+      });
+      loginSession(res.token, res.user);
+      notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
+      navigate('/admin');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Google Admin Sign-In failed.';
+      if (msg.includes('No Store Admin account exists yet')) {
+        const status = await refreshBootstrapStatus();
+        if (status.needsFirstRunSetup) {
+          await handleConnectGoogleForSetup();
+          return;
+        }
+      }
+      if (apiErr.invalidGmail) {
+        openInvalidModal(msg, undefined, 'Admin Gmail Verification Failed');
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setConnectingGoogle(false);
     }
   };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+
+    const trimmedId = identifier.trim().toLowerCase();
+    if (trimmedId.includes('@')) {
+      const check = validateRealGmailAddress(trimmedId);
+      if (!check.valid) {
+        openInvalidModal(
+          check.reason || 'Please sign in using a real, active @gmail.com address.',
+          trimmedId,
+          'Invalid Gmail Account'
+        );
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
       const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ identifier, password, portal: 'admin' }),
+        body: JSON.stringify({
+          identifier,
+          password,
+          portal: 'admin',
+          ...(googleProof?.token ? { firebaseIdToken: googleProof.token } : {}),
+        }),
       });
       loginSession(res.token, res.user);
       notify(`Signed in to Admin Console as ${res.user.role}.`, 'success');
       navigate('/admin');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Invalid admin credentials.');
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Invalid admin credentials.';
+      if (apiErr.invalidGmail || apiErr.requiresGmailLink) {
+        openInvalidModal(
+          msg,
+          apiErr.expectedEmail || (trimmedId.includes('@') ? trimmedId : undefined),
+          'Connected Real Gmail Required'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -149,13 +331,14 @@ export function AdminLoginPage() {
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  First-Run Owner Setup
+                  First-Run Owner Setup · Real Gmail Required
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
                   Claim Super Admin Account
                 </h1>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  No Super Admin account exists yet. Create the sole store owner account below to lock initial setup and access the private Admin Dashboard.
+                  All previous Admin accounts were cleared. Connect a genuine Google-verified{' '}
+                  <span className="font-mono text-slate-200">@gmail.com</span> account to claim the sole Store Owner account.
                 </p>
               </div>
 
@@ -164,6 +347,43 @@ export function AdminLoginPage() {
                   {error}
                 </div>
               )}
+
+              <div className="p-3.5 rounded-xl bg-[#07090E] border border-[#0088FF]/30 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <MailCheck className="w-3.5 h-3.5 text-[#0088FF]" />
+                    Step 1: Verify Google Gmail
+                  </span>
+                  {googleProof && (
+                    <span className="text-[11px] font-medium text-emerald-400 inline-flex items-center gap-1">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Verified
+                    </span>
+                  )}
+                </div>
+                {googleProof ? (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-mono text-emerald-300 truncate">{googleProof.email}</span>
+                    <button
+                      type="button"
+                      disabled={connectingGoogle}
+                      onClick={handleConnectGoogleForSetup}
+                      className="text-[11px] text-[#0088FF] hover:underline shrink-0"
+                    >
+                      Change Gmail
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={connectingGoogle}
+                    onClick={handleConnectGoogleForSetup}
+                    className="w-full py-2.5 px-3 rounded-lg bg-white text-[#07090E] text-xs font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    {connectingGoogle ? 'Connecting Google...' : 'Connect Real Gmail via Google Sign-In'}
+                  </button>
+                )}
+              </div>
 
               <form onSubmit={handleBootstrap} className="space-y-4">
                 <div>
@@ -189,14 +409,21 @@ export function AdminLoginPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-300 mb-1">Admin Gmail / Email</label>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Verified Gmail Address (@gmail.com)
+                  </label>
                   <input
                     type="email"
                     required
                     value={email}
+                    readOnly={Boolean(googleProof)}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="owner@gmail.com"
-                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                    placeholder="Connect Google Gmail above..."
+                    className={`w-full bg-[#07090E] border rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none ${
+                      googleProof
+                        ? 'border-emerald-500/40 text-emerald-200'
+                        : 'border-white/15 focus:border-[#0088FF]'
+                    }`}
                   />
                 </div>
                 <div>
@@ -228,7 +455,7 @@ export function AdminLoginPage() {
                   disabled={submitting}
                   className="w-full py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50"
                 >
-                  {submitting ? 'Initializing...' : 'Claim Super Admin & Enter Dashboard'}
+                  {submitting ? 'Verifying & Initializing...' : 'Claim Super Admin & Enter Dashboard'}
                 </button>
               </form>
             </>
@@ -243,7 +470,7 @@ export function AdminLoginPage() {
                   Forgot Admin Password
                 </h1>
                 <p className="text-xs text-slate-400">
-                  Enter your Admin Username or Gmail / Email to generate a reset code.
+                  Enter your Admin Username or verified Gmail address to generate a reset code.
                 </p>
               </div>
 
@@ -263,7 +490,7 @@ export function AdminLoginPage() {
                 <form onSubmit={handleForgotRequest} className="space-y-4">
                   <div>
                     <label className="block text-xs text-slate-300 mb-1">
-                      Username or Gmail / Email
+                      Username or Gmail Address
                     </label>
                     <input
                       type="text"
@@ -346,13 +573,13 @@ export function AdminLoginPage() {
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
                   <Lock className="w-3.5 h-3.5" />
-                  Single Store Admin Only
+                  Single Store Admin · Connected Gmail Only
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
                   Store Admin Sign In
                 </h1>
                 <p className="text-xs text-slate-400">
-                  Sign in with your Admin Username or Gmail / Email.
+                  Sign in with your Google-connected Admin Gmail account or Admin credentials.
                 </p>
               </div>
 
@@ -362,10 +589,28 @@ export function AdminLoginPage() {
                 </div>
               )}
 
+              <button
+                type="button"
+                disabled={connectingGoogle || submitting}
+                onClick={handleGooglePortalLogin}
+                className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+              >
+                <MailCheck className="w-4 h-4 text-[#0088FF]" />
+                {connectingGoogle ? 'Verifying Google Gmail...' : 'Continue with Connected Gmail (Google)'}
+              </button>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-white/10" />
+                <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-slate-500">
+                  or password sign in
+                </span>
+                <div className="flex-grow border-t border-white/10" />
+              </div>
+
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">
-                    Username or Gmail / Email
+                    Username or Verified Gmail
                   </label>
                   <input
                     type="text"
@@ -410,7 +655,7 @@ export function AdminLoginPage() {
                 </div>
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || connectingGoogle}
                   className="w-full py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50"
                 >
                   {submitting ? 'Verifying...' : 'Sign In to Admin Dashboard'}
@@ -431,7 +676,22 @@ export function AdminLoginPage() {
           )}
         </div>
       </div>
+
+      <InvalidGmailModal
+        open={invalidModal.open}
+        title={invalidModal.title}
+        message={invalidModal.message}
+        attemptedEmail={invalidModal.attemptedEmail}
+        onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
+        connectingGoogle={connectingGoogle}
+        onConnectGoogle={
+          invalidModal.showGoogleAction
+            ? bootstrapStatus?.needsFirstRunSetup
+              ? handleConnectGoogleForSetup
+              : handleGooglePortalLogin
+            : undefined
+        }
+      />
     </div>
   );
 }
-

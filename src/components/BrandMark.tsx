@@ -43,7 +43,7 @@ export function ProductImage({
   if (!cleanSrc || failed) {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#12161E] to-[#0B0E14] text-slate-400 p-4 text-center">
-        <Cpu className="w-6 h-6 text-[#0088FF]/70 mb-1.5" />
+        <Cpu className="w-5 h-5 text-[#0088FF]/70 mb-1" />
         <span className="text-xs font-medium text-slate-300 line-clamp-2">{alt}</span>
       </div>
     );

@@ -370,6 +370,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     apiFetch<{ user: UserSession }>('/api/auth/me')
       .then((data) => {
         if (!active) return;
+        if (data.user.role !== 'Customer' && !data.user.gmailConnected) {
+          setAuthToken(null);
+          setUser(null);
+          return;
+        }
         setUser(data.user);
         if (data.user.role === 'Customer') {
           apiFetch<Product[]>('/api/customer/wishlist')

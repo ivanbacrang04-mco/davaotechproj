@@ -164,7 +164,7 @@ export function CustomerAccountPage() {
 
         {guestWishlistProducts.length === 0 ? (
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-10 text-center space-y-4">
-            <Heart className="w-7 h-7 text-slate-500 mx-auto" />
+            <Heart className="w-5 h-5 text-slate-500 mx-auto" />
             <p className="text-sm text-slate-300">Your wishlist is currently empty.</p>
             <button
               onClick={() => navigate('/shop')}

@@ -44,6 +44,7 @@ export interface UserSession {
   fullName: string;
   phone: string;
   emailVerified: boolean;
+  gmailConnected?: boolean;
   role: RoleName;
   permissions: string[];
 }

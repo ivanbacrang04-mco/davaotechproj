@@ -135,6 +135,12 @@ function initializeDatabase() {
   if (!userCols.some((c) => c.name === "username")) {
     db.exec("ALTER TABLE users ADD COLUMN username TEXT;");
   }
+  if (!userCols.some((c) => c.name === "google_uid")) {
+    db.exec("ALTER TABLE users ADD COLUMN google_uid TEXT DEFAULT '';");
+  }
+  if (!userCols.some((c) => c.name === "gmail_connected")) {
+    db.exec("ALTER TABLE users ADD COLUMN gmail_connected INTEGER NOT NULL DEFAULT 0;");
+  }
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE) WHERE username IS NOT NULL;"
   );
@@ -235,10 +241,37 @@ function initializeDatabase() {
   seedRolePermissions();
   seedStoreSettings();
   seedCatalogAndDemoData();
+  enforceAdminStaffRealGmailReset();
   db.exec(`
     INSERT OR IGNORE INTO product_categories (product_id, category_id)
     SELECT id, category_id FROM products WHERE category_id IS NOT NULL;
   `);
+}
+function enforceAdminStaffRealGmailReset() {
+  const done = db.prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'admin_staff_gmail_reset_v1'").get();
+  if (done) return;
+  db.transaction(() => {
+    const legacyAccounts = db.prepare(
+      `SELECT DISTINCT u.id
+         FROM users u
+         JOIN user_roles ur ON ur.user_id = u.id
+         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+    ).all();
+    const delUser = db.prepare("DELETE FROM users WHERE id = ?");
+    for (const acc of legacyAccounts) {
+      delUser.run(acc.id);
+    }
+    db.prepare("DELETE FROM deleted_staff_tombstones").run();
+    db.prepare(
+      `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
+       VALUES ('admin_staff_gmail_reset_v1', '1', datetime('now'))`
+    ).run();
+    db.prepare(
+      `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
+       VALUES ('gmail_reset_epoch', ?, datetime('now'))`
+    ).run(String(Math.floor(Date.now() / 1e3)));
+  })();
+  checkpointDatabase();
 }
 function seedRolePermissions() {
   const matrix = {
@@ -559,8 +592,291 @@ import { Router } from "express";
 
 // src/server/security.ts
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs3 from "node:fs";
 import path3 from "node:path";
+
+// src/shared/gmail.ts
+var DISPOSABLE_OR_NON_GMAIL_HINTS = {
+  "gmal.com": "Did you mean @gmail.com? Check your spelling.",
+  "gmial.com": "Did you mean @gmail.com? Check your spelling.",
+  "gmaill.com": "Did you mean @gmail.com? Check your spelling.",
+  "gnail.com": "Did you mean @gmail.com? Check your spelling.",
+  "gmail.com.ph": "Only official @gmail.com accounts are allowed (not @gmail.com.ph).",
+  "googlemail.com": "Please use your standard @gmail.com address."
+};
+var BLOCKED_FAKE_PREFIXES = /* @__PURE__ */ new Set([
+  "test",
+  "testing",
+  "tester",
+  "fake",
+  "sample",
+  "example",
+  "dummy",
+  "admin",
+  "administrator",
+  "superadmin",
+  "staff",
+  "user",
+  "demo",
+  "asdf",
+  "asdfg",
+  "asdfgh",
+  "qwerty",
+  "abcdef",
+  "noreply",
+  "no-reply",
+  "nobody",
+  "null",
+  "none",
+  "unknown",
+  "invalid",
+  "temp",
+  "tempmail",
+  "throwaway",
+  "changeme",
+  "placeholder"
+]);
+function validateRealGmailAddress(rawEmail) {
+  const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+  if (!email) {
+    return {
+      valid: false,
+      email: "",
+      reason: "Gmail address is required. Enter an active @gmail.com account."
+    };
+  }
+  if (/\s/.test(email) || !email.includes("@")) {
+    return {
+      valid: false,
+      email,
+      reason: "Invalid email format. Please enter a real @gmail.com address."
+    };
+  }
+  const parts = email.split("@");
+  if (parts.length !== 2) {
+    return {
+      valid: false,
+      email,
+      reason: "Invalid email address format."
+    };
+  }
+  const [localPart, domain] = parts;
+  if (domain in DISPOSABLE_OR_NON_GMAIL_HINTS) {
+    return {
+      valid: false,
+      email,
+      reason: DISPOSABLE_OR_NON_GMAIL_HINTS[domain]
+    };
+  }
+  if (domain !== "gmail.com") {
+    return {
+      valid: false,
+      email,
+      reason: `Only real @gmail.com accounts are accepted for Admin and Staff accounts (got "@${domain}").`
+    };
+  }
+  if (localPart.startsWith(".") || localPart.endsWith(".") || localPart.includes("..")) {
+    return {
+      valid: false,
+      email,
+      reason: "Invalid Gmail username: dots cannot appear at the start, end, or consecutively."
+    };
+  }
+  if (!/^[a-z0-9.]+$/.test(localPart)) {
+    return {
+      valid: false,
+      email,
+      reason: "Real Gmail usernames only allow letters (a-z), numbers (0-9), and dots (.)."
+    };
+  }
+  const canonical = localPart.replace(/\./g, "");
+  if (canonical.length < 6 || localPart.length > 30) {
+    return {
+      valid: false,
+      email,
+      reason: "Invalid Gmail account: Google requires Gmail usernames to be 6 to 30 characters long."
+    };
+  }
+  if (!/[a-z]/.test(canonical)) {
+    return {
+      valid: false,
+      email,
+      reason: "Invalid Gmail account: Google usernames must contain at least one letter (a-z)."
+    };
+  }
+  if (/^(.)\1{4,}$/.test(canonical) || /^(123456|1234567|12345678|654321)/.test(canonical)) {
+    return {
+      valid: false,
+      email,
+      reason: "Dummy or placeholder Gmail patterns are not allowed. Use a real personal Gmail account."
+    };
+  }
+  const strippedDigits = canonical.replace(/\d+$/g, "");
+  if (BLOCKED_FAKE_PREFIXES.has(canonical) || BLOCKED_FAKE_PREFIXES.has(strippedDigits)) {
+    return {
+      valid: false,
+      email,
+      reason: "Placeholder/test Gmail addresses (like test, fake, admin, staff, demo) are blocked. Connect a real Gmail account."
+    };
+  }
+  return { valid: true, email };
+}
+
+// src/server/security.ts
+var cachedFirebaseProjectId = null;
+function getFirebaseProjectId() {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  try {
+    const cfgPath = path3.resolve(process.cwd(), "firebase-applet-config.json");
+    if (fs3.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs3.readFileSync(cfgPath, "utf8"));
+      if (parsed.projectId) {
+        cachedFirebaseProjectId = parsed.projectId;
+        return parsed.projectId;
+      }
+    }
+  } catch {
+  }
+  cachedFirebaseProjectId = "gen-lang-client-0532258850";
+  return cachedFirebaseProjectId;
+}
+var cachedGoogleCerts = null;
+async function fetchGoogleSecureTokenCerts() {
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > Date.now()) {
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - cachedGoogleCerts.fetchedAtMs) / 1e3));
+    return {
+      certs: cachedGoogleCerts.certs,
+      nowSec: cachedGoogleCerts.googleEpochSec + elapsedSec
+    };
+  }
+  const resp = await fetch(
+    "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+  );
+  if (!resp.ok) {
+    throw new Error("Unable to verify Google Sign-In certificate right now. Please try again.");
+  }
+  const certs = await resp.json();
+  const cacheControl = resp.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  const dateHeader = resp.headers.get("date");
+  const parsedDateMs = dateHeader ? Date.parse(dateHeader) : NaN;
+  const nowLocalMs = Date.now();
+  const googleEpochSec = Number.isFinite(parsedDateMs) ? Math.floor(parsedDateMs / 1e3) : Math.floor(nowLocalMs / 1e3);
+  cachedGoogleCerts = {
+    certs,
+    expiresAt: nowLocalMs + maxAgeSec * 1e3,
+    googleEpochSec,
+    fetchedAtMs: nowLocalMs
+  };
+  return { certs, nowSec: googleEpochSec };
+}
+var cachedGmailMxOk = null;
+async function verifyGmailMxRecord() {
+  if (cachedGmailMxOk && cachedGmailMxOk.expiresAt > Date.now()) {
+    return cachedGmailMxOk.ok;
+  }
+  try {
+    const records = await dns.resolveMx("gmail.com");
+    const ok = Array.isArray(records) && records.length > 0;
+    cachedGmailMxOk = { ok, expiresAt: Date.now() + 3600 * 1e3 };
+    return ok;
+  } catch {
+    return true;
+  }
+}
+var GmailVerificationError = class extends Error {
+  constructor(message, code = "INVALID_GMAIL") {
+    super(message);
+    this.code = code;
+    this.invalidGmail = true;
+  }
+};
+async function verifyFirebaseGoogleIdToken(idToken) {
+  const cleanToken = typeof idToken === "string" ? idToken.trim() : "";
+  if (!cleanToken || cleanToken.split(".").length !== 3) {
+    throw new GmailVerificationError(
+      "Google Sign-In verification is required. Connect a real @gmail.com account first.",
+      "GMAIL_VERIFICATION_REQUIRED"
+    );
+  }
+  const [headerB64, payloadB64, sigB64] = cleanToken.split(".");
+  let header = {};
+  let payload = {};
+  try {
+    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    throw new GmailVerificationError("Malformed Google verification token.", "INVALID_GMAIL");
+  }
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new GmailVerificationError("Invalid Google token algorithm or key ID.", "INVALID_GMAIL");
+  }
+  const certBundle = await fetchGoogleSecureTokenCerts();
+  let effectiveNowSec = certBundle.nowSec;
+  const certPem = certBundle.certs[header.kid];
+  if (!certPem) {
+    cachedGoogleCerts = null;
+    const freshBundle = await fetchGoogleSecureTokenCerts();
+    effectiveNowSec = freshBundle.nowSec;
+    if (!freshBundle.certs[header.kid]) {
+      throw new GmailVerificationError(
+        "Google Sign-In certificate could not be verified. Please reconnect Google.",
+        "INVALID_GMAIL"
+      );
+    }
+    const verifierFresh = crypto.createVerify("RSA-SHA256");
+    verifierFresh.update(`${headerB64}.${payloadB64}`);
+    if (!verifierFresh.verify(freshBundle.certs[header.kid], Buffer.from(sigB64, "base64url"))) {
+      throw new GmailVerificationError("Invalid Google Sign-In signature.", "INVALID_GMAIL");
+    }
+  } else {
+    const verifier = crypto.createVerify("RSA-SHA256");
+    verifier.update(`${headerB64}.${payloadB64}`);
+    if (!verifier.verify(certPem, Buffer.from(sigB64, "base64url"))) {
+      throw new GmailVerificationError("Invalid Google Sign-In signature.", "INVALID_GMAIL");
+    }
+  }
+  const projectId = getFirebaseProjectId();
+  const nowSec = effectiveNowSec;
+  const exp = Number(payload.exp || 0);
+  const iat = Number(payload.iat || 0);
+  const authTime = Number(payload.auth_time || 0);
+  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  if (payload.aud !== projectId || payload.iss !== `https://securetoken.google.com/${projectId}` || !sub || exp <= nowSec || iat > nowSec + 300 || authTime > nowSec + 300) {
+    throw new GmailVerificationError(
+      "Google Sign-In session expired or project mismatch. Please sign in with Google again.",
+      "GMAIL_VERIFICATION_REQUIRED"
+    );
+  }
+  const firebaseMeta = payload.firebase || {};
+  if (firebaseMeta.sign_in_provider !== "google.com") {
+    throw new GmailVerificationError(
+      "Account must be connected directly using Google Sign-In.",
+      "GMAIL_VERIFICATION_REQUIRED"
+    );
+  }
+  if (payload.email_verified !== true) {
+    throw new GmailVerificationError(
+      "Your Google account email is not verified. Use a verified Gmail account.",
+      "INVALID_GMAIL"
+    );
+  }
+  const gmailCheck = validateRealGmailAddress(payload.email);
+  if (!gmailCheck.valid) {
+    throw new GmailVerificationError(
+      gmailCheck.reason || "Only real @gmail.com Google accounts are permitted.",
+      "INVALID_GMAIL"
+    );
+  }
+  return {
+    uid: sub,
+    email: gmailCheck.email,
+    name: typeof payload.name === "string" ? payload.name.trim() : "",
+    emailVerified: true
+  };
+}
 var cachedFallbackSecret = null;
 function deriveVercelFallbackSecret() {
   try {
@@ -617,9 +933,11 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 function signAuthToken(payload, ttlSeconds = 60 * 60 * 12) {
+  const nowSec = Math.floor(Date.now() / 1e3);
   const full = {
     ...payload,
-    exp: Math.floor(Date.now() / 1e3) + ttlSeconds
+    iat: nowSec,
+    exp: nowSec + ttlSeconds
   };
   const encoded = Buffer.from(JSON.stringify(full)).toString("base64url");
   const sig = crypto.createHmac("sha256", getTokenSecret()).update(encoded).digest("base64url");
@@ -874,13 +1192,21 @@ function maskEmail(email) {
   return `${visible}@${domain}`;
 }
 function resolveUserById(uid, fallbackPayload) {
-  const user = db.prepare("SELECT id, email, username, full_name, phone, email_verified, status FROM users WHERE id = ?").get(uid);
+  const user = db.prepare(
+    "SELECT id, email, username, full_name, phone, email_verified, gmail_connected, google_uid, status FROM users WHERE id = ?"
+  ).get(uid);
   if (!user) {
     if (IS_VERCEL && fallbackPayload && fallbackPayload.uid === uid && fallbackPayload.role) {
+      const isPrivilegedRole = fallbackPayload.role !== "Customer";
+      if (isPrivilegedRole) {
+        if (!fallbackPayload.gmailConnected || (fallbackPayload.authVersion || 1) < 2 || !validateRealGmailAddress(fallbackPayload.email).valid) {
+          return null;
+        }
+      }
       if (ALLOWED_STAFF_ROLES.includes(fallbackPayload.role) && isStaffTombstoned(fallbackPayload.email, fallbackPayload.username)) {
         return null;
       }
-      const byEmail = db.prepare("SELECT id, email, username, full_name, phone, email_verified, status FROM users WHERE LOWER(email) = LOWER(?)").get(fallbackPayload.email);
+      const byEmail = db.prepare("SELECT id, email, username, full_name, phone, email_verified, gmail_connected, status FROM users WHERE LOWER(email) = LOWER(?)").get(fallbackPayload.email);
       if (byEmail) {
         if (byEmail.status !== "active") return null;
         return resolveUserById(byEmail.id);
@@ -891,15 +1217,16 @@ function resolveUserById(uid, fallbackPayload) {
           const idTaken = db.prepare("SELECT id FROM users WHERE id = ?").get(uid);
           if (!idTaken) {
             db.prepare(
-              `INSERT INTO users (id, email, username, password_hash, full_name, phone, email_verified, status)
-               VALUES (?, ?, ?, '!session-restored', ?, ?, ?, 'active')`
+              `INSERT INTO users (id, email, username, password_hash, full_name, phone, email_verified, gmail_connected, status)
+               VALUES (?, ?, ?, '!session-restored', ?, ?, ?, ?, 'active')`
             ).run(
               uid,
               fallbackPayload.email.toLowerCase(),
               cleanUsername,
               fallbackPayload.fullName || fallbackPayload.email,
               fallbackPayload.phone || "",
-              fallbackPayload.emailVerified === false ? 0 : 1
+              fallbackPayload.emailVerified === false ? 0 : 1,
+              fallbackPayload.gmailConnected ? 1 : 0
             );
             db.prepare("INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)").run(
               uid,
@@ -908,14 +1235,15 @@ function resolveUserById(uid, fallbackPayload) {
             return uid;
           }
           const info = db.prepare(
-            `INSERT INTO users (email, username, password_hash, full_name, phone, email_verified, status)
-               VALUES (?, ?, '!session-restored', ?, ?, ?, 'active')`
+            `INSERT INTO users (email, username, password_hash, full_name, phone, email_verified, gmail_connected, status)
+               VALUES (?, ?, '!session-restored', ?, ?, ?, ?, 'active')`
           ).run(
             fallbackPayload.email.toLowerCase(),
             deriveUniqueUsername(cleanUsername),
             fallbackPayload.fullName || fallbackPayload.email,
             fallbackPayload.phone || "",
-            fallbackPayload.emailVerified === false ? 0 : 1
+            fallbackPayload.emailVerified === false ? 0 : 1,
+            fallbackPayload.gmailConnected ? 1 : 0
           );
           const newId = Number(info.lastInsertRowid);
           db.prepare("INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)").run(
@@ -934,6 +1262,7 @@ function resolveUserById(uid, fallbackPayload) {
           fullName: fallbackPayload.fullName || fallbackPayload.email,
           phone: fallbackPayload.phone || "",
           emailVerified: fallbackPayload.emailVerified ?? true,
+          gmailConnected: Boolean(fallbackPayload.gmailConnected),
           role: fallbackPayload.role,
           permissions: permRows2.map((r) => r.permission)
         };
@@ -953,6 +1282,7 @@ function resolveUserById(uid, fallbackPayload) {
     fullName: user.full_name,
     phone: user.phone || "",
     emailVerified: Boolean(user.email_verified),
+    gmailConnected: Boolean(user.gmail_connected),
     role,
     permissions
   };
@@ -965,6 +1295,8 @@ function buildAuthTokenForUser(user) {
     fullName: user.fullName,
     phone: user.phone,
     emailVerified: user.emailVerified,
+    gmailConnected: Boolean(user.gmailConnected),
+    authVersion: 2,
     role: user.role
   });
 }
@@ -982,18 +1314,57 @@ authRouter.get("/bootstrap-status", (_req, res) => {
     superAdminExists: superAdminClaimed
   });
 });
-authRouter.post("/admin/bootstrap", (req, res) => {
+authRouter.post("/admin/bootstrap", async (req, res) => {
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
   if (envPasscodeSet || hasSuperAdmin()) {
     return res.status(403).json({ error: "Admin setup is already completed and locked." });
   }
-  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const rawEmail = sanitizeText(req.body?.email, 160).toLowerCase();
   const rawUsername = normalizeUsername(req.body?.username);
   const fullName = sanitizeText(req.body?.fullName, 120) || "Store Owner";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
-  if (!email || !email.includes("@")) {
-    return res.status(400).json({ error: "Valid administrator email is required." });
+  const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
+  const gmailCheck = validateRealGmailAddress(rawEmail);
+  if (!gmailCheck.valid) {
+    return res.status(400).json({
+      error: gmailCheck.reason || "Please connect a real @gmail.com account.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
   }
+  const mxOk = await verifyGmailMxRecord();
+  if (!mxOk) {
+    return res.status(400).json({
+      error: "Unable to verify Gmail domain mail servers. Check your connection and try again.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  let verifiedGoogle;
+  try {
+    verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+  } catch (err) {
+    if (err instanceof GmailVerificationError) {
+      return res.status(400).json({
+        error: err.message,
+        code: err.code,
+        invalidGmail: true
+      });
+    }
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : "Google Gmail verification failed.",
+      code: "GMAIL_VERIFICATION_REQUIRED",
+      invalidGmail: true
+    });
+  }
+  if (verifiedGoogle.email !== gmailCheck.email) {
+    return res.status(400).json({
+      error: `Email mismatch: entered ${gmailCheck.email}, but verified Google account is ${verifiedGoogle.email}.`,
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  const email = verifiedGoogle.email;
   if (rawUsername && !isValidUsername(rawUsername)) {
     return res.status(400).json({
       error: "Username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
@@ -1017,8 +1388,9 @@ authRouter.post("/admin/bootstrap", (req, res) => {
     }
     const pwHash = hashPassword(password);
     const uInfo = db.prepare(
-      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
-    ).run(email, username, pwHash, fullName);
+      `INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status)
+         VALUES (?, ?, ?, ?, 1, ?, 1, 'active')`
+    ).run(email, username, pwHash, fullName, verifiedGoogle.uid);
     const uid = Number(uInfo.lastInsertRowid);
     db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'Super Admin', ?)").run(
       uid,
@@ -1032,6 +1404,7 @@ authRouter.post("/admin/bootstrap", (req, res) => {
   });
   try {
     const uid = tx();
+    checkpointDatabase();
     const user = resolveUserById(uid);
     const token = buildAuthTokenForUser(user);
     res.status(201).json({ token, user });
@@ -1041,7 +1414,11 @@ authRouter.post("/admin/bootstrap", (req, res) => {
       return res.status(403).json({ error: "Super Admin already claimed." });
     }
     if (msg === "EMAIL_IN_USE") {
-      return res.status(409).json({ error: "Email is already registered." });
+      return res.status(409).json({
+        error: "This Gmail is already registered to another account. Use a different personal Gmail.",
+        code: "INVALID_GMAIL",
+        invalidGmail: true
+      });
     }
     if (msg === "USERNAME_IN_USE") {
       return res.status(409).json({ error: "Username is already taken." });
@@ -1117,11 +1494,12 @@ authRouter.post("/register", (req, res) => {
     verificationTokenPreview: verifyToken
   });
 });
-authRouter.post("/staff/register", (req, res) => {
+authRouter.post("/staff/register", async (req, res) => {
   const fullName = sanitizeText(req.body?.fullName, 120);
   const rawUsername = normalizeUsername(req.body?.username);
-  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const rawEmail = sanitizeText(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
   const role = "Staff";
   if (!fullName || fullName.length < 2) {
     return res.status(400).json({ error: "Staff full name is required." });
@@ -1131,15 +1509,57 @@ authRouter.post("/staff/register", (req, res) => {
       error: "Staff username must be 3\u201330 characters using letters, numbers, dots, hyphens, or underscores."
     });
   }
-  if (!email || !email.includes("@")) {
-    return res.status(400).json({ error: "Please provide a valid Gmail or email address." });
+  const gmailCheck = validateRealGmailAddress(rawEmail);
+  if (!gmailCheck.valid) {
+    return res.status(400).json({
+      error: gmailCheck.reason || "Please connect a real @gmail.com account.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
   }
+  const mxOk = await verifyGmailMxRecord();
+  if (!mxOk) {
+    return res.status(400).json({
+      error: "Unable to verify Gmail domain mail servers right now. Please try again.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  let verifiedGoogle;
+  try {
+    verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+  } catch (err) {
+    if (err instanceof GmailVerificationError) {
+      return res.status(400).json({
+        error: err.message,
+        code: err.code,
+        invalidGmail: true
+      });
+    }
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : "Google Gmail verification failed.",
+      code: "GMAIL_VERIFICATION_REQUIRED",
+      invalidGmail: true
+    });
+  }
+  if (verifiedGoogle.email !== gmailCheck.email) {
+    return res.status(400).json({
+      error: `Email mismatch: entered ${gmailCheck.email}, but Google Sign-In verified ${verifiedGoogle.email}.`,
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  const email = verifiedGoogle.email;
   if (password.length < 8) {
     return res.status(400).json({ error: "Password must be at least 8 characters long." });
   }
   const existingEmail = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
   if (existingEmail) {
-    return res.status(409).json({ error: "An account with this email already exists." });
+    return res.status(409).json({
+      error: "An account with this Gmail already exists.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
   }
   const existingUsername = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(rawUsername);
   if (existingUsername) {
@@ -1151,18 +1571,19 @@ authRouter.post("/staff/register", (req, res) => {
       "DELETE FROM deleted_staff_tombstones WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)"
     ).run(email, rawUsername);
     const uInfo = db.prepare(
-      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
-    ).run(email, rawUsername, pwHash, fullName);
+      `INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status)
+         VALUES (?, ?, ?, ?, 1, ?, 1, 'active')`
+    ).run(email, rawUsername, pwHash, fullName, verifiedGoogle.uid);
     const userId = Number(uInfo.lastInsertRowid);
     db.prepare("INSERT INTO user_roles (user_id, role) VALUES (?, ?)").run(userId, role);
     db.prepare(
       `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id, details_json)
        VALUES (?, ?, ?, 'STAFF_REGISTER', 'users', ?, ?)`
-    ).run(userId, email, role, String(userId), JSON.stringify({ username: rawUsername, role }));
+    ).run(userId, email, role, String(userId), JSON.stringify({ username: rawUsername, role, googleUid: verifiedGoogle.uid }));
     db.prepare(
       `INSERT INTO notifications (target_audience, title, message, type, link_url)
        VALUES ('admin', 'New Staff Account Created', ?, 'info', '/admin?tab=staff')`
-    ).run(`${fullName} (@${rawUsername}) registered via the Staff Login portal.`);
+    ).run(`${fullName} (@${rawUsername} \xB7 ${email}) registered via Google Gmail.`);
     return userId;
   })();
   checkpointDatabase();
@@ -1180,7 +1601,167 @@ authRouter.post("/staff/register", (req, res) => {
   });
   res.status(201).json({ token, user, staffSnapshot });
 });
-authRouter.post("/login", (req, res) => {
+authRouter.post("/google-portal-login", async (req, res) => {
+  const portal = req.body?.portal === "admin" ? "admin" : "staff";
+  const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
+  let verifiedGoogle;
+  try {
+    verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+  } catch (err) {
+    if (err instanceof GmailVerificationError) {
+      return res.status(400).json({
+        error: err.message,
+        code: err.code,
+        invalidGmail: true
+      });
+    }
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : "Google Sign-In verification failed.",
+      code: "GMAIL_VERIFICATION_REQUIRED",
+      invalidGmail: true
+    });
+  }
+  let row = db.prepare(
+    `SELECT id, email, username, status, google_uid, gmail_connected, password_hash
+       FROM users
+       WHERE LOWER(google_uid) = LOWER(?) OR LOWER(email) = LOWER(?)
+       LIMIT 1`
+  ).get(verifiedGoogle.uid, verifiedGoogle.email);
+  if (portal === "staff" && (!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
+    const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
+    if (snapPayload && snapPayload.email.toLowerCase() === verifiedGoogle.email) {
+      const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
+      if (restored) {
+        row = db.prepare(
+          "SELECT id, email, username, status, google_uid, gmail_connected, password_hash FROM users WHERE id = ?"
+        ).get(restored.id);
+      }
+    }
+  }
+  if (!row) {
+    if (portal === "admin" && !hasSuperAdmin()) {
+      return res.status(404).json({
+        error: `No Store Admin account exists yet. Complete First-Run Owner Setup with ${verifiedGoogle.email} below.`,
+        noAdminYet: true
+      });
+    }
+    return res.status(403).json({
+      error: portal === "admin" ? `Google account ${verifiedGoogle.email} is not registered as Store Admin.` : `No registered Staff account found for ${verifiedGoogle.email}. Create a Staff account first or ask Store Admin to add this Gmail.`,
+      invalidGmail: true
+    });
+  }
+  if (row.status !== "active") {
+    return res.status(403).json({ error: "This account has been suspended. Contact store support." });
+  }
+  const existingUser = resolveUserById(row.id);
+  if (!existingUser) {
+    return res.status(403).json({ error: "Account unavailable." });
+  }
+  if (portal === "admin") {
+    if (existingUser.role === "Customer") {
+      return res.status(403).json({
+        error: "Customer accounts cannot access the private Admin Dashboard.",
+        invalidGmail: true
+      });
+    }
+    if (existingUser.role !== "Super Admin" && existingUser.role !== "Admin") {
+      return res.status(403).json({
+        error: "Staff accounts must sign in using the dedicated Staff Portal (/staff/login)."
+      });
+    }
+  }
+  if (portal === "staff") {
+    if (existingUser.role === "Customer") {
+      return res.status(403).json({
+        error: "Customer accounts cannot access the Staff Operations Portal.",
+        invalidGmail: true
+      });
+    }
+    if (existingUser.role === "Super Admin" || existingUser.role === "Admin") {
+      return res.status(403).json({
+        error: "Please sign in to the Store Admin Console via /admin/login."
+      });
+    }
+  }
+  if (!row.gmail_connected || row.google_uid !== verifiedGoogle.uid) {
+    db.prepare(
+      "UPDATE users SET google_uid = ?, gmail_connected = 1, email_verified = 1, updated_at = datetime('now') WHERE id = ?"
+    ).run(verifiedGoogle.uid, row.id);
+    checkpointDatabase();
+  }
+  const user = resolveUserById(row.id);
+  const token = buildAuthTokenForUser(user);
+  db.prepare(
+    `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id)
+     VALUES (?, ?, ?, ?, 'users', ?)`
+  ).run(
+    user.id,
+    user.email,
+    user.role,
+    portal === "admin" ? "ADMIN_GOOGLE_LOGIN" : "STAFF_GOOGLE_LOGIN",
+    String(user.id)
+  );
+  let staffSnapshot;
+  if (portal === "staff") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+    }
+  }
+  res.json({ token, user, ...staffSnapshot ? { staffSnapshot } : {} });
+});
+authRouter.post("/staff/connect-gmail", async (req, res) => {
+  const identifier = sanitizeText(
+    req.body?.identifier ?? req.body?.email ?? req.body?.username,
+    160
+  ).toLowerCase().replace(/^@+/, "");
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
+  if (!identifier || !password) {
+    return res.status(400).json({ error: "Staff username/Gmail and password are required." });
+  }
+  let verifiedGoogle;
+  try {
+    verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+  } catch (err) {
+    if (err instanceof GmailVerificationError) {
+      return res.status(400).json({ error: err.message, code: err.code, invalidGmail: true });
+    }
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : "Google verification failed.",
+      code: "GMAIL_VERIFICATION_REQUIRED",
+      invalidGmail: true
+    });
+  }
+  const row = db.prepare("SELECT id, email, password_hash, status FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  if (!row || !verifyPassword(password, row.password_hash)) {
+    return res.status(401).json({ error: "Invalid staff username/Gmail or password." });
+  }
+  if (row.status !== "active") {
+    return res.status(403).json({ error: "This staff account has been suspended." });
+  }
+  if (row.email.toLowerCase() !== verifiedGoogle.email) {
+    return res.status(400).json({
+      error: `Gmail mismatch: this staff account is registered to ${row.email}, not ${verifiedGoogle.email}. Please sign in with the matching Google account.`,
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  const candidateUser = resolveUserById(row.id);
+  if (!candidateUser || !ALLOWED_STAFF_ROLES.includes(candidateUser.role)) {
+    return res.status(403).json({ error: "Only Staff accounts can connect via Staff Portal." });
+  }
+  db.prepare(
+    "UPDATE users SET google_uid = ?, gmail_connected = 1, email_verified = 1, updated_at = datetime('now') WHERE id = ?"
+  ).run(verifiedGoogle.uid, row.id);
+  checkpointDatabase();
+  const user = resolveUserById(row.id);
+  const token = buildAuthTokenForUser(user);
+  const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+  const staffSnapshot = fullRow ? buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0 : void 0;
+  res.json({ token, user, ...staffSnapshot ? { staffSnapshot } : {} });
+});
+authRouter.post("/login", async (req, res) => {
   const identifier = sanitizeText(
     req.body?.identifier ?? req.body?.email ?? req.body?.username,
     160
@@ -1193,7 +1774,7 @@ authRouter.post("/login", (req, res) => {
   const envPasscode = process.env.ADMIN_PASSCODE?.trim();
   if (portal === "admin" && envPasscode && password === envPasscode) {
     const existingAdmin = db.prepare(
-      "SELECT u.id, u.email, u.username, u.status FROM users u JOIN user_roles ur ON ur.user_id = u.id WHERE ur.role IN ('Super Admin', 'Admin') ORDER BY u.id ASC LIMIT 1"
+      "SELECT u.id, u.email, u.username, u.status, u.gmail_connected FROM users u JOIN user_roles ur ON ur.user_id = u.id WHERE ur.role IN ('Super Admin', 'Admin') ORDER BY u.id ASC LIMIT 1"
     ).get();
     const matchesExistingAdmin = existingAdmin && (existingAdmin.email.toLowerCase() === identifier || existingAdmin.username && existingAdmin.username.toLowerCase() === identifier);
     if (existingAdmin && !matchesExistingAdmin) {
@@ -1203,12 +1784,33 @@ authRouter.post("/login", (req, res) => {
     }
     let targetAdminId = existingAdmin?.id;
     if (!targetAdminId) {
-      if (!identifier.includes("@")) {
+      const gmailCheck = validateRealGmailAddress(identifier);
+      if (!gmailCheck.valid) {
         return res.status(400).json({
-          error: "Please enter a valid Gmail or email address for initial Admin login."
+          error: gmailCheck.reason || "Please use a real @gmail.com address for Admin.",
+          code: "INVALID_GMAIL",
+          invalidGmail: true
         });
       }
-      const existingUser = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(identifier);
+      const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
+      let verifiedGoogle;
+      try {
+        verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : "Connect your real Gmail via Google Sign-In first.",
+          code: "GMAIL_VERIFICATION_REQUIRED",
+          invalidGmail: true
+        });
+      }
+      if (verifiedGoogle.email !== gmailCheck.email) {
+        return res.status(400).json({
+          error: `Email mismatch: entered ${gmailCheck.email}, but verified Google account is ${verifiedGoogle.email}.`,
+          code: "INVALID_GMAIL",
+          invalidGmail: true
+        });
+      }
+      const existingUser = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(verifiedGoogle.email);
       if (existingUser) {
         return res.status(403).json({
           error: "Customer accounts cannot access the private Admin Dashboard."
@@ -1218,10 +1820,10 @@ authRouter.post("/login", (req, res) => {
         if (hasSuperAdmin()) {
           throw new Error("SINGLE_ADMIN_EXISTS");
         }
-        const username = deriveUniqueUsername(identifier.split("@")[0] || "admin");
+        const username = deriveUniqueUsername(verifiedGoogle.email.split("@")[0] || "admin");
         const uInfo = db.prepare(
-          "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, 'Store Admin', 1, 'active')"
-        ).run(identifier, username, hashPassword(password));
+          "INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status) VALUES (?, ?, ?, 'Store Admin', 1, ?, 1, 'active')"
+        ).run(verifiedGoogle.email, username, hashPassword(password), verifiedGoogle.uid);
         const newId = Number(uInfo.lastInsertRowid);
         db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'Super Admin', ?)").run(
           newId,
@@ -1239,7 +1841,7 @@ authRouter.post("/login", (req, res) => {
   let row = db.prepare("SELECT id, password_hash, status FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
   if (portal === "staff" && (!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
     const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
-    if (snapPayload && (snapPayload.email === identifier || snapPayload.username === identifier)) {
+    if (snapPayload && validateRealGmailAddress(snapPayload.email).valid && (snapPayload.email === identifier || snapPayload.username === identifier)) {
       const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
       if (restored) {
         row = db.prepare("SELECT id, password_hash, status FROM users WHERE id = ?").get(restored.id);
@@ -1267,6 +1869,14 @@ authRouter.post("/login", (req, res) => {
         error: "Staff accounts must sign in using the dedicated Staff Portal (/staff/login)."
       });
     }
+    if (!user.gmailConnected || !validateRealGmailAddress(user.email).valid) {
+      return res.status(403).json({
+        error: "Admin account must be verified and connected to a real @gmail.com account via Google Sign-In.",
+        requiresGmailLink: true,
+        expectedEmail: user.email,
+        invalidGmail: true
+      });
+    }
   }
   if (portal === "staff") {
     if (user.role === "Customer") {
@@ -1277,6 +1887,13 @@ authRouter.post("/login", (req, res) => {
     if (user.role === "Super Admin" || user.role === "Admin") {
       return res.status(403).json({
         error: "Please sign in to the Store Admin Console via /admin/login."
+      });
+    }
+    if (!user.gmailConnected || !validateRealGmailAddress(user.email).valid) {
+      return res.status(403).json({
+        error: `Please verify and connect your real Gmail (${user.email}) via Google Sign-In to activate your Staff account.`,
+        requiresGmailLink: true,
+        expectedEmail: user.email
       });
     }
   }
@@ -5485,7 +6102,7 @@ adminRouter.get("/reports", requirePermission("reports.export"), (req, res) => {
 });
 function queryStaffMembersWithSnapshots() {
   const rows = db.prepare(
-    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.password_hash, u.created_at, ur.role
+    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.gmail_connected, u.google_uid, u.password_hash, u.created_at, ur.role
        FROM users u
        JOIN user_roles ur ON ur.user_id = u.id
        WHERE ur.role IN ('Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
@@ -5498,7 +6115,7 @@ function queryStaffMembersWithSnapshots() {
 }
 adminRouter.get("/staff", requirePermission("staff.manage"), (_req, res) => {
   const staff = db.prepare(
-    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.created_at, ur.role
+    `SELECT u.id, u.email, u.username, u.full_name, u.status, u.gmail_connected, u.created_at, ur.role
        FROM users u
        JOIN user_roles ur ON ur.user_id = u.id
        WHERE ur.role IN ('Super Admin', 'Admin')
@@ -5514,11 +6131,12 @@ adminRouter.get("/staff", requirePermission("staff.manage"), (_req, res) => {
   ).all();
   res.json({ staff, staffMembers, permissionsMatrix, singleAdminOnly: true });
 });
-adminRouter.post("/staff-members", requirePermission("staff.manage"), (req, res) => {
+adminRouter.post("/staff-members", requirePermission("staff.manage"), async (req, res) => {
   const fullName = sanitizeText(req.body?.fullName, 120);
   const username = sanitizeText(req.body?.username, 40).toLowerCase().replace(/^@+/, "");
-  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const rawEmail = sanitizeText(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
   const requestedRole = String(req.body?.role || "Staff");
   const role = ALLOWED_STAFF_ROLES.includes(requestedRole) ? requestedRole : "Staff";
   if (!fullName || fullName.length < 2) {
@@ -5529,15 +6147,59 @@ adminRouter.post("/staff-members", requirePermission("staff.manage"), (req, res)
       error: "Staff username must be 3\u201330 characters (letters, numbers, dots, hyphens, or underscores)."
     });
   }
-  if (!email || !email.includes("@")) {
-    return res.status(400).json({ error: "Valid staff Gmail or email address is required." });
+  const gmailCheck = validateRealGmailAddress(rawEmail);
+  if (!gmailCheck.valid) {
+    return res.status(400).json({
+      error: gmailCheck.reason || "Valid real @gmail.com address is required.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  const mxOk = await verifyGmailMxRecord();
+  if (!mxOk) {
+    return res.status(400).json({
+      error: "Unable to verify Gmail domain mail servers right now.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
+  }
+  let verifiedGoogleUid = "";
+  let gmailConnected = 0;
+  let email = gmailCheck.email;
+  if (firebaseIdToken) {
+    try {
+      const verified = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+      if (verified.email !== gmailCheck.email) {
+        return res.status(400).json({
+          error: `Gmail mismatch: entered ${gmailCheck.email}, but verified Google account is ${verified.email}.`,
+          code: "INVALID_GMAIL",
+          invalidGmail: true
+        });
+      }
+      verifiedGoogleUid = verified.uid;
+      gmailConnected = 1;
+      email = verified.email;
+    } catch (err) {
+      if (err instanceof GmailVerificationError) {
+        return res.status(400).json({ error: err.message, code: err.code, invalidGmail: true });
+      }
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Google verification failed.",
+        code: "INVALID_GMAIL",
+        invalidGmail: true
+      });
+    }
   }
   if (password.length < 8) {
     return res.status(400).json({ error: "Staff password must be at least 8 characters." });
   }
   const emailConflict = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(email);
   if (emailConflict) {
-    return res.status(409).json({ error: "That email is already registered." });
+    return res.status(409).json({
+      error: "That Gmail address is already registered.",
+      code: "INVALID_GMAIL",
+      invalidGmail: true
+    });
   }
   const usernameConflict = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(username);
   if (usernameConflict) {
@@ -5549,8 +6211,9 @@ adminRouter.post("/staff-members", requirePermission("staff.manage"), (req, res)
       "DELETE FROM deleted_staff_tombstones WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)"
     ).run(email, username);
     const info = db.prepare(
-      "INSERT INTO users (email, username, password_hash, full_name, email_verified, status) VALUES (?, ?, ?, ?, 1, 'active')"
-    ).run(email, username, pwHash, fullName);
+      `INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`
+    ).run(email, username, pwHash, fullName, gmailConnected, verifiedGoogleUid, gmailConnected);
     const uid = Number(info.lastInsertRowid);
     db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, ?, ?)").run(
       uid,
@@ -5560,11 +6223,16 @@ adminRouter.post("/staff-members", requirePermission("staff.manage"), (req, res)
     return uid;
   })();
   checkpointDatabase();
-  logAudit(req, "CREATE_STAFF_ACCOUNT", "users", String(staffId), { username, email, role });
+  logAudit(req, "CREATE_STAFF_ACCOUNT", "users", String(staffId), {
+    username,
+    email,
+    role,
+    gmailConnected: Boolean(gmailConnected)
+  });
   const createdMember = queryStaffMembersWithSnapshots().find((m) => m.id === staffId) || null;
   res.status(201).json({
     id: staffId,
-    message: `Staff account @${username} created.`,
+    message: gmailConnected ? `Staff account @${username} created & connected to ${email}.` : `Staff account @${username} created. Staff must verify ${email} via Google Sign-In on first login.`,
     staffMember: createdMember
   });
 });

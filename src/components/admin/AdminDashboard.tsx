@@ -58,6 +58,7 @@ import {
 } from '../../lib/storeVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
+import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import {
   AdminCustomersModule,
   AdminPaymentsModule,
@@ -138,9 +139,17 @@ export function AdminDashboard() {
         }
 
         const deletedMap = getStaffDeletedMap();
+        const invalidCloudKeys = isBootstrapAdmin
+          ? cloudStaffAccounts
+              .filter((c) => !validateRealGmailAddress(c.email).valid)
+              .map((c) => c.staffKey)
+          : [];
+        if (isBootstrapAdmin && invalidCloudKeys.length > 0) {
+          void deleteStaffAccountsFromCloud(invalidCloudKeys).catch(() => {});
+        }
         const cloudEntries = isBootstrapAdmin
           ? cloudStaffAccounts
-              .filter((c) => !(c.staffKey in deletedMap))
+              .filter((c) => !(c.staffKey in deletedMap) && validateRealGmailAddress(c.email).valid)
               .map((c) => ({
                 fullName: c.fullName,
                 username: c.username,
@@ -164,6 +173,7 @@ export function AdminDashboard() {
         const missingSnapshots = Object.values(vault)
           .filter(
             (v) =>
+              validateRealGmailAddress(v.email).valid &&
               !(v.staffKey in deletedMap) &&
               !dbEmails.has(v.email.toLowerCase()) &&
               !dbUsernames.has(v.username.toLowerCase())

@@ -1,3 +1,5 @@
+import { validateRealGmailAddress } from '../shared/gmail.ts';
+
 export interface AdminStaffVaultEntry {
   staffKey: string;
   fullName: string;
@@ -13,8 +15,25 @@ const ADMIN_VAULT_KEY = 'dtb_admin_staff_vault';
 const ADMIN_DELETED_KEY = 'dtb_admin_staff_deleted';
 const ADMIN_PENDING_CLOUD_DELETES_KEY = 'dtb_admin_staff_pending_cloud_deletes';
 const STAFF_SELF_SNAPSHOTS_KEY = 'dtb_staff_self_snapshots';
+const STAFF_VAULT_GMAIL_RESET_FLAG = 'dtb_staff_vault_gmail_reset_v1';
 
 const ALLOWED_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
+
+export function ensureStaffVaultGmailReset(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (window.localStorage.getItem(STAFF_VAULT_GMAIL_RESET_FLAG) === '1') return;
+    window.localStorage.removeItem(ADMIN_VAULT_KEY);
+    window.localStorage.removeItem(ADMIN_DELETED_KEY);
+    window.localStorage.removeItem(ADMIN_PENDING_CLOUD_DELETES_KEY);
+    window.localStorage.removeItem(STAFF_SELF_SNAPSHOTS_KEY);
+    window.localStorage.setItem(STAFF_VAULT_GMAIL_RESET_FLAG, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+ensureStaffVaultGmailReset();
 
 export function deriveStaffDocKey(username?: string | null, email?: string | null): string {
   const raw = String(username || '')
@@ -119,6 +138,7 @@ export function upsertAdminStaffVault(
       : 'Staff';
     const status: 'active' | 'suspended' = m.status === 'suspended' ? 'suspended' : 'active';
     if (!snap || !email || !username || !fullName) continue;
+    if (!validateRealGmailAddress(email).valid) continue;
 
     const staffKey = deriveStaffDocKey(username, email);
     if (staffKey in deleted) continue;

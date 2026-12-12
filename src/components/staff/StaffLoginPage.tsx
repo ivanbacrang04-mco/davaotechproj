@@ -1,15 +1,35 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, ShieldAlert, UserCheck, UserPlus } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  MailCheck,
+  ShieldAlert,
+  UserCheck,
+  UserPlus,
+} from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
+import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch } from '../../lib/api.ts';
 import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
+import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
+import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
 import type { UserSession } from '../../shared/types.ts';
 
 const STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'];
 
+type ApiErr = Error & {
+  invalidGmail?: boolean;
+  requiresGmailLink?: boolean;
+  expectedEmail?: string;
+};
+
 export function StaffLoginPage() {
   const { user, loginSession, logoutSession, navigate, notify } = useApp();
+  const { loginWithGoogle } = useFirebase();
   const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -28,6 +48,19 @@ export function StaffLoginPage() {
   const [resetHint, setResetHint] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
+  const [googleProof, setGoogleProof] = useState<{ token: string; email: string } | null>(null);
+  const [pendingGmailLink, setPendingGmailLink] = useState<{
+    identifier: string;
+    expectedEmail: string;
+  } | null>(null);
+  const [invalidModal, setInvalidModal] = useState<{
+    open: boolean;
+    title?: string;
+    message: string;
+    attemptedEmail?: string;
+    actionType?: 'register' | 'login' | 'link';
+  }>({ open: false, message: '' });
 
   useEffect(() => {
     if (user && STAFF_ROLES.includes(user.role)) {
@@ -35,9 +68,170 @@ export function StaffLoginPage() {
     }
   }, [user, navigate]);
 
+  const openInvalidModal = (
+    message: string,
+    attemptedEmail?: string,
+    title?: string,
+    actionType: 'register' | 'login' | 'link' = 'login'
+  ) => {
+    setInvalidModal({
+      open: true,
+      title: title || 'Invalid or Unverified Gmail Account',
+      message,
+      attemptedEmail,
+      actionType,
+    });
+  };
+
+  const handleConnectGoogleForRegister = async () => {
+    setError('');
+    setConnectingGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        setGoogleProof(null);
+        openInvalidModal(
+          check.reason || 'This Google account does not have a valid real @gmail.com address.',
+          rawEmail || undefined,
+          'Invalid Google Gmail Rejected',
+          'register'
+        );
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      setGoogleProof({ token: idToken, email: check.email });
+      setRegEmail(check.email);
+      if (!regFullName.trim() && fbUser.displayName) {
+        setRegFullName(fbUser.displayName);
+      }
+      setInvalidModal((prev) => ({ ...prev, open: false }));
+      notify(`Verified Gmail connected: ${check.email}`, 'success');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Google Sign-In cancelled or failed.');
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleGooglePortalLogin = async () => {
+    setError('');
+    setConnectingGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        openInvalidModal(
+          check.reason || 'Only real, active @gmail.com accounts can access the Staff Portal.',
+          rawEmail || undefined,
+          'Invalid Google Gmail Rejected',
+          'login'
+        );
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      const restoreSnapshot = findStaffSelfSnapshot(check.email);
+      const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+        '/api/auth/google-portal-login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            portal: 'staff',
+            firebaseIdToken: idToken,
+            ...(restoreSnapshot ? { restoreSnapshot } : {}),
+          }),
+        }
+      );
+      if (res.staffSnapshot) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
+      loginSession(res.token, res.user);
+      notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
+      navigate('/staff');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Google Staff Sign-In failed.';
+      if (apiErr.invalidGmail) {
+        openInvalidModal(msg, undefined, 'Staff Gmail Verification Failed', 'login');
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleCompletePendingGmailLink = async () => {
+    if (!pendingGmailLink) return;
+    setError('');
+    setConnectingGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        openInvalidModal(
+          check.reason || 'Must verify with a real @gmail.com Google account.',
+          rawEmail || undefined,
+          'Invalid Gmail Account',
+          'link'
+        );
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
+        '/api/auth/staff/connect-gmail',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier: pendingGmailLink.identifier,
+            password,
+            firebaseIdToken: idToken,
+          }),
+        }
+      );
+      if (res.staffSnapshot) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
+      setPendingGmailLink(null);
+      setInvalidModal((prev) => ({ ...prev, open: false }));
+      loginSession(res.token, res.user);
+      notify(`Gmail ${res.user.email} verified & linked. Welcome!`, 'success');
+      navigate('/staff');
+    } catch (err: unknown) {
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to connect Google Gmail.';
+      if (apiErr.invalidGmail) {
+        openInvalidModal(msg, pendingGmailLink.expectedEmail, 'Gmail Mismatch / Invalid', 'link');
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setPendingGmailLink(null);
+
+    const trimmedId = identifier.trim().toLowerCase();
+    if (trimmedId.includes('@')) {
+      const check = validateRealGmailAddress(trimmedId);
+      if (!check.valid) {
+        openInvalidModal(
+          check.reason || 'Please use a valid, real @gmail.com address.',
+          trimmedId,
+          'Invalid Staff Gmail Rejected',
+          'login'
+        );
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
       const restoreSnapshot = findStaffSelfSnapshot(identifier);
@@ -60,7 +254,29 @@ export function StaffLoginPage() {
       notify(`Signed in to Staff Portal (@${res.user.username || res.user.fullName}).`, 'success');
       navigate('/staff');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Invalid staff credentials.');
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Invalid staff credentials.';
+      if (apiErr.requiresGmailLink) {
+        setPendingGmailLink({
+          identifier,
+          expectedEmail: apiErr.expectedEmail || identifier,
+        });
+        openInvalidModal(
+          msg,
+          apiErr.expectedEmail || identifier,
+          'Verify & Connect Your Real Gmail',
+          'link'
+        );
+      } else if (apiErr.invalidGmail) {
+        openInvalidModal(
+          msg,
+          trimmedId.includes('@') ? trimmedId : undefined,
+          'Invalid Staff Gmail Account',
+          'login'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -69,10 +285,34 @@ export function StaffLoginPage() {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+
+    const targetEmail = (googleProof?.email || regEmail).trim().toLowerCase();
+    const check = validateRealGmailAddress(targetEmail);
+    if (!check.valid) {
+      openInvalidModal(
+        check.reason || 'Only real, active @gmail.com accounts can register as Staff.',
+        targetEmail || undefined,
+        'Invalid Staff Gmail Rejected',
+        'register'
+      );
+      return;
+    }
+
+    if (!googleProof?.token || googleProof.email !== check.email) {
+      openInvalidModal(
+        `You must connect & verify ${check.email} via Google Sign-In before creating a Staff account.`,
+        check.email,
+        'Google Gmail Connection Required',
+        'register'
+      );
+      return;
+    }
+
     if (regPassword !== regConfirmPw) {
       setError('Passwords do not match.');
       return;
     }
+
     setSubmitting(true);
     try {
       const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string }>(
@@ -82,8 +322,9 @@ export function StaffLoginPage() {
           body: JSON.stringify({
             fullName: regFullName,
             username: regUsername,
-            email: regEmail,
+            email: check.email,
             password: regPassword,
+            firebaseIdToken: googleProof.token,
           }),
         }
       );
@@ -91,10 +332,16 @@ export function StaffLoginPage() {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
       }
       loginSession(res.token, res.user);
-      notify(`Staff account @${res.user.username} created and signed in.`, 'success');
+      notify(`Staff account @${res.user.username} connected to ${res.user.email}.`, 'success');
       navigate('/staff');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to create staff account.');
+      const apiErr = err as ApiErr;
+      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to create staff account.';
+      if (apiErr.invalidGmail) {
+        openInvalidModal(msg, check.email, 'Invalid or Unverified Gmail', 'register');
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -152,7 +399,7 @@ export function StaffLoginPage() {
     return (
       <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
         <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-4 text-center">
-          <ShieldAlert className="w-6 h-6 text-[#0088FF] mx-auto" />
+          <ShieldAlert className="w-5 h-5 text-[#0088FF] mx-auto" />
           <h1 className="font-display text-xl font-bold text-white">Signed In as Store Admin</h1>
           <p className="text-xs text-slate-400">
             You are currently authenticated as <strong>{user.fullName}</strong> ({user.role}). Use the full Admin Console or sign out to log into a Staff account.
@@ -207,7 +454,7 @@ export function StaffLoginPage() {
                   Forgot Staff Password
                 </h1>
                 <p className="text-xs text-slate-400">
-                  Enter your assigned Staff Username or Gmail / Email to generate a reset code.
+                  Enter your assigned Staff Username or verified Gmail address to generate a reset code.
                 </p>
               </div>
 
@@ -227,14 +474,14 @@ export function StaffLoginPage() {
                 <form onSubmit={handleForgotRequest} className="space-y-4">
                   <div>
                     <label className="block text-xs text-slate-300 mb-1">
-                      Staff Username or Gmail / Email
+                      Staff Username or Verified Gmail
                     </label>
                     <input
                       type="text"
                       required
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="staff_juan or staff@gmail.com"
+                      placeholder="staff_juan or juan@gmail.com"
                       className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
                     />
                   </div>
@@ -310,13 +557,13 @@ export function StaffLoginPage() {
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
                   <UserPlus className="w-3.5 h-3.5" />
-                  New Staff Registration
+                  New Staff Registration · Real Gmail Required
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
                   Create Staff Account
                 </h1>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Direct access to Inventory, Sales & Orders, Payments, and Customer Inquiries.
+                  Connect an authentic <span className="font-mono text-slate-200">@gmail.com</span> account via Google Sign-In. Fake or unverified emails are automatically rejected.
                 </p>
               </div>
 
@@ -325,6 +572,43 @@ export function StaffLoginPage() {
                   {error}
                 </div>
               )}
+
+              <div className="p-3.5 rounded-xl bg-[#07090E] border border-emerald-500/30 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <MailCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    Step 1: Verify Google Gmail
+                  </span>
+                  {googleProof && (
+                    <span className="text-[11px] font-medium text-emerald-400 inline-flex items-center gap-1">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Connected
+                    </span>
+                  )}
+                </div>
+                {googleProof ? (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-mono text-emerald-300 truncate">{googleProof.email}</span>
+                    <button
+                      type="button"
+                      disabled={connectingGoogle}
+                      onClick={handleConnectGoogleForRegister}
+                      className="text-[11px] text-emerald-400 hover:underline shrink-0"
+                    >
+                      Switch Gmail
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={connectingGoogle}
+                    onClick={handleConnectGoogleForRegister}
+                    className="w-full py-2.5 px-3 rounded-lg bg-white text-[#07090E] text-xs font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    {connectingGoogle ? 'Connecting Google...' : 'Connect Real Gmail via Google Sign-In'}
+                  </button>
+                )}
+              </div>
 
               <form onSubmit={handleRegister} className="space-y-3.5">
                 <div>
@@ -351,14 +635,19 @@ export function StaffLoginPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-300 mb-1">Gmail / Email *</label>
+                    <label className="block text-xs text-slate-300 mb-1">Verified Gmail *</label>
                     <input
                       type="email"
                       required
                       value={regEmail}
+                      readOnly={Boolean(googleProof)}
                       onChange={(e) => setRegEmail(e.target.value)}
-                      placeholder="staff@gmail.com"
-                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
+                      placeholder="Connect Google above"
+                      className={`w-full bg-[#07090E] border rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none ${
+                        googleProof
+                          ? 'border-emerald-500/40 text-emerald-200'
+                          : 'border-white/15 focus:border-emerald-400'
+                      }`}
                     />
                   </div>
                 </div>
@@ -424,7 +713,7 @@ export function StaffLoginPage() {
                   disabled={submitting}
                   className="w-full py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-500 disabled:opacity-50"
                 >
-                  {submitting ? 'Creating Staff Account...' : 'Create Staff Account'}
+                  {submitting ? 'Verifying & Creating...' : 'Create Staff Account'}
                 </button>
               </form>
 
@@ -453,13 +742,13 @@ export function StaffLoginPage() {
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
                   <UserCheck className="w-3.5 h-3.5" />
-                  Staff Operations Portal · Inventory, Sales & Payments
+                  Staff Operations Portal · Connected Gmail Only
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
                   Store Staff Sign In
                 </h1>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Sign in with your Staff Username or Gmail / Email, or create a Staff account below.
+                  Sign in with your Google-connected Staff Gmail, or create a verified Staff account below.
                 </p>
               </div>
 
@@ -469,10 +758,49 @@ export function StaffLoginPage() {
                 </div>
               )}
 
+              {pendingGmailLink && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 space-y-2.5 text-xs">
+                  <p className="font-semibold text-amber-200">
+                    Connect Your Real Gmail to Activate Account
+                  </p>
+                  <p className="text-slate-300 leading-relaxed">
+                    Your account requires Google verification matching{' '}
+                    <span className="font-mono text-white">{pendingGmailLink.expectedEmail}</span>.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={connectingGoogle}
+                    onClick={handleCompletePendingGmailLink}
+                    className="w-full py-2 px-3 rounded-lg bg-amber-400 text-[#07090E] font-semibold hover:bg-amber-300 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    <MailCheck className="w-3.5 h-3.5" />
+                    {connectingGoogle ? 'Connecting Google...' : 'Verify Gmail via Google Sign-In'}
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={connectingGoogle || submitting}
+                onClick={handleGooglePortalLogin}
+                className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+              >
+                <MailCheck className="w-4 h-4 text-emerald-600" />
+                {connectingGoogle ? 'Verifying Google Gmail...' : 'Sign in with Connected Gmail (Google)'}
+              </button>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-white/10" />
+                <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-slate-500">
+                  or username &amp; password
+                </span>
+                <div className="flex-grow border-t border-white/10" />
+              </div>
+
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">
-                    Staff Username or Gmail / Email
+                    Staff Username or Verified Gmail
                   </label>
                   <input
                     type="text"
@@ -517,7 +845,7 @@ export function StaffLoginPage() {
                 </div>
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || connectingGoogle}
                   className="w-full py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-500 disabled:opacity-50"
                 >
                   {submitting ? 'Verifying...' : 'Sign In to Staff Portal'}
@@ -533,7 +861,7 @@ export function StaffLoginPage() {
                 className="w-full py-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-sm font-semibold hover:bg-emerald-500/20 inline-flex items-center justify-center gap-2"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                Create Account
+                Create Account (Real Gmail Required)
               </button>
 
               <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
@@ -550,6 +878,22 @@ export function StaffLoginPage() {
           )}
         </div>
       </div>
+
+      <InvalidGmailModal
+        open={invalidModal.open}
+        title={invalidModal.title}
+        message={invalidModal.message}
+        attemptedEmail={invalidModal.attemptedEmail}
+        onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
+        connectingGoogle={connectingGoogle}
+        onConnectGoogle={
+          invalidModal.actionType === 'register'
+            ? handleConnectGoogleForRegister
+            : invalidModal.actionType === 'link'
+            ? handleCompletePendingGmailLink
+            : handleGooglePortalLogin
+        }
+      />
     </div>
   );
 }

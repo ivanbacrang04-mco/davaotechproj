@@ -1801,11 +1801,11 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
       <div className="bg-[#12161E] border border-white/12 rounded-xl p-8 space-y-6">
         <div className="flex items-start gap-4">
           {isPaid || isCashOrder ? (
-            <CheckCircle2 className="w-7 h-7 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
           ) : order.payment_status === 'Pending' ? (
-            <Clock className="w-7 h-7 text-amber-400 shrink-0" />
+            <Clock className="w-5 h-5 text-amber-400 shrink-0" />
           ) : (
-            <XCircle className="w-7 h-7 text-red-400 shrink-0" />
+            <XCircle className="w-5 h-5 text-red-400 shrink-0" />
           )}
           <div>
             <p className="text-xs font-mono text-slate-400">

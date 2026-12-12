@@ -109,10 +109,16 @@ export function initializeDatabase(): void {
       ON deleted_staff_tombstones(email COLLATE NOCASE);
   `);
 
-  // Migrate users table cleanly to support sign-in by username
+  // Migrate users table cleanly to support sign-in by username and verified Google Gmail connection
   const userCols = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
   if (!userCols.some((c) => c.name === 'username')) {
     db.exec('ALTER TABLE users ADD COLUMN username TEXT;');
+  }
+  if (!userCols.some((c) => c.name === 'google_uid')) {
+    db.exec("ALTER TABLE users ADD COLUMN google_uid TEXT DEFAULT '';");
+  }
+  if (!userCols.some((c) => c.name === 'gmail_connected')) {
+    db.exec('ALTER TABLE users ADD COLUMN gmail_connected INTEGER NOT NULL DEFAULT 0;');
   }
   db.exec(
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE) WHERE username IS NOT NULL;'
@@ -242,11 +248,45 @@ export function initializeDatabase(): void {
   seedRolePermissions();
   seedStoreSettings();
   seedCatalogAndDemoData();
+  enforceAdminStaffRealGmailReset();
 
   db.exec(`
     INSERT OR IGNORE INTO product_categories (product_id, category_id)
     SELECT id, category_id FROM products WHERE category_id IS NOT NULL;
   `);
+}
+
+function enforceAdminStaffRealGmailReset(): void {
+  const done = db
+    .prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'admin_staff_gmail_reset_v1'")
+    .get() as { setting_value: string } | undefined;
+  if (done) return;
+
+  db.transaction(() => {
+    const legacyAccounts = db
+      .prepare(
+        `SELECT DISTINCT u.id
+         FROM users u
+         JOIN user_roles ur ON ur.user_id = u.id
+         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+      )
+      .all() as { id: number }[];
+
+    const delUser = db.prepare('DELETE FROM users WHERE id = ?');
+    for (const acc of legacyAccounts) {
+      delUser.run(acc.id);
+    }
+    db.prepare('DELETE FROM deleted_staff_tombstones').run();
+    db.prepare(
+      `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
+       VALUES ('admin_staff_gmail_reset_v1', '1', datetime('now'))`
+    ).run();
+    db.prepare(
+      `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
+       VALUES ('gmail_reset_epoch', ?, datetime('now'))`
+    ).run(String(Math.floor(Date.now() / 1000)));
+  })();
+  checkpointDatabase();
 }
 
 function seedRolePermissions(): void {

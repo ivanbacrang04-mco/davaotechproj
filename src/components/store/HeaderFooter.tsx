@@ -326,7 +326,7 @@ export function CartDrawer() {
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
           {cart.length === 0 ? (
             <div className="py-16 text-center space-y-4">
-              <ShoppingCart className="w-6 h-6 text-slate-600 mx-auto" />
+              <ShoppingCart className="w-5 h-5 text-slate-600 mx-auto" />
               <p className="text-sm text-slate-300">Your hardware cart is empty.</p>
               <button
                 onClick={() => {

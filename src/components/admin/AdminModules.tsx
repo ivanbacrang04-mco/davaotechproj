@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   Landmark,
+  MailCheck,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -49,6 +50,8 @@ import {
   saveAdminSettingsVault,
 } from '../../lib/storeVault.ts';
 import { ProductImage } from '../BrandMark.tsx';
+import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
+import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import type { Product } from '../../shared/types.ts';
 
 export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boolean; canRefund: boolean }) {
@@ -814,7 +817,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                         />
                       ) : (
                         <div className="text-center text-slate-500">
-                          <QrCode className="w-6 h-6 mx-auto mb-1" />
+                          <QrCode className="w-5 h-5 mx-auto mb-1" />
                           <span className="text-[10px] block">No QR Code</span>
                         </div>
                       )}
@@ -921,7 +924,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                         />
                       ) : (
                         <div className="text-center text-slate-500">
-                          <QrCode className="w-6 h-6 mx-auto mb-1" />
+                          <QrCode className="w-5 h-5 mx-auto mb-1" />
                           <span className="text-[10px] block">No QR Code</span>
                         </div>
                       )}
@@ -1460,6 +1463,14 @@ export function AdminStaffModule() {
   const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [showStaffConfirmPassword, setShowStaffConfirmPassword] = useState(false);
   const [creatingStaff, setCreatingStaff] = useState(false);
+  const [staffGoogleProof, setStaffGoogleProof] = useState<{ token: string; email: string } | null>(null);
+  const [verifyingStaffGoogle, setVerifyingStaffGoogle] = useState(false);
+  const [invalidModal, setInvalidModal] = useState<{
+    open: boolean;
+    title?: string;
+    message: string;
+    attemptedEmail?: string;
+  }>({ open: false, message: '' });
 
   // Staff Deletion Controls State
   const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
@@ -1500,15 +1511,65 @@ export function AdminStaffModule() {
     staffMembers.length > 0 &&
     staffMembers.every((m) => selectedStaffIds.includes(Number(m.id)));
 
+  const handleVerifyStaffGoogle = async () => {
+    setVerifyingStaffGoogle(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const rawEmail = (fbUser.email || '').trim().toLowerCase();
+      const check = validateRealGmailAddress(rawEmail);
+      if (!check.valid) {
+        setStaffGoogleProof(null);
+        setInvalidModal({
+          open: true,
+          title: 'Invalid Staff Gmail Rejected',
+          message: check.reason || 'Only active real @gmail.com accounts are allowed for Staff.',
+          attemptedEmail: rawEmail || undefined,
+        });
+        return;
+      }
+      const idToken = await fbUser.getIdToken(true);
+      setStaffGoogleProof({ token: idToken, email: check.email });
+      setStaffEmail(check.email);
+      if (!staffFullName.trim() && fbUser.displayName) {
+        setStaffFullName(fbUser.displayName);
+      }
+      setInvalidModal((prev) => ({ ...prev, open: false }));
+      notify(`Staff Gmail verified via Google: ${check.email}`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Google verification cancelled.', 'error');
+    } finally {
+      setVerifyingStaffGoogle(false);
+    }
+  };
+
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    const check = validateRealGmailAddress(staffEmail);
+    if (!check.valid) {
+      setInvalidModal({
+        open: true,
+        title: 'Invalid Staff Gmail Rejected',
+        message: check.reason || 'Please enter a valid real @gmail.com address.',
+        attemptedEmail: staffEmail.trim() || undefined,
+      });
+      return;
+    }
+    if (staffGoogleProof && staffGoogleProof.email !== check.email) {
+      setInvalidModal({
+        open: true,
+        title: 'Google Gmail Mismatch',
+        message: `Verified Google account is ${staffGoogleProof.email}, which does not match ${check.email}.`,
+        attemptedEmail: check.email,
+      });
+      return;
+    }
     if (staffPassword !== staffConfirmPassword) {
       notify('Passwords do not match.', 'error');
       return;
     }
     setCreatingStaff(true);
     try {
-      clearStaffDeletedTombstone(staffUsername, staffEmail);
+      clearStaffDeletedTombstone(staffUsername, check.email);
       const res = await apiFetch<{ message: string; staffMember?: Record<string, unknown> | null }>(
         '/api/admin/staff-members',
         {
@@ -1516,8 +1577,9 @@ export function AdminStaffModule() {
           body: JSON.stringify({
             fullName: staffFullName,
             username: staffUsername,
-            email: staffEmail,
+            email: check.email,
             password: staffPassword,
+            ...(staffGoogleProof?.token ? { firebaseIdToken: staffGoogleProof.token } : {}),
           }),
         }
       );
@@ -1533,9 +1595,21 @@ export function AdminStaffModule() {
       setStaffEmail('');
       setStaffPassword('');
       setStaffConfirmPassword('');
+      setStaffGoogleProof(null);
       load();
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Unable to create staff account.', 'error');
+      const apiErr = err as Error & { invalidGmail?: boolean };
+      const msg = apiErr instanceof Error ? apiErr.message : 'Unable to create staff account.';
+      if (apiErr.invalidGmail) {
+        setInvalidModal({
+          open: true,
+          title: 'Invalid Staff Gmail Rejected',
+          message: msg,
+          attemptedEmail: check.email,
+        });
+      } else {
+        notify(msg, 'error');
+      }
     } finally {
       setCreatingStaff(false);
     }
@@ -1692,6 +1766,12 @@ export function AdminStaffModule() {
                 <span className="font-mono text-[#0088FF]">{String(primaryAdmin.role)}</span>
               </div>
               <div className="flex items-center justify-between">
+                <span className="text-slate-400">Google Gmail</span>
+                <span className={Number(primaryAdmin.gmail_connected) ? 'text-emerald-400 font-medium' : 'text-amber-300 font-medium'}>
+                  {Number(primaryAdmin.gmail_connected) ? 'Gmail Connected' : 'Not Verified'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
                 <span className="text-slate-400">Status</span>
                 <span className="text-emerald-400 uppercase">{String(primaryAdmin.status)}</span>
               </div>
@@ -1779,16 +1859,43 @@ export function AdminStaffModule() {
                   className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white font-mono"
                 />
               </div>
-              <div className="sm:col-span-2">
-                <label className="block text-slate-400 mb-1">Staff Gmail / Email *</label>
+              <div className="sm:col-span-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-slate-400">Staff Real Gmail (@gmail.com) *</label>
+                  <button
+                    type="button"
+                    disabled={verifyingStaffGoogle}
+                    onClick={handleVerifyStaffGoogle}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#70BEFF] hover:text-white disabled:opacity-50"
+                  >
+                    <MailCheck className="w-3 h-3" />
+                    {verifyingStaffGoogle
+                      ? 'Connecting Google...'
+                      : staffGoogleProof
+                      ? 'Switch Verified Google Gmail'
+                      : 'Verify via Google Now (Optional)'}
+                  </button>
+                </div>
                 <input
                   type="email"
                   required
                   value={staffEmail}
+                  readOnly={Boolean(staffGoogleProof)}
                   onChange={(e) => setStaffEmail(e.target.value)}
-                  placeholder="maria.staff@gmail.com"
-                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white"
+                  placeholder="real.staffname@gmail.com"
+                  className={`w-full bg-[#07090E] border rounded-lg px-3 py-2 text-white ${
+                    staffGoogleProof ? 'border-emerald-500/45 text-emerald-200' : 'border-white/15'
+                  }`}
                 />
+                {staffGoogleProof ? (
+                  <p className="text-[11px] text-emerald-400">
+                    Google verified: {staffGoogleProof.email} — account will activate immediately.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    Only real @gmail.com addresses accepted. Staff must verify this Gmail via Google Sign-In on first login.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-slate-400 mb-1">Password (min 8 chars) *</label>
@@ -1955,6 +2062,15 @@ export function AdminStaffModule() {
                             >
                               [{String(m.status)}]
                             </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-medium border ${
+                                Number(m.gmail_connected)
+                                  ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                                  : 'bg-amber-500/12 border-amber-500/35 text-amber-300'
+                              }`}
+                            >
+                              {Number(m.gmail_connected) ? 'Gmail Connected' : 'Pending Gmail Link'}
+                            </span>
                           </div>
                           <p className="text-slate-400 mt-0.5 truncate">{String(m.email)}</p>
                         </div>
@@ -2036,6 +2152,16 @@ export function AdminStaffModule() {
           </div>
         </div>
       </div>
+
+      <InvalidGmailModal
+        open={invalidModal.open}
+        title={invalidModal.title}
+        message={invalidModal.message}
+        attemptedEmail={invalidModal.attemptedEmail}
+        onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
+        connectingGoogle={verifyingStaffGoogle}
+        onConnectGoogle={handleVerifyStaffGoogle}
+      />
     </div>
   );
 }
