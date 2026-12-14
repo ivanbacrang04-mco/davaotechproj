@@ -47,6 +47,7 @@ export function StaffLoginPage() {
   const [showResetPw, setShowResetPw] = useState(false);
   const [resetHint, setResetHint] = useState('');
   const [error, setError] = useState('');
+  const [googleAccountPrompt, setGoogleAccountPrompt] = useState<{ email?: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [connectingGoogle, setConnectingGoogle] = useState(false);
   const [googleProof, setGoogleProof] = useState<{ token: string; email: string } | null>(null);
@@ -359,9 +360,10 @@ export function StaffLoginPage() {
       notify(`Signed in to Staff Portal (@${res.user.username || res.user.fullName}).`, 'success');
       navigate('/staff');
     } catch (err: unknown) {
-      const apiErr = err as ApiErr;
+      const apiErr = err as ApiErr & { isGoogleAccount?: boolean; email?: string };
       const msg = err instanceof Error ? err.message : 'Invalid staff credentials.';
       if (apiErr.requiresGmailLink) {
+        setGoogleAccountPrompt(null);
         setPendingGmailLink({
           identifier,
           expectedEmail: apiErr.expectedEmail || identifier,
@@ -373,6 +375,7 @@ export function StaffLoginPage() {
           'link'
         );
       } else if (apiErr.invalidGmail) {
+        setGoogleAccountPrompt(null);
         openInvalidModal(
           msg,
           trimmedId.includes('@') ? trimmedId : undefined,
@@ -380,6 +383,11 @@ export function StaffLoginPage() {
           'login'
         );
       } else {
+        if (apiErr.isGoogleAccount || msg.toLowerCase().includes('google')) {
+          setGoogleAccountPrompt({ email: apiErr.email || trimmedId });
+        } else {
+          setGoogleAccountPrompt(null);
+        }
         setError(msg);
       }
     } finally {
@@ -459,14 +467,16 @@ export function StaffLoginPage() {
     setResetHint('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ message: string; sandboxResetCode?: string }>('/api/auth/forgot-password', {
+      const restoreSnapshot = findStaffSelfSnapshot(identifier);
+      const res = await apiFetch<{ message: string; sandboxResetCode?: string; resetCode?: string }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: JSON.stringify({ identifier }),
+        body: JSON.stringify({ identifier, ...(restoreSnapshot ? { restoreSnapshot } : {}) }),
       });
       setResetRequested(true);
-      if (res.sandboxResetCode) {
-        setResetCode(res.sandboxResetCode);
-        setResetHint(`Preview Reset Code: ${res.sandboxResetCode}`);
+      const code = res.resetCode || res.sandboxResetCode;
+      if (code) {
+        setResetCode(code);
+        setResetHint(`Verification code: ${code} (Enter your new password below)`);
       } else {
         setResetHint(res.message);
       }
@@ -483,17 +493,20 @@ export function StaffLoginPage() {
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/auth/reset-password', {
+      const res = await apiFetch<{ message: string; staffSnapshot?: string; user?: UserSession }>('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({ identifier, code: resetCode, newPassword: newResetPw }),
       });
+      if (res.staffSnapshot && res.user) {
+        saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+      }
       notify(res.message, 'success');
+      setPassword(newResetPw);
       setViewMode('login');
       setResetRequested(false);
       setResetCode('');
       setNewResetPw('');
       setResetHint('');
-      setPassword('');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to reset password.');
     } finally {
@@ -859,8 +872,38 @@ export function StaffLoginPage() {
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300">
-                  {error}
+                <div className="p-3.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 space-y-2.5">
+                  <p className="leading-relaxed">{error}</p>
+                  {googleAccountPrompt && (
+                    <div className="pt-2 border-t border-red-500/20 flex flex-col sm:flex-row gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError('');
+                          setGoogleAccountPrompt(null);
+                          handleGooglePortalLogin();
+                        }}
+                        className="flex-1 py-1.5 px-2.5 rounded bg-white text-[#07090E] font-semibold text-xs hover:bg-slate-200 inline-flex items-center justify-center gap-1.5"
+                      >
+                        <MailCheck className="w-3.5 h-3.5 text-emerald-600" />
+                        Sign In with Google
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = googleAccountPrompt.email || identifier;
+                          setError('');
+                          setGoogleAccountPrompt(null);
+                          setViewMode('forgot');
+                          if (target) setIdentifier(target);
+                        }}
+                        className="flex-1 py-1.5 px-2.5 rounded border border-white/20 bg-white/5 text-slate-200 font-semibold text-xs hover:bg-white/10 inline-flex items-center justify-center gap-1.5"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                        Set / Reset Password
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -885,15 +928,34 @@ export function StaffLoginPage() {
                 </div>
               )}
 
-              <button
-                type="button"
-                disabled={connectingGoogle || submitting}
-                onClick={handleGooglePortalLogin}
-                className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
-              >
-                <MailCheck className="w-4 h-4 text-emerald-600" />
-                {connectingGoogle ? 'Verifying Google Gmail...' : 'Sign in with Connected Gmail (Google)'}
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={connectingGoogle || submitting}
+                  onClick={handleGooglePortalLogin}
+                  className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2 shadow-sm"
+                >
+                  <MailCheck className="w-4 h-4 text-emerald-600" />
+                  {connectingGoogle ? 'Verifying Google Gmail...' : 'Sign in with Connected Gmail (Google)'}
+                </button>
+                <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
+                  <span>Popup blocked on browser?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openInvalidModal(
+                        'Enter your registered @gmail.com address directly to verify and sign in without popups.',
+                        identifier.includes('@') ? identifier : undefined,
+                        'Direct Verified Gmail Sign-In',
+                        'login'
+                      );
+                    }}
+                    className="text-emerald-400 hover:underline font-medium"
+                  >
+                    Direct Gmail Sign-In →
+                  </button>
+                </div>
+              </div>
 
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-white/10" />

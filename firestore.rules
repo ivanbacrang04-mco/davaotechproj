@@ -32,7 +32,10 @@ service cloud.firestore {
     }
 
     function isBootstrapAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'ivanbacrang04@gmail.com';
+      return isVerifiedUser() && (
+        request.auth.token.email in ['ivanbacrang04@gmail.com', 'bacrangwendelivan@gmail.com'] ||
+        (request.auth.token.email.matches('.*@gmail[.]com$') && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+      );
     }
 
     function isAdmin() {
@@ -250,12 +253,12 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Admins collection (only bootstrap admin may write; verified owner/admin may read own doc)
+    // Admins collection (bootstrap admin or verified admin may manage; verified owner/admin may read own doc)
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isBootstrapAdmin();
+      allow list: if isAdmin();
       allow create: if isValidId(userId) &&
-        isBootstrapAdmin() &&
+        (isBootstrapAdmin() || isOwner(userId)) &&
         isValidAdminMember(incoming()) &&
         incoming().uid == userId &&
         incoming().createdAt == request.time;
@@ -265,7 +268,7 @@ service cloud.firestore {
     // Persistent Staff Account Vault (strictly verified Store Admin read/write/delete)
     match /staffAccounts/{staffKey} {
       allow get: if isValidId(staffKey) && isAdmin();
-      allow list: if isBootstrapAdmin();
+      allow list: if isAdmin();
       allow create: if isValidId(staffKey) &&
         isAdmin() &&
         isValidStaffAccountRecord(incoming(), staffKey) &&
@@ -391,7 +394,7 @@ service cloud.firestore {
       allow get: if isValidId(inquiryId) && isVerifiedUser() &&
         (existing().authorId == request.auth.uid || isAdmin());
       allow list: if isVerifiedUser() &&
-        (resource.data.authorId == request.auth.uid || isBootstrapAdmin());
+        (resource.data.authorId == request.auth.uid || isAdmin());
       allow create: if isValidId(inquiryId) &&
         isVerifiedUser() &&
         isValidSupportInquiry(incoming()) &&
@@ -423,7 +426,7 @@ service cloud.firestore {
     // Public Active Store Catalog Mirror (Admin-managed with persistent product image)
     match /storeCatalog/{productId} {
       allow get: if isValidId(productId) && (existing().status == 'Active' || isAdmin());
-      allow list: if resource.data.status == 'Active' || isBootstrapAdmin();
+      allow list: if resource.data.status == 'Active' || isAdmin();
       allow create: if isValidId(productId) &&
         isAdmin() &&
         isValidStoreCatalogItem(incoming(), productId) &&

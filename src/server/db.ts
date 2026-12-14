@@ -263,12 +263,14 @@ function enforceAdminStaffRealGmailReset(): void {
   if (done) return;
 
   db.transaction(() => {
+    // Only remove accounts that are legacy dummy accounts (not verified with real @gmail.com)
     const legacyAccounts = db
       .prepare(
         `SELECT DISTINCT u.id
          FROM users u
          JOIN user_roles ur ON ur.user_id = u.id
-         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+           AND (u.gmail_connected = 0 OR u.email NOT LIKE '%@gmail.com')`
       )
       .all() as { id: number }[];
 
@@ -276,7 +278,6 @@ function enforceAdminStaffRealGmailReset(): void {
     for (const acc of legacyAccounts) {
       delUser.run(acc.id);
     }
-    db.prepare('DELETE FROM deleted_staff_tombstones').run();
     db.prepare(
       `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
        VALUES ('admin_staff_gmail_reset_v1', '1', datetime('now'))`

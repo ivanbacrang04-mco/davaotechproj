@@ -7,6 +7,8 @@ import {
   getCatalogDeletedMap,
 } from '../lib/storeVault.ts';
 import { useFirebase, type CloudCatalogProduct } from './FirebaseContext.tsx';
+import { saveAdminSelfSnapshot } from '../lib/adminVault.ts';
+import { saveStaffSelfSnapshot } from '../lib/staffVault.ts';
 import type { CartItemView, Product, StoreSettings, UserSession } from '../shared/types.ts';
 
 export type LiveSyncTopic =
@@ -349,8 +351,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshMe = useCallback(async () => {
     try {
-      const data = await apiFetch<{ user: UserSession }>('/api/auth/me');
+      const data = await apiFetch<{
+        user: UserSession;
+        adminSnapshot?: string;
+        staffSnapshot?: string;
+      }>('/api/auth/me');
       setUser(data.user);
+      if (data.adminSnapshot) {
+        saveAdminSelfSnapshot(data.user, data.adminSnapshot);
+      }
+      if (data.staffSnapshot) {
+        saveStaffSelfSnapshot(data.user, data.staffSnapshot);
+      }
       if (data.user.role === 'Customer') {
         const wl = await apiFetch<Product[]>('/api/customer/wishlist');
         setWishlistIds(wl.map((p) => p.id));
@@ -367,13 +379,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     let active = true;
-    apiFetch<{ user: UserSession }>('/api/auth/me')
+    apiFetch<{
+      user: UserSession;
+      adminSnapshot?: string;
+      staffSnapshot?: string;
+    }>('/api/auth/me')
       .then((data) => {
         if (!active) return;
         if (data.user.role !== 'Customer' && !data.user.gmailConnected) {
           setAuthToken(null);
           setUser(null);
           return;
+        }
+        if (data.adminSnapshot) {
+          saveAdminSelfSnapshot(data.user, data.adminSnapshot);
+        }
+        if (data.staffSnapshot) {
+          saveStaffSelfSnapshot(data.user, data.staffSnapshot);
         }
         setUser(data.user);
         if (data.user.role === 'Customer') {

@@ -344,7 +344,20 @@ export interface StaffSnapshotPayload {
   updatedAt: number;
 }
 
+export interface AdminSnapshotPayload {
+  kind: 'admin_snapshot';
+  fullName: string;
+  username: string;
+  email: string;
+  role: 'Super Admin' | 'Admin';
+  status: 'active' | 'suspended';
+  passwordHash: string;
+  createdAt?: string;
+  updatedAt: number;
+}
+
 const ALLOWED_SNAPSHOT_STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] as const;
+const ALLOWED_SNAPSHOT_ADMIN_ROLES = ['Super Admin', 'Admin'] as const;
 
 export function signStaffSnapshotToken(payload: Omit<StaffSnapshotPayload, 'kind'>): string {
   const full: StaffSnapshotPayload = {
@@ -384,6 +397,61 @@ export function verifyStaffSnapshotToken(token: string): StaffSnapshotPayload | 
       typeof parsed.fullName !== 'string' ||
       parsed.fullName.trim().length < 2 ||
       !ALLOWED_SNAPSHOT_STAFF_ROLES.includes(parsed.role as (typeof ALLOWED_SNAPSHOT_STAFF_ROLES)[number]) ||
+      (parsed.status !== 'active' && parsed.status !== 'suspended') ||
+      typeof parsed.passwordHash !== 'string' ||
+      !parsed.passwordHash.includes(':')
+    ) {
+      return null;
+    }
+    return {
+      ...parsed,
+      email: parsed.email.trim().toLowerCase(),
+      username: parsed.username.trim().toLowerCase(),
+      fullName: parsed.fullName.trim().slice(0, 120),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function signAdminSnapshotToken(payload: Omit<AdminSnapshotPayload, 'kind'>): string {
+  const full: AdminSnapshotPayload = {
+    kind: 'admin_snapshot',
+    ...payload,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`admin:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyAdminSnapshotToken(token: string): AdminSnapshotPayload | null {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`admin:${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as AdminSnapshotPayload;
+    if (
+      parsed.kind !== 'admin_snapshot' ||
+      typeof parsed.email !== 'string' ||
+      !parsed.email.includes('@') ||
+      typeof parsed.username !== 'string' ||
+      !/^[a-z0-9._-]{3,30}$/.test(parsed.username.toLowerCase()) ||
+      typeof parsed.fullName !== 'string' ||
+      parsed.fullName.trim().length < 2 ||
+      !ALLOWED_SNAPSHOT_ADMIN_ROLES.includes(parsed.role as (typeof ALLOWED_SNAPSHOT_ADMIN_ROLES)[number]) ||
       (parsed.status !== 'active' && parsed.status !== 'suspended') ||
       typeof parsed.passwordHash !== 'string' ||
       !parsed.passwordHash.includes(':')

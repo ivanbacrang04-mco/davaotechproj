@@ -25,12 +25,23 @@ import {
   testConnection,
 } from '../lib/firebase.ts';
 import type { AdminStaffVaultEntry } from '../lib/staffVault.ts';
+import { getAdminVault, findAdminSelfSnapshot } from '../lib/adminVault.ts';
 import {
   deriveProductDocId,
   normalizeWebUrlClient,
   type AdminCatalogVaultEntry,
 } from '../lib/storeVault.ts';
 import type { Product } from '../shared/types.ts';
+
+export function isRecognizedAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  const clean = email.trim().toLowerCase();
+  if (clean === 'ivanbacrang04@gmail.com' || clean === 'bacrangwendelivan@gmail.com') return true;
+  const vault = getAdminVault();
+  if (vault && vault.email.toLowerCase() === clean) return true;
+  if (findAdminSelfSnapshot(clean)) return true;
+  return false;
+}
 
 export interface CloudWishlistItem {
   id: string;
@@ -295,7 +306,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const isVerifiedBootstrap = Boolean(
-      firebaseUser?.emailVerified && firebaseUser.email === 'ivanbacrang04@gmail.com'
+      firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email)
     );
     const catalogQuery = isVerifiedBootstrap
       ? collection(db, 'storeCatalog')
@@ -396,6 +407,23 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, privatePath);
     }
+
+    if (isRecognizedAdminEmail(u.email)) {
+      try {
+        await setDoc(
+          doc(db, 'admins', uid),
+          {
+            uid,
+            email: u.email,
+            role: 'Admin',
+            createdAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // ignore
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -426,7 +454,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     const wishlistPath = `users/${uid}/wishlist`;
     const addressesPath = `users/${uid}/addresses`;
     const inquiriesPath = 'inquiries';
-    const isVerifiedBootstrap = firebaseUser.email === 'ivanbacrang04@gmail.com';
+    const isVerifiedBootstrap = isRecognizedAdminEmail(firebaseUser.email);
 
     const unsubWishlist = onSnapshot(
       query(collection(db, 'users', uid, 'wishlist'), where('uid', '==', uid)),
@@ -711,7 +739,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const syncSingleProductToCloudCatalog = useCallback(
     async (rawProduct: CloudCatalogInput): Promise<boolean> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         return false;
       }
       const payload = buildCatalogPayload(rawProduct);
@@ -728,7 +756,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const syncProductsToCloudCatalog = useCallback(
     async (products: CloudCatalogInput[]): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         throw new Error('Verified Store Admin Google sign-in required.');
       }
       let synced = 0;
@@ -749,7 +777,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const deleteProductsFromCloudCatalog = useCallback(
     async (productIds: string[]): Promise<void> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         return;
       }
       for (const rawId of productIds) {
@@ -768,7 +796,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const syncStaffAccountsToCloud = useCallback(
     async (records: AdminStaffVaultEntry[]): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         return 0;
       }
       let synced = 0;
@@ -834,7 +862,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const deleteStaffAccountsFromCloud = useCallback(
     async (staffKeys: string[]): Promise<void> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         return;
       }
       for (const rawKey of staffKeys) {
@@ -853,7 +881,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const syncStoreContactToCloud = useCallback(
     async (rawInput: Record<string, unknown>): Promise<boolean> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || firebaseUser.email !== 'ivanbacrang04@gmail.com') {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
         return false;
       }
 
@@ -923,7 +951,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   );
 
   const isBootstrapAdmin = Boolean(
-    firebaseUser?.emailVerified && firebaseUser.email === 'ivanbacrang04@gmail.com'
+    firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email)
   );
 
   return (

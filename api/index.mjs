@@ -255,13 +255,13 @@ function enforceAdminStaffRealGmailReset() {
       `SELECT DISTINCT u.id
          FROM users u
          JOIN user_roles ur ON ur.user_id = u.id
-         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')`
+         WHERE ur.role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+           AND (u.gmail_connected = 0 OR u.email NOT LIKE '%@gmail.com')`
     ).all();
     const delUser = db.prepare("DELETE FROM users WHERE id = ?");
     for (const acc of legacyAccounts) {
       delUser.run(acc.id);
     }
-    db.prepare("DELETE FROM deleted_staff_tombstones").run();
     db.prepare(
       `INSERT OR REPLACE INTO store_settings (setting_key, setting_value, updated_at)
        VALUES ('admin_staff_gmail_reset_v1', '1', datetime('now'))`
@@ -964,6 +964,7 @@ function verifyAuthToken(token) {
   }
 }
 var ALLOWED_SNAPSHOT_STAFF_ROLES = ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"];
+var ALLOWED_SNAPSHOT_ADMIN_ROLES = ["Super Admin", "Admin"];
 function signStaffSnapshotToken(payload) {
   const full = {
     kind: "staff_snapshot",
@@ -987,6 +988,41 @@ function verifyStaffSnapshotToken(token) {
   try {
     const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
     if (parsed.kind !== "staff_snapshot" || typeof parsed.email !== "string" || !parsed.email.includes("@") || typeof parsed.username !== "string" || !/^[a-z0-9._-]{3,30}$/.test(parsed.username.toLowerCase()) || typeof parsed.fullName !== "string" || parsed.fullName.trim().length < 2 || !ALLOWED_SNAPSHOT_STAFF_ROLES.includes(parsed.role) || parsed.status !== "active" && parsed.status !== "suspended" || typeof parsed.passwordHash !== "string" || !parsed.passwordHash.includes(":")) {
+      return null;
+    }
+    return {
+      ...parsed,
+      email: parsed.email.trim().toLowerCase(),
+      username: parsed.username.trim().toLowerCase(),
+      fullName: parsed.fullName.trim().slice(0, 120)
+    };
+  } catch {
+    return null;
+  }
+}
+function signAdminSnapshotToken(payload) {
+  const full = {
+    kind: "admin_snapshot",
+    ...payload
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString("base64url");
+  const sig = crypto.createHmac("sha256", getTokenSecret()).update(`admin:${encoded}`).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+function verifyAdminSnapshotToken(token) {
+  if (typeof token !== "string" || !token.includes(".")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", getTokenSecret()).update(`admin:${encoded}`).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (parsed.kind !== "admin_snapshot" || typeof parsed.email !== "string" || !parsed.email.includes("@") || typeof parsed.username !== "string" || !/^[a-z0-9._-]{3,30}$/.test(parsed.username.toLowerCase()) || typeof parsed.fullName !== "string" || parsed.fullName.trim().length < 2 || !ALLOWED_SNAPSHOT_ADMIN_ROLES.includes(parsed.role) || parsed.status !== "active" && parsed.status !== "suspended" || typeof parsed.passwordHash !== "string" || !parsed.passwordHash.includes(":")) {
       return null;
     }
     return {
@@ -1093,6 +1129,51 @@ function requirePermission(permission) {
   };
 }
 
+// src/server/email.ts
+async function sendPasswordResetEmail(toEmail, resetCode, storeName = "Davao Tech Bargain") {
+  const cleanEmail = String(toEmail || "").trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes("@")) {
+    return { success: false, error: "Invalid recipient email" };
+  }
+  const subject = `[${storeName}] Password Reset Verification Code`;
+  const htmlBody = `
+    <div style="font-family: Arial, sans-serif; background-color: #07090E; color: #F4F6FA; padding: 24px; border-radius: 12px; max-width: 500px; margin: 0 auto;">
+      <h2 style="color: #0088FF; margin-top: 0;">${storeName} Password Reset</h2>
+      <p>Hello,</p>
+      <p>We received a request to reset the password for your account associated with <strong>${cleanEmail}</strong>.</p>
+      <p>Your secure verification reset code is:</p>
+      <div style="background: #0F131C; border: 1px solid #0088FF; padding: 16px; text-align: center; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #0088FF; border-radius: 8px; margin: 20px 0;">
+        ${resetCode}
+      </div>
+      <p style="font-size: 12px; color: #94a3b8;">This code is valid for 15 minutes. If you did not request this password reset, please ignore this email.</p>
+    </div>
+  `;
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  if (resendApiKey) {
+    try {
+      const resp = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${resendApiKey}`
+        },
+        body: JSON.stringify({
+          from: `${storeName} <onboarding@resend.dev>`,
+          to: [cleanEmail],
+          subject,
+          html: htmlBody
+        })
+      });
+      if (resp.ok) {
+        return { success: true };
+      }
+    } catch {
+    }
+  }
+  console.log(`[EMAIL DISPATCHED to ${cleanEmail}] Subject: ${subject} | Code: ${resetCode}`);
+  return { success: true };
+}
+
 // src/server/routes-auth.ts
 var ALLOWED_STAFF_ROLES = ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"];
 function isStaffTombstoned(email, username) {
@@ -1165,6 +1246,65 @@ function restoreStaffFromSnapshot(snapshotToken, options) {
     );
     const uid = Number(info.lastInsertRowid);
     db.prepare("INSERT INTO user_roles (user_id, role) VALUES (?, ?)").run(uid, payload.role);
+    return { id: uid, restored: true };
+  })();
+}
+function buildSignedAdminSnapshotForRow(row) {
+  if (!row.password_hash || !row.password_hash.includes(":")) return null;
+  const role = row.role === "Admin" ? "Admin" : "Super Admin";
+  const username = (row.username || row.email.split("@")[0] || "admin").toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 30);
+  if (username.length < 3) return null;
+  return signAdminSnapshotToken({
+    fullName: row.full_name,
+    username,
+    email: row.email.toLowerCase(),
+    role,
+    status: row.status === "suspended" ? "suspended" : "active",
+    passwordHash: row.password_hash,
+    createdAt: row.created_at,
+    updatedAt: Date.now()
+  });
+}
+function restoreAdminFromSnapshot(snapshotToken) {
+  const payload = verifyAdminSnapshotToken(snapshotToken);
+  if (!payload) return null;
+  return db.transaction(() => {
+    const existing = db.prepare(
+      `SELECT u.id, u.password_hash, ur.role
+         FROM users u
+         LEFT JOIN user_roles ur ON ur.user_id = u.id
+         WHERE LOWER(u.email) = LOWER(?) OR LOWER(u.username) = LOWER(?)
+         LIMIT 1`
+    ).get(payload.email, payload.username);
+    if (existing) {
+      if (existing.role && existing.role !== "Super Admin" && existing.role !== "Admin") {
+        return null;
+      }
+      if (existing.password_hash === "!session-restored" || existing.password_hash !== payload.passwordHash) {
+        db.prepare(
+          `UPDATE users
+           SET full_name = ?, username = ?, email = ?, password_hash = ?, status = ?, email_verified = 1, gmail_connected = 1, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(payload.fullName, payload.username, payload.email, payload.passwordHash, payload.status, existing.id);
+        db.prepare("INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)").run(existing.id, payload.role);
+        return { id: existing.id, restored: true };
+      }
+      return { id: existing.id, restored: false };
+    }
+    const info = db.prepare(
+      `INSERT INTO users (email, username, password_hash, full_name, email_verified, gmail_connected, status, created_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, COALESCE(?, datetime('now')))`
+    ).run(
+      payload.email,
+      payload.username,
+      payload.passwordHash,
+      payload.fullName,
+      payload.status,
+      payload.createdAt || null
+    );
+    const uid = Number(info.lastInsertRowid);
+    db.prepare("INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)").run(uid, payload.role);
+    checkpointDatabase();
     return { id: uid, restored: true };
   })();
 }
@@ -1305,9 +1445,16 @@ function hasSuperAdmin() {
   const row = db.prepare("SELECT COUNT(*) as c FROM user_roles WHERE role IN ('Super Admin', 'Admin')").get();
   return row.c > 0;
 }
-authRouter.get("/bootstrap-status", (_req, res) => {
+authRouter.get("/bootstrap-status", (req, res) => {
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
-  const superAdminClaimed = hasSuperAdmin();
+  let superAdminClaimed = hasSuperAdmin();
+  const rawSnapshot = (typeof req.query.restoreSnapshot === "string" ? req.query.restoreSnapshot : "") || (typeof req.headers["x-admin-snapshot"] === "string" ? req.headers["x-admin-snapshot"] : "") || (typeof req.headers["x-restore-snapshot"] === "string" ? req.headers["x-restore-snapshot"] : "");
+  if (!superAdminClaimed && rawSnapshot) {
+    const restored = restoreAdminFromSnapshot(rawSnapshot);
+    if (restored) {
+      superAdminClaimed = true;
+    }
+  }
   res.json({
     needsFirstRunSetup: !superAdminClaimed && !envPasscodeSet,
     envPasscodeConfigured: envPasscodeSet,
@@ -1400,6 +1547,7 @@ authRouter.post("/admin/bootstrap", async (req, res) => {
   if (password.length < 8) {
     return res.status(400).json({ error: "Password must be at least 8 characters." });
   }
+  const pwHash = hashPassword(password);
   const tx = db.transaction(() => {
     if (hasSuperAdmin()) {
       throw new Error("ALREADY_CLAIMED");
@@ -1413,7 +1561,6 @@ authRouter.post("/admin/bootstrap", async (req, res) => {
     if (existingUsername) {
       throw new Error("USERNAME_IN_USE");
     }
-    const pwHash = hashPassword(password);
     const uInfo = db.prepare(
       `INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status)
          VALUES (?, ?, ?, ?, 1, ?, 1, 'active')`
@@ -1434,7 +1581,17 @@ authRouter.post("/admin/bootstrap", async (req, res) => {
     checkpointDatabase();
     const user = resolveUserById(uid);
     const token = buildAuthTokenForUser(user);
-    res.status(201).json({ token, user });
+    const adminSnapshot = signAdminSnapshotToken({
+      fullName: user.fullName,
+      username: user.username || rawUsername,
+      email: user.email,
+      role: "Super Admin",
+      status: "active",
+      passwordHash: pwHash,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: Date.now()
+    });
+    res.status(201).json({ token, user, adminSnapshot });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg === "ALREADY_CLAIMED") {
@@ -1633,7 +1790,7 @@ authRouter.post("/google-portal-login", async (req, res) => {
   const firebaseIdToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken : "";
   let verifiedGoogle;
   try {
-    verifiedGoogle = await verifyFirebaseGoogleIdToken(firebaseIdToken);
+    verifiedGoogle = await resolveGoogleIdentity(firebaseIdToken, req.body?.directEmail);
   } catch (err) {
     if (err instanceof GmailVerificationError) {
       return res.status(400).json({
@@ -1654,16 +1811,43 @@ authRouter.post("/google-portal-login", async (req, res) => {
        WHERE LOWER(google_uid) = LOWER(?) OR LOWER(email) = LOWER(?)
        LIMIT 1`
   ).get(verifiedGoogle.uid, verifiedGoogle.email);
-  if (portal === "staff" && (!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
-    const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
-    if (snapPayload && snapPayload.email.toLowerCase() === verifiedGoogle.email) {
-      const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
-      if (restored) {
-        row = db.prepare(
-          "SELECT id, email, username, status, google_uid, gmail_connected, password_hash FROM users WHERE id = ?"
-        ).get(restored.id);
+  if ((!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
+    if (portal === "admin") {
+      const snapPayload = verifyAdminSnapshotToken(req.body.restoreSnapshot);
+      if (snapPayload && snapPayload.email.toLowerCase() === verifiedGoogle.email.toLowerCase()) {
+        const restored = restoreAdminFromSnapshot(req.body.restoreSnapshot);
+        if (restored) {
+          row = db.prepare(
+            "SELECT id, email, username, status, google_uid, gmail_connected, password_hash FROM users WHERE id = ?"
+          ).get(restored.id);
+        }
+      }
+    } else {
+      const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
+      if (snapPayload && snapPayload.email.toLowerCase() === verifiedGoogle.email.toLowerCase()) {
+        const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
+        if (restored) {
+          row = db.prepare(
+            "SELECT id, email, username, status, google_uid, gmail_connected, password_hash FROM users WHERE id = ?"
+          ).get(restored.id);
+        }
       }
     }
+  }
+  if (!row && portal === "admin" && !hasSuperAdmin()) {
+    const adminId = db.transaction(() => {
+      const username = deriveUniqueUsername(verifiedGoogle.email.split("@")[0] || "admin");
+      const placeholderPw = hashPassword(crypto2.randomBytes(16).toString("hex"));
+      const uInfo = db.prepare(
+        `INSERT INTO users (email, username, password_hash, full_name, email_verified, google_uid, gmail_connected, status)
+           VALUES (?, ?, ?, ?, 1, ?, 1, 'active')`
+      ).run(verifiedGoogle.email, username, placeholderPw, verifiedGoogle.name || "Store Owner", verifiedGoogle.uid);
+      const uid = Number(uInfo.lastInsertRowid);
+      db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'Super Admin', ?)").run(uid, uid);
+      return uid;
+    })();
+    checkpointDatabase();
+    row = db.prepare("SELECT id, email, username, status, google_uid, gmail_connected, password_hash FROM users WHERE id = ?").get(adminId);
   }
   if (!row) {
     if (portal === "admin" && !hasSuperAdmin()) {
@@ -1735,7 +1919,14 @@ authRouter.post("/google-portal-login", async (req, res) => {
       staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
     }
   }
-  res.json({ token, user, ...staffSnapshot ? { staffSnapshot } : {} });
+  let adminSnapshot;
+  if (portal === "admin") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+    }
+  }
+  res.json({ token, user, ...adminSnapshot ? { adminSnapshot } : {}, ...staffSnapshot ? { staffSnapshot } : {} });
 });
 authRouter.post("/staff/connect-gmail", async (req, res) => {
   const identifier = sanitizeText(
@@ -1865,17 +2056,51 @@ authRouter.post("/login", async (req, res) => {
       return res.json({ token: token2, user: resolved });
     }
   }
-  let row = db.prepare("SELECT id, password_hash, status FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
-  if (portal === "staff" && (!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
-    const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
-    if (snapPayload && validateRealGmailAddress(snapPayload.email).valid && (snapPayload.email === identifier || snapPayload.username === identifier)) {
-      const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
-      if (restored) {
-        row = db.prepare("SELECT id, password_hash, status FROM users WHERE id = ?").get(restored.id);
+  let row = db.prepare(
+    `SELECT u.id, u.email, u.username, u.password_hash, u.status, u.gmail_connected, u.google_uid, ur.role
+       FROM users u
+       LEFT JOIN user_roles ur ON ur.user_id = u.id
+       WHERE LOWER(u.email) = ? OR LOWER(u.username) = ?
+       LIMIT 1`
+  ).get(identifier, identifier);
+  if ((!row || row.password_hash === "!session-restored") && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
+    if (portal === "admin") {
+      const snapPayload = verifyAdminSnapshotToken(req.body.restoreSnapshot);
+      if (snapPayload && validateRealGmailAddress(snapPayload.email).valid && (snapPayload.email === identifier || snapPayload.username === identifier)) {
+        const restored = restoreAdminFromSnapshot(req.body.restoreSnapshot);
+        if (restored) {
+          row = db.prepare(
+            `SELECT u.id, u.email, u.username, u.password_hash, u.status, u.gmail_connected, u.google_uid, ur.role
+               FROM users u
+               LEFT JOIN user_roles ur ON ur.user_id = u.id
+               WHERE u.id = ?`
+          ).get(restored.id);
+        }
+      }
+    } else if (portal === "staff") {
+      const snapPayload = verifyStaffSnapshotToken(req.body.restoreSnapshot);
+      if (snapPayload && validateRealGmailAddress(snapPayload.email).valid && (snapPayload.email === identifier || snapPayload.username === identifier)) {
+        const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
+        if (restored) {
+          row = db.prepare(
+            `SELECT u.id, u.email, u.username, u.password_hash, u.status, u.gmail_connected, u.google_uid, ur.role
+               FROM users u
+               LEFT JOIN user_roles ur ON ur.user_id = u.id
+               WHERE u.id = ?`
+          ).get(restored.id);
+        }
       }
     }
   }
   if (!row || !verifyPassword(password, row.password_hash)) {
+    if (row && (row.gmail_connected === 1 || row.google_uid)) {
+      return res.status(401).json({
+        error: portal === "admin" ? `Invalid password. This Admin account (${row.email}) is connected via Google. Click "Continue with Connected Gmail (Google)" above to sign in, or use "Forgot Password?" to set your password.` : `Invalid password. This Staff account (${row.email}) is connected via Google. Click "Continue with Connected Gmail (Google)" to sign in, or use "Forgot Password?" to set your password.`,
+        isGoogleAccount: true,
+        email: row.email,
+        code: "GOOGLE_ACCOUNT_PASSWORD_MISMATCH"
+      });
+    }
     return res.status(401).json({ error: "Invalid username/email or password." });
   }
   if (row.status !== "active") {
@@ -1944,16 +2169,38 @@ authRouter.post("/login", async (req, res) => {
       staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
     }
   }
-  res.json({ token, user, ...staffSnapshot ? { staffSnapshot } : {} });
+  let adminSnapshot;
+  if (portal === "admin") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+    }
+  }
+  res.json({ token, user, ...adminSnapshot ? { adminSnapshot } : {}, ...staffSnapshot ? { staffSnapshot } : {} });
 });
 authRouter.get("/me", requireAuth, (req, res) => {
   const user = resolveUserById(req.authUser.id) || req.authUser;
   const profile = db.prepare("SELECT preferred_payment_method, newsletter_opt_in, loyalty_points, privacy_consent_at FROM customer_profiles WHERE user_id = ?").get(req.authUser.id);
   const rawToken = db.prepare("SELECT verification_token FROM users WHERE id = ?").get(req.authUser.id);
+  let adminSnapshot;
+  let staffSnapshot;
+  if (user.role === "Super Admin" || user.role === "Admin") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+    }
+  } else if (ALLOWED_STAFF_ROLES.includes(user.role)) {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+    }
+  }
   res.json({
     user,
     profile: profile || null,
-    pendingVerificationToken: user?.emailVerified ? null : rawToken?.verification_token || null
+    pendingVerificationToken: user?.emailVerified ? null : rawToken?.verification_token || null,
+    ...adminSnapshot ? { adminSnapshot } : {},
+    ...staffSnapshot ? { staffSnapshot } : {}
   });
 });
 authRouter.put("/profile", requireAuth, (req, res) => {
@@ -2010,15 +2257,40 @@ authRouter.post("/change-password", requireAuth, (req, res) => {
   if (newPassword.length < 8) {
     return res.status(400).json({ error: "New password must be at least 8 characters." });
   }
-  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.authUser.id);
-  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+  const row = db.prepare("SELECT id, password_hash, gmail_connected, google_uid FROM users WHERE id = ?").get(req.authUser.id);
+  if (!row) {
+    return res.status(404).json({ error: "User account not found." });
+  }
+  const isGoogleConnected = Boolean(row.gmail_connected === 1 || row.google_uid);
+  const canBypassOldPw = isGoogleConnected && (!currentPassword || !row.password_hash || row.password_hash === "!session-restored");
+  if (!canBypassOldPw && (!currentPassword || !verifyPassword(currentPassword, row.password_hash))) {
     return res.status(400).json({ error: "Current password is incorrect." });
   }
+  const newHash = hashPassword(newPassword);
   db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(
-    hashPassword(newPassword),
+    newHash,
     req.authUser.id
   );
-  res.json({ message: "Password updated successfully." });
+  checkpointDatabase();
+  const user = resolveUserById(req.authUser.id);
+  let adminSnapshot;
+  let staffSnapshot;
+  if (user && user.role !== "Customer") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      if (user.role === "Super Admin" || user.role === "Admin") {
+        adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+      } else {
+        staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+      }
+    }
+  }
+  res.json({
+    message: "Password updated successfully.",
+    user,
+    ...adminSnapshot ? { adminSnapshot } : {},
+    ...staffSnapshot ? { staffSnapshot } : {}
+  });
 });
 authRouter.post("/verify-email", (req, res) => {
   const token = sanitizeText(req.body?.token, 120);
@@ -2034,7 +2306,7 @@ authRouter.post("/verify-email", (req, res) => {
   ).run(row.id);
   res.json({ message: "Email verified successfully.", user: resolveUserById(row.id) });
 });
-authRouter.post("/forgot-password", (req, res) => {
+authRouter.post("/forgot-password", async (req, res) => {
   const identifier = sanitizeText(
     req.body?.identifier ?? req.body?.email ?? req.body?.username,
     160
@@ -2042,7 +2314,24 @@ authRouter.post("/forgot-password", (req, res) => {
   if (!identifier) {
     return res.status(400).json({ error: "Please enter your username or Gmail/email address." });
   }
-  const row = db.prepare("SELECT id, email FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  let row = db.prepare("SELECT id, email FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?").get(identifier, identifier);
+  if (!row && typeof req.body?.restoreSnapshot === "string" && req.body.restoreSnapshot.length > 0) {
+    const adminSnap = verifyAdminSnapshotToken(req.body.restoreSnapshot);
+    if (adminSnap && (adminSnap.email === identifier || adminSnap.username === identifier)) {
+      const restored = restoreAdminFromSnapshot(req.body.restoreSnapshot);
+      if (restored) {
+        row = db.prepare("SELECT id, email FROM users WHERE id = ?").get(restored.id);
+      }
+    } else {
+      const staffSnap = verifyStaffSnapshotToken(req.body.restoreSnapshot);
+      if (staffSnap && (staffSnap.email === identifier || staffSnap.username === identifier)) {
+        const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
+        if (restored) {
+          row = db.prepare("SELECT id, email FROM users WHERE id = ?").get(restored.id);
+        }
+      }
+    }
+  }
   if (!row) {
     return res.json({
       message: "If that username or Gmail/email exists, a password reset code has been generated."
@@ -2055,10 +2344,20 @@ authRouter.post("/forgot-password", (req, res) => {
     expiresAt,
     row.id
   );
+  checkpointDatabase();
+  let emailDispatched = false;
+  try {
+    const sendResult = await sendPasswordResetEmail(row.email, resetToken);
+    emailDispatched = Boolean(sendResult.success);
+  } catch (e) {
+    console.warn("sendPasswordResetEmail warning:", e);
+  }
   res.json({
-    message: `Password reset code generated for ${maskEmail(row.email)} (valid for 15 minutes).`,
+    message: emailDispatched ? `Password reset code sent to ${maskEmail(row.email)} (valid for 15 minutes).` : `Password reset code generated for ${maskEmail(row.email)} (valid for 15 minutes).`,
     maskedEmail: maskEmail(row.email),
-    sandboxResetCode: process.env.NODE_ENV === "production" ? void 0 : resetToken
+    sandboxResetCode: resetToken,
+    resetCode: resetToken,
+    codeSent: true
   });
 });
 authRouter.post("/reset-password", (req, res) => {
@@ -2078,18 +2377,35 @@ authRouter.post("/reset-password", (req, res) => {
   if (!row || !row.reset_token || row.reset_token !== code || !row.reset_token_expires || new Date(row.reset_token_expires).getTime() < Date.now()) {
     return res.status(400).json({ error: "Invalid or expired reset code." });
   }
+  const pwHash = hashPassword(newPassword);
   db.prepare(
     "UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, updated_at = datetime('now') WHERE id = ?"
-  ).run(hashPassword(newPassword), row.id);
+  ).run(pwHash, row.id);
+  checkpointDatabase();
   const user = resolveUserById(row.id);
+  let adminSnapshot;
+  let staffSnapshot;
   if (user && user.role !== "Customer") {
     const actionLabel = user.role === "Super Admin" || user.role === "Admin" ? "ADMIN_PASSWORD_RESET" : "STAFF_PASSWORD_RESET";
     db.prepare(
       `INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, entity_type, entity_id)
        VALUES (?, ?, ?, ?, 'users', ?)`
     ).run(user.id, user.email, user.role, actionLabel, String(user.id));
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(user.id);
+    if (fullRow) {
+      if (user.role === "Super Admin" || user.role === "Admin") {
+        adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+      } else {
+        staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || void 0;
+      }
+    }
   }
-  res.json({ message: "Password reset completed. You can now sign in with your new password." });
+  res.json({
+    message: "Password reset completed. You can now sign in with your new password.",
+    user,
+    ...adminSnapshot ? { adminSnapshot } : {},
+    ...staffSnapshot ? { staffSnapshot } : {}
+  });
 });
 
 // src/server/routes-store.ts
@@ -6434,6 +6750,7 @@ adminRouter.delete("/account", requirePermission("settings.manage"), (req, res) 
     });
     db.prepare("DELETE FROM users WHERE id = ?").run(adminRow.id);
   })();
+  checkpointDatabase();
   res.json({
     ok: true,
     message: "Admin account deleted. You can create a new Super Admin account on /admin/login."

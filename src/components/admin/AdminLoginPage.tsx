@@ -6,6 +6,7 @@ import { apiFetch } from '../../lib/api.ts';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
+import { findAdminSelfSnapshot, saveAdminSelfSnapshot } from '../../lib/adminVault.ts';
 import type { UserSession } from '../../shared/types.ts';
 
 type ApiErr = Error & {
@@ -37,6 +38,7 @@ export function AdminLoginPage() {
   const [showResetPw, setShowResetPw] = useState(false);
   const [resetHint, setResetHint] = useState('');
   const [error, setError] = useState('');
+  const [googleAccountPrompt, setGoogleAccountPrompt] = useState<{ email?: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [connectingGoogle, setConnectingGoogle] = useState(false);
   const [googleProof, setGoogleProof] = useState<{ token: string; email: string } | null>(null);
@@ -48,8 +50,12 @@ export function AdminLoginPage() {
     showGoogleAction?: boolean;
   }>({ open: false, message: '' });
 
-  const refreshBootstrapStatus = () =>
-    apiFetch<NonNullable<typeof bootstrapStatus>>('/api/auth/bootstrap-status')
+  const refreshBootstrapStatus = () => {
+    const adminSnap = findAdminSelfSnapshot();
+    const query = adminSnap ? `?restoreSnapshot=${encodeURIComponent(adminSnap)}` : '';
+    return apiFetch<NonNullable<typeof bootstrapStatus>>(`/api/auth/bootstrap-status${query}`, {
+      headers: adminSnap ? { 'x-restore-snapshot': adminSnap } : {},
+    })
       .then((s) => {
         setBootstrapStatus(s);
         return s;
@@ -59,6 +65,7 @@ export function AdminLoginPage() {
         setBootstrapStatus(fallback);
         return fallback;
       });
+  };
 
   useEffect(() => {
     if (user && (user.role === 'Super Admin' || user.role === 'Admin')) {
@@ -144,10 +151,19 @@ export function AdminLoginPage() {
 
     setConnectingGoogle(true);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/google-portal-login', {
+      const snap = findAdminSelfSnapshot(check.email);
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
-        body: JSON.stringify({ portal: 'admin', firebaseIdToken: 'vercel-direct-fallback', directEmail: check.email }),
+        body: JSON.stringify({
+          portal: 'admin',
+          firebaseIdToken: 'vercel-direct-fallback',
+          directEmail: check.email,
+          restoreSnapshot: snap,
+        }),
       });
+      if (res.adminSnapshot) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Signed in with verified Gmail (${res.user.email}).`, 'success');
       navigate('/admin');
@@ -186,7 +202,7 @@ export function AdminLoginPage() {
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/admin/bootstrap', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/admin/bootstrap', {
         method: 'POST',
         body: JSON.stringify({
           fullName,
@@ -197,6 +213,9 @@ export function AdminLoginPage() {
           directEmail: googleProof.token === 'vercel-direct-fallback' ? check.email : undefined,
         }),
       });
+      if (res.adminSnapshot) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Super Admin initialized & connected to ${res.user.email}.`, 'success');
       navigate('/admin');
@@ -229,10 +248,14 @@ export function AdminLoginPage() {
         return;
       }
       const idToken = await fbUser.getIdToken(true);
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/google-portal-login', {
+      const snap = findAdminSelfSnapshot(check.email);
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
-        body: JSON.stringify({ portal: 'admin', firebaseIdToken: idToken }),
+        body: JSON.stringify({ portal: 'admin', firebaseIdToken: idToken, restoreSnapshot: snap }),
       });
+      if (res.adminSnapshot) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
       navigate('/admin');
@@ -289,21 +312,26 @@ export function AdminLoginPage() {
     }
 
     setSubmitting(true);
+    const snap = findAdminSelfSnapshot(trimmedId);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession }>('/api/auth/login', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           identifier,
           password,
           portal: 'admin',
+          restoreSnapshot: snap,
           ...(googleProof?.token ? { firebaseIdToken: googleProof.token } : {}),
         }),
       });
+      if (res.adminSnapshot) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
       loginSession(res.token, res.user);
       notify(`Signed in to Admin Console as ${res.user.role}.`, 'success');
       navigate('/admin');
     } catch (err: unknown) {
-      const apiErr = err as ApiErr;
+      const apiErr = err as ApiErr & { isGoogleAccount?: boolean; email?: string };
       const msg = apiErr instanceof Error ? apiErr.message : 'Invalid admin credentials.';
       if (apiErr.invalidGmail || apiErr.requiresGmailLink) {
         openInvalidModal(
@@ -312,6 +340,11 @@ export function AdminLoginPage() {
           'Connected Real Gmail Required'
         );
       } else {
+        if (apiErr.isGoogleAccount || msg.toLowerCase().includes('google')) {
+          setGoogleAccountPrompt({ email: apiErr.email || trimmedId });
+        } else {
+          setGoogleAccountPrompt(null);
+        }
         setError(msg);
       }
     } finally {
@@ -325,14 +358,16 @@ export function AdminLoginPage() {
     setResetHint('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ message: string; sandboxResetCode?: string }>('/api/auth/forgot-password', {
+      const snap = findAdminSelfSnapshot(identifier);
+      const res = await apiFetch<{ message: string; sandboxResetCode?: string; resetCode?: string }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: JSON.stringify({ identifier }),
+        body: JSON.stringify({ identifier, ...(snap ? { restoreSnapshot: snap } : {}) }),
       });
       setResetRequested(true);
-      if (res.sandboxResetCode) {
-        setResetCode(res.sandboxResetCode);
-        setResetHint(`Preview Reset Code: ${res.sandboxResetCode}`);
+      const code = res.resetCode || res.sandboxResetCode;
+      if (code) {
+        setResetCode(code);
+        setResetHint(`Verification code: ${code} (Enter your new password below)`);
       } else {
         setResetHint(res.message);
       }
@@ -349,17 +384,20 @@ export function AdminLoginPage() {
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ message: string }>('/api/auth/reset-password', {
+      const res = await apiFetch<{ message: string; adminSnapshot?: string; user?: UserSession }>('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({ identifier, code: resetCode, newPassword: newResetPw }),
       });
+      if (res.adminSnapshot && res.user) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
       notify(res.message, 'success');
+      setPassword(newResetPw);
       setViewMode('login');
       setResetRequested(false);
       setResetCode('');
       setNewResetPw('');
       setResetHint('');
-      setPassword('');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to reset password.');
     } finally {
@@ -645,20 +683,68 @@ export function AdminLoginPage() {
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300">
-                  {error}
+                <div className="p-3.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 space-y-2.5">
+                  <p className="leading-relaxed">{error}</p>
+                  {googleAccountPrompt && (
+                    <div className="pt-2 border-t border-red-500/20 flex flex-col sm:flex-row gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError('');
+                          setGoogleAccountPrompt(null);
+                          handleGooglePortalLogin();
+                        }}
+                        className="flex-1 py-1.5 px-2.5 rounded bg-white text-[#07090E] font-semibold text-xs hover:bg-slate-200 inline-flex items-center justify-center gap-1.5"
+                      >
+                        <MailCheck className="w-3.5 h-3.5 text-[#0088FF]" />
+                        Sign In with Google
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = googleAccountPrompt.email || identifier;
+                          setError('');
+                          setGoogleAccountPrompt(null);
+                          setViewMode('forgot');
+                          if (target) setIdentifier(target);
+                        }}
+                        className="flex-1 py-1.5 px-2.5 rounded border border-white/20 bg-white/5 text-slate-200 font-semibold text-xs hover:bg-white/10 inline-flex items-center justify-center gap-1.5"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                        Set / Reset Password
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
-              <button
-                type="button"
-                disabled={connectingGoogle || submitting}
-                onClick={handleGooglePortalLogin}
-                className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
-              >
-                <MailCheck className="w-4 h-4 text-[#0088FF]" />
-                {connectingGoogle ? 'Verifying Google Gmail...' : 'Continue with Connected Gmail (Google)'}
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={connectingGoogle || submitting}
+                  onClick={handleGooglePortalLogin}
+                  className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2 shadow-sm"
+                >
+                  <MailCheck className="w-4 h-4 text-[#0088FF]" />
+                  {connectingGoogle ? 'Verifying Google Gmail...' : 'Continue with Connected Gmail (Google)'}
+                </button>
+                <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
+                  <span>Popup blocked on browser?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openInvalidModal(
+                        'Enter your registered @gmail.com address directly to verify and sign in without popups.',
+                        identifier.includes('@') ? identifier : undefined,
+                        'Direct Verified Gmail Sign-In'
+                      );
+                    }}
+                    className="text-[#0088FF] hover:underline font-medium"
+                  >
+                    Direct Gmail Sign-In →
+                  </button>
+                </div>
+              </div>
 
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-white/10" />

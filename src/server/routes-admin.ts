@@ -2018,6 +2018,7 @@ adminRouter.delete('/account', requirePermission('settings.manage'), (req: Authe
     });
     db.prepare('DELETE FROM users WHERE id = ?').run(adminRow.id);
   })();
+  checkpointDatabase();
 
   res.json({
     ok: true,

@@ -7,6 +7,7 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  KeyRound,
   Landmark,
   MailCheck,
   QrCode,
@@ -50,6 +51,7 @@ import {
   saveAdminSettingsVault,
 } from '../../lib/storeVault.ts';
 import { ProductImage } from '../BrandMark.tsx';
+import { clearAdminVault, saveAdminSelfSnapshot } from '../../lib/adminVault.ts';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import type { Product } from '../../shared/types.ts';
@@ -2201,6 +2203,10 @@ export function AdminSettingsModule() {
   const [adminDeleteConfirmText, setAdminDeleteConfirmText] = useState('');
   const [deletingAdminAccount, setDeletingAdminAccount] = useState(false);
   const [syncingCloud, setSyncingCloud] = useState(false);
+  const [showAdminPasswordBox, setShowAdminPasswordBox] = useState(false);
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [showNewAdminPw, setShowNewAdminPw] = useState(false);
+  const [updatingAdminPw, setUpdatingAdminPw] = useState(false);
 
   const load = () => {
     apiFetch<{
@@ -2380,6 +2386,7 @@ export function AdminSettingsModule() {
           confirmText: adminDeleteConfirmText,
         }),
       });
+      clearAdminVault();
       logoutSession();
       notify(res.message, 'success');
       navigate('/admin/login');
@@ -2387,6 +2394,32 @@ export function AdminSettingsModule() {
       notify(err instanceof Error ? err.message : 'Unable to delete Admin account.', 'error');
     } finally {
       setDeletingAdminAccount(false);
+    }
+  };
+
+  const handleUpdateAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (updatingAdminPw) return;
+    if (newAdminPassword.length < 8) {
+      notify('Password must be at least 8 characters long.', 'error');
+      return;
+    }
+    setUpdatingAdminPw(true);
+    try {
+      const res = await apiFetch<{ message: string; adminSnapshot?: string; user?: any }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ newPassword: newAdminPassword }),
+      });
+      if (res.adminSnapshot && res.user) {
+        saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+      }
+      notify(res.message || 'Admin password saved! You can now use this password on /admin/login.', 'success');
+      setNewAdminPassword('');
+      setShowAdminPasswordBox(false);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to update Admin password.', 'error');
+    } finally {
+      setUpdatingAdminPw(false);
     }
   };
 
@@ -2530,7 +2563,7 @@ export function AdminSettingsModule() {
                 onClick={async () => {
                   try {
                     const u = await loginWithGoogle();
-                    if (u.email === 'ivanbacrang04@gmail.com') {
+                    if (isBootstrapAdmin || u.email === 'bacrangwendelivan@gmail.com' || u.email === 'ivanbacrang04@gmail.com') {
                       notify('Google Cloud Sync connected. Saving settings will also back up Store Contact to cloud.', 'success');
                     } else {
                       notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
@@ -2997,6 +3030,77 @@ export function AdminSettingsModule() {
                 );
               })}
             </div>
+          )}
+        </div>
+
+        {/* Store Admin Password & Security */}
+        <div className="bg-[#07090E] border border-white/12 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                <KeyRound className="w-3.5 h-3.5 text-[#0088FF]" />
+                Store Admin Password & Security
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Set a permanent password so you can sign in via both Google Sign-In and Password anytime.
+              </p>
+            </div>
+            {!showAdminPasswordBox && (
+              <button
+                type="button"
+                onClick={() => setShowAdminPasswordBox(true)}
+                className="px-3 py-1.5 rounded-lg border border-[#0088FF]/40 bg-[#0088FF]/10 text-xs font-semibold text-[#0088FF] hover:bg-[#0088FF]/20 inline-flex items-center gap-1.5 self-start sm:self-center shrink-0"
+              >
+                <KeyRound className="w-3 h-3" />
+                Set / Change Admin Password
+              </button>
+            )}
+          </div>
+
+          {showAdminPasswordBox && (
+            <form onSubmit={handleUpdateAdminPassword} className="border-t border-white/10 pt-3 space-y-3 text-xs">
+              <div className="max-w-md space-y-1.5">
+                <label className="block text-slate-300 font-medium">New Admin Password (min. 8 characters) *</label>
+                <div className="relative">
+                  <input
+                    type={showNewAdminPw ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={newAdminPassword}
+                    onChange={(e) => setNewAdminPassword(e.target.value)}
+                    placeholder="Enter new strong password"
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-xs text-white focus:outline-none focus:border-[#0088FF]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewAdminPw((v) => !v)}
+                    aria-label={showNewAdminPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  >
+                    {showNewAdminPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={updatingAdminPw}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50"
+                >
+                  {updatingAdminPw ? 'Saving...' : 'Save New Password'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdminPasswordBox(false);
+                    setNewAdminPassword('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-white/15 text-slate-300 text-xs hover:bg-white/5"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           )}
         </div>
 
