@@ -36,6 +36,35 @@ export function getAuthToken(): string | null {
   return inMemoryAuthToken;
 }
 
+const AUTH_EPOCH_STORAGE_KEY = 'dtb_auth_epoch';
+
+export function getClientAuthEpoch(): string {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(AUTH_EPOCH_STORAGE_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+export function syncClientAuthEpoch(serverEpoch?: string | null): boolean {
+  if (!serverEpoch || typeof window === 'undefined') return false;
+  try {
+    const prev = window.localStorage.getItem(AUTH_EPOCH_STORAGE_KEY);
+    if (prev === serverEpoch) return false;
+    setAuthToken(null);
+    window.localStorage.removeItem('dtb_admin_vault');
+    window.localStorage.removeItem('dtb_admin_self_snapshots');
+    window.localStorage.removeItem('dtb_admin_staff_vault');
+    window.localStorage.removeItem('dtb_admin_staff_deleted');
+    window.localStorage.removeItem('dtb_admin_staff_pending_cloud_deletes');
+    window.localStorage.removeItem('dtb_staff_self_snapshots');
+    window.localStorage.setItem(AUTH_EPOCH_STORAGE_KEY, serverEpoch);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
@@ -43,6 +72,10 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
   if (inMemoryAuthToken) {
     headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
+  }
+  const clientEpoch = getClientAuthEpoch();
+  if (clientEpoch && !headers.has('x-auth-epoch')) {
+    headers.set('x-auth-epoch', clientEpoch);
   }
 
   const res = await fetch(url, { ...options, headers });
@@ -64,6 +97,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       invalidGmail?: boolean;
       requiresGmailLink?: boolean;
       expectedEmail?: string;
+      isGoogleAccount?: boolean;
+      email?: string;
+      noAdminYet?: boolean;
+      noStaffYet?: boolean;
+      verifiedEmail?: string;
+      verifiedName?: string;
     };
     const message =
       jsonParseFailed && res.ok
@@ -76,6 +115,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       invalidGmail?: boolean;
       requiresGmailLink?: boolean;
       expectedEmail?: string;
+      isGoogleAccount?: boolean;
+      email?: string;
+      noAdminYet?: boolean;
+      noStaffYet?: boolean;
+      verifiedEmail?: string;
+      verifiedName?: string;
     };
     err.status = res.status;
     err.quotaExceeded = Boolean(errObj.quotaExceeded || res.status === 429);
@@ -83,6 +128,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     if (errObj.invalidGmail) err.invalidGmail = true;
     if (errObj.requiresGmailLink) err.requiresGmailLink = true;
     if (errObj.expectedEmail) err.expectedEmail = errObj.expectedEmail;
+    if (errObj.isGoogleAccount) err.isGoogleAccount = true;
+    if (errObj.email) err.email = errObj.email;
+    if (errObj.noAdminYet) err.noAdminYet = true;
+    if (errObj.noStaffYet) err.noStaffYet = true;
+    if (errObj.verifiedEmail) err.verifiedEmail = errObj.verifiedEmail;
+    if (errObj.verifiedName) err.verifiedName = errObj.verifiedName;
     throw err;
   }
   return data as T;

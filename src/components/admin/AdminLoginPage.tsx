@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, ShieldCheck } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
-import { apiFetch } from '../../lib/api.ts';
+import { apiFetch, getClientAuthEpoch, syncClientAuthEpoch } from '../../lib/api.ts';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
@@ -14,6 +14,8 @@ type ApiErr = Error & {
   requiresGmailLink?: boolean;
   expectedEmail?: string;
   noAdminYet?: boolean;
+  verifiedEmail?: string;
+  verifiedName?: string;
 };
 
 export function AdminLoginPage() {
@@ -23,6 +25,7 @@ export function AdminLoginPage() {
     needsFirstRunSetup: boolean;
     envPasscodeConfigured: boolean;
     superAdminExists: boolean;
+    authEpoch?: string;
   } | null>(null);
 
   const [viewMode, setViewMode] = useState<'login' | 'forgot'>('login');
@@ -51,12 +54,17 @@ export function AdminLoginPage() {
   }>({ open: false, message: '' });
 
   const refreshBootstrapStatus = () => {
+    const clientEpoch = getClientAuthEpoch();
     const adminSnap = findAdminSelfSnapshot();
-    const query = adminSnap ? `?restoreSnapshot=${encodeURIComponent(adminSnap)}` : '';
+    const params = new URLSearchParams();
+    if (clientEpoch) params.set('clientEpoch', clientEpoch);
+    if (adminSnap) params.set('restoreSnapshot', adminSnap);
+    const query = params.toString() ? `?${params.toString()}` : '';
     return apiFetch<NonNullable<typeof bootstrapStatus>>(`/api/auth/bootstrap-status${query}`, {
       headers: adminSnap ? { 'x-restore-snapshot': adminSnap } : {},
     })
       .then((s) => {
+        syncClientAuthEpoch(s.authEpoch);
         setBootstrapStatus(s);
         return s;
       })
@@ -152,7 +160,7 @@ export function AdminLoginPage() {
     setConnectingGoogle(true);
     try {
       const snap = findAdminSelfSnapshot(check.email);
-      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/google-portal-login', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
         body: JSON.stringify({
           portal: 'admin',
@@ -161,6 +169,7 @@ export function AdminLoginPage() {
           restoreSnapshot: snap,
         }),
       });
+      syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
       }
@@ -202,7 +211,7 @@ export function AdminLoginPage() {
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/admin/bootstrap', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/admin/bootstrap', {
         method: 'POST',
         body: JSON.stringify({
           fullName,
@@ -213,6 +222,7 @@ export function AdminLoginPage() {
           directEmail: googleProof.token === 'vercel-direct-fallback' ? check.email : undefined,
         }),
       });
+      syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
       }
@@ -249,10 +259,11 @@ export function AdminLoginPage() {
       }
       const idToken = await fbUser.getIdToken(true);
       const snap = findAdminSelfSnapshot(check.email);
-      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/google-portal-login', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
         body: JSON.stringify({ portal: 'admin', firebaseIdToken: idToken, restoreSnapshot: snap }),
       });
+      syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
       }
@@ -277,10 +288,18 @@ export function AdminLoginPage() {
         );
         return;
       }
-      if (msg.includes('No Store Admin account exists yet')) {
+      if (apiErr.noAdminYet || msg.includes('No Store Admin account exists yet')) {
         const status = await refreshBootstrapStatus();
         if (status.needsFirstRunSetup) {
-          await handleConnectGoogleForSetup();
+          if (apiErr.verifiedEmail) {
+            setGoogleProof({ token: 'vercel-direct-fallback', email: apiErr.verifiedEmail });
+            setEmail(apiErr.verifiedEmail);
+            if (apiErr.verifiedName && !fullName.trim()) {
+              setFullName(apiErr.verifiedName);
+            }
+          } else {
+            await handleConnectGoogleForSetup();
+          }
           return;
         }
       }
@@ -314,7 +333,7 @@ export function AdminLoginPage() {
     setSubmitting(true);
     const snap = findAdminSelfSnapshot(trimmedId);
     try {
-      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string }>('/api/auth/login', {
+      const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           identifier,
@@ -324,6 +343,7 @@ export function AdminLoginPage() {
           ...(googleProof?.token ? { firebaseIdToken: googleProof.token } : {}),
         }),
       });
+      syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
       }
@@ -352,16 +372,17 @@ export function AdminLoginPage() {
     }
   };
 
-  const handleForgotRequest = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const triggerForgotRequest = async (targetIdentifier: string) => {
+    const cleanId = targetIdentifier.trim();
+    if (!cleanId) return;
     setError('');
     setResetHint('');
     setSubmitting(true);
     try {
-      const snap = findAdminSelfSnapshot(identifier);
+      const snap = findAdminSelfSnapshot(cleanId);
       const res = await apiFetch<{ message: string; sandboxResetCode?: string; resetCode?: string }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: JSON.stringify({ identifier, ...(snap ? { restoreSnapshot: snap } : {}) }),
+        body: JSON.stringify({ identifier: cleanId, ...(snap ? { restoreSnapshot: snap } : {}) }),
       });
       setResetRequested(true);
       const code = res.resetCode || res.sandboxResetCode;
@@ -377,6 +398,11 @@ export function AdminLoginPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleForgotRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await triggerForgotRequest(identifier);
   };
 
   const handleResetSubmit = async (e: React.FormEvent) => {
@@ -706,7 +732,10 @@ export function AdminLoginPage() {
                           setError('');
                           setGoogleAccountPrompt(null);
                           setViewMode('forgot');
-                          if (target) setIdentifier(target);
+                          if (target) {
+                            setIdentifier(target);
+                            void triggerForgotRequest(target);
+                          }
                         }}
                         className="flex-1 py-1.5 px-2.5 rounded border border-white/20 bg-white/5 text-slate-200 font-semibold text-xs hover:bg-white/10 inline-flex items-center justify-center gap-1.5"
                       >
@@ -749,7 +778,7 @@ export function AdminLoginPage() {
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-white/10" />
                 <span className="shrink mx-3 text-[11px] uppercase tracking-wider text-slate-500">
-                  or password sign in
+                  or store portal password
                 </span>
                 <div className="flex-grow border-t border-white/10" />
               </div>
@@ -770,7 +799,7 @@ export function AdminLoginPage() {
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-xs text-slate-300">Password</label>
+                    <label className="block text-xs text-slate-300">Store Portal Password</label>
                     <button
                       type="button"
                       onClick={() => {
@@ -779,7 +808,7 @@ export function AdminLoginPage() {
                       }}
                       className="text-xs text-[#0088FF] hover:underline"
                     >
-                      Forgot Password?
+                      Forgot / Set Password?
                     </button>
                   </div>
                   <div className="relative">
@@ -788,6 +817,7 @@ export function AdminLoginPage() {
                       required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Your store portal password"
                       className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                     />
                     <button
@@ -799,6 +829,9 @@ export function AdminLoginPage() {
                       {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
                   </div>
+                  <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                    Google never shares your personal Gmail password with apps. Use <strong className="text-slate-200">Continue with Connected Gmail</strong> above, or click <strong className="text-slate-200">Forgot / Set Password?</strong> to set a password for this form.
+                  </p>
                 </div>
                 <button
                   type="submit"

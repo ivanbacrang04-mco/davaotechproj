@@ -96,13 +96,14 @@ export function restoreStaffFromSnapshot(
       if (existing.role && !ALLOWED_STAFF_ROLES.includes(existing.role as (typeof ALLOWED_STAFF_ROLES)[number])) {
         return null;
       }
-      if (existing.password_hash === '!session-restored') {
+      if (existing.password_hash === '!session-restored' || existing.password_hash !== payload.passwordHash) {
         db.prepare(
           `UPDATE users
-           SET full_name = ?, username = ?, email = ?, password_hash = ?, status = ?, email_verified = 1, updated_at = datetime('now')
+           SET full_name = ?, username = ?, email = ?, password_hash = ?, status = ?, email_verified = 1, gmail_connected = 1, updated_at = datetime('now')
            WHERE id = ?`
         ).run(payload.fullName, payload.username, payload.email, payload.passwordHash, payload.status, existing.id);
         db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, ?)').run(existing.id, payload.role);
+        checkpointDatabase();
         return { id: existing.id, restored: true };
       }
       return { id: existing.id, restored: false };
@@ -110,8 +111,8 @@ export function restoreStaffFromSnapshot(
 
     const info = db
       .prepare(
-        `INSERT INTO users (email, username, password_hash, full_name, email_verified, status, created_at)
-         VALUES (?, ?, ?, ?, 1, ?, COALESCE(?, datetime('now')))`
+        `INSERT INTO users (email, username, password_hash, full_name, email_verified, gmail_connected, status, created_at)
+         VALUES (?, ?, ?, ?, 1, 1, ?, COALESCE(?, datetime('now')))`
       )
       .run(
         payload.email,
@@ -123,8 +124,36 @@ export function restoreStaffFromSnapshot(
       );
     const uid = Number(info.lastInsertRowid);
     db.prepare('INSERT INTO user_roles (user_id, role) VALUES (?, ?)').run(uid, payload.role);
+    checkpointDatabase();
     return { id: uid, restored: true };
   })();
+}
+
+export const DEFAULT_AUTH_EPOCH = 'epoch_clean_20261214_1';
+
+export function getAuthEpoch(): string {
+  try {
+    const row = db
+      .prepare("SELECT setting_value FROM store_settings WHERE setting_key = 'auth_reset_epoch'")
+      .get() as { setting_value: string } | undefined;
+    return row?.setting_value || DEFAULT_AUTH_EPOCH;
+  } catch {
+    return DEFAULT_AUTH_EPOCH;
+  }
+}
+
+function isRequestEpochMismatch(req: {
+  headers?: Record<string, unknown>;
+  query?: Record<string, unknown>;
+  body?: Record<string, unknown>;
+}): boolean {
+  const authEpoch = getAuthEpoch();
+  if (!authEpoch) return false;
+  const clientEpoch =
+    (typeof req.query?.clientEpoch === 'string' ? req.query.clientEpoch : '') ||
+    (typeof req.body?.clientEpoch === 'string' ? req.body.clientEpoch : '') ||
+    (typeof req.headers?.['x-auth-epoch'] === 'string' ? (req.headers['x-auth-epoch'] as string) : '');
+  return clientEpoch !== authEpoch;
 }
 
 export function buildSignedAdminSnapshotForRow(row: {
@@ -261,6 +290,10 @@ export function resolveUserById(uid: number, fallbackPayload?: TokenPayload) {
     | undefined;
   if (!user) {
     if (IS_VERCEL && fallbackPayload && fallbackPayload.uid === uid && fallbackPayload.role) {
+      const serverEpoch = getAuthEpoch();
+      if (serverEpoch && fallbackPayload.authEpoch !== serverEpoch) {
+        return null;
+      }
       const isPrivilegedRole = fallbackPayload.role !== 'Customer';
       if (isPrivilegedRole) {
         if (
@@ -389,6 +422,7 @@ export function resolveUserById(uid: number, fallbackPayload?: TokenPayload) {
 }
 
 function buildAuthTokenForUser(user: NonNullable<ReturnType<typeof resolveUserById>>): string {
+  const epoch = getAuthEpoch();
   return signAuthToken({
     uid: user.id,
     email: user.email,
@@ -398,6 +432,7 @@ function buildAuthTokenForUser(user: NonNullable<ReturnType<typeof resolveUserBy
     emailVerified: user.emailVerified,
     gmailConnected: Boolean(user.gmailConnected),
     authVersion: 2,
+    ...(epoch ? { authEpoch: epoch } : {}),
     role: user.role,
   });
 }
@@ -414,15 +449,21 @@ function hasSuperAdmin(): boolean {
 // Check if admin bootstrap is needed (no Super Admin claimed and no ADMIN_PASSCODE env override)
 authRouter.get('/bootstrap-status', (req, res) => {
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  const authEpoch = getAuthEpoch();
+  const clientEpoch =
+    (typeof req.query.clientEpoch === 'string' ? req.query.clientEpoch : '') ||
+    (typeof req.headers['x-auth-epoch'] === 'string' ? req.headers['x-auth-epoch'] : '');
+  const epochMismatch = Boolean(authEpoch && clientEpoch !== authEpoch);
+
   let superAdminClaimed = hasSuperAdmin();
 
-  // If no super admin exists yet in SQLite (e.g. Vercel cold-start), check if client passed a valid signed admin snapshot
+  // If no super admin exists yet in SQLite (e.g. Vercel cold-start), check if client passed a valid signed admin snapshot (and matching epoch)
   const rawSnapshot =
     (typeof req.query.restoreSnapshot === 'string' ? req.query.restoreSnapshot : '') ||
     (typeof req.headers['x-admin-snapshot'] === 'string' ? req.headers['x-admin-snapshot'] : '') ||
     (typeof req.headers['x-restore-snapshot'] === 'string' ? req.headers['x-restore-snapshot'] : '');
 
-  if (!superAdminClaimed && rawSnapshot) {
+  if (!superAdminClaimed && rawSnapshot && !epochMismatch) {
     const restored = restoreAdminFromSnapshot(rawSnapshot);
     if (restored) {
       superAdminClaimed = true;
@@ -433,6 +474,7 @@ authRouter.get('/bootstrap-status', (req, res) => {
     needsFirstRunSetup: !superAdminClaimed && !envPasscodeSet,
     envPasscodeConfigured: envPasscodeSet,
     superAdminExists: superAdminClaimed,
+    authEpoch,
   });
 });
 
@@ -586,7 +628,7 @@ authRouter.post('/admin/bootstrap', async (req, res) => {
       createdAt: new Date().toISOString(),
       updatedAt: Date.now(),
     });
-    res.status(201).json({ token, user, adminSnapshot });
+    res.status(201).json({ token, user, adminSnapshot, authEpoch: getAuthEpoch() });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '';
     if (msg === 'ALREADY_CLAIMED') {
@@ -802,7 +844,7 @@ authRouter.post('/staff/register', async (req, res) => {
     createdAt: new Date().toISOString(),
     updatedAt: Date.now(),
   });
-  res.status(201).json({ token, user, staffSnapshot });
+  res.status(201).json({ token, user, staffSnapshot, authEpoch: getAuthEpoch() });
 });
 
 // Direct Google Sign-In for Admin & Staff Portals (verifies real Gmail ownership)
@@ -849,6 +891,7 @@ authRouter.post('/google-portal-login', async (req, res) => {
 
   if (
     (!row || row.password_hash === '!session-restored') &&
+    !isRequestEpochMismatch(req) &&
     typeof req.body?.restoreSnapshot === 'string' &&
     req.body.restoreSnapshot.length > 0
   ) {
@@ -905,13 +948,20 @@ authRouter.post('/google-portal-login', async (req, res) => {
       return res.status(404).json({
         error: `No Store Admin account exists yet. Complete First-Run Owner Setup with ${verifiedGoogle.email} below.`,
         noAdminYet: true,
+        verifiedEmail: verifiedGoogle.email,
+        verifiedName: verifiedGoogle.name,
+      });
+    }
+    if (portal === 'staff') {
+      return res.status(404).json({
+        error: `No Staff account found yet for ${verifiedGoogle.email}. Complete your Staff registration below to make it permanent.`,
+        noStaffYet: true,
+        verifiedEmail: verifiedGoogle.email,
+        verifiedName: verifiedGoogle.name,
       });
     }
     return res.status(403).json({
-      error:
-        portal === 'admin'
-          ? `Google account ${verifiedGoogle.email} is not registered as Store Admin.`
-          : `No registered Staff account found for ${verifiedGoogle.email}. Create a Staff account first or ask Store Admin to add this Gmail.`,
+      error: `Google account ${verifiedGoogle.email} is not registered as Store Admin.`,
       invalidGmail: true,
     });
   }
@@ -1013,7 +1063,13 @@ authRouter.post('/google-portal-login', async (req, res) => {
     }
   }
 
-  res.json({ token, user, ...(adminSnapshot ? { adminSnapshot } : {}), ...(staffSnapshot ? { staffSnapshot } : {}) });
+  res.json({
+    token,
+    user,
+    authEpoch: getAuthEpoch(),
+    ...(adminSnapshot ? { adminSnapshot } : {}),
+    ...(staffSnapshot ? { staffSnapshot } : {}),
+  });
 });
 
 // Connect & verify real Google Gmail for an Admin-precreated Staff account
@@ -1093,7 +1149,7 @@ authRouter.post('/staff/connect-gmail', async (req, res) => {
     ? buildSignedStaffSnapshotForRow({ ...fullRow, role: user.role }) || undefined
     : undefined;
 
-  res.json({ token, user, ...(staffSnapshot ? { staffSnapshot } : {}) });
+  res.json({ token, user, authEpoch: getAuthEpoch(), ...(staffSnapshot ? { staffSnapshot } : {}) });
 });
 
 // Login endpoint (supports username or Gmail/email for customer storefront and private /admin/login portal)
@@ -1216,7 +1272,8 @@ authRouter.post('/login', async (req, res) => {
     | undefined;
 
   if (
-    (!row || row.password_hash === '!session-restored') &&
+    (!row || row.password_hash === '!session-restored' || !verifyPassword(password, row.password_hash)) &&
+    !isRequestEpochMismatch(req) &&
     typeof req.body?.restoreSnapshot === 'string' &&
     req.body.restoreSnapshot.length > 0
   ) {
@@ -1225,7 +1282,8 @@ authRouter.post('/login', async (req, res) => {
       if (
         snapPayload &&
         validateRealGmailAddress(snapPayload.email).valid &&
-        (snapPayload.email === identifier || snapPayload.username === identifier)
+        (snapPayload.email === identifier || snapPayload.username === identifier) &&
+        (!row || verifyPassword(password, snapPayload.passwordHash))
       ) {
         const restored = restoreAdminFromSnapshot(req.body.restoreSnapshot);
         if (restored) {
@@ -1244,7 +1302,8 @@ authRouter.post('/login', async (req, res) => {
       if (
         snapPayload &&
         validateRealGmailAddress(snapPayload.email).valid &&
-        (snapPayload.email === identifier || snapPayload.username === identifier)
+        (snapPayload.email === identifier || snapPayload.username === identifier) &&
+        (!row || verifyPassword(password, snapPayload.passwordHash))
       ) {
         const restored = restoreStaffFromSnapshot(req.body.restoreSnapshot, { respectTombstone: true });
         if (restored) {
@@ -1379,7 +1438,13 @@ authRouter.post('/login', async (req, res) => {
     }
   }
 
-  res.json({ token, user, ...(adminSnapshot ? { adminSnapshot } : {}), ...(staffSnapshot ? { staffSnapshot } : {}) });
+  res.json({
+    token,
+    user,
+    authEpoch: getAuthEpoch(),
+    ...(adminSnapshot ? { adminSnapshot } : {}),
+    ...(staffSnapshot ? { staffSnapshot } : {}),
+  });
 });
 
 authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
@@ -1413,6 +1478,7 @@ authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
     user,
     profile: profile || null,
     pendingVerificationToken: user?.emailVerified ? null : rawToken?.verification_token || null,
+    authEpoch: getAuthEpoch(),
     ...(adminSnapshot ? { adminSnapshot } : {}),
     ...(staffSnapshot ? { staffSnapshot } : {}),
   });
@@ -1564,7 +1630,12 @@ authRouter.post('/forgot-password', async (req, res) => {
     .prepare('SELECT id, email FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?')
     .get(identifier, identifier) as { id: number; email: string } | undefined;
 
-  if (!row && typeof req.body?.restoreSnapshot === 'string' && req.body.restoreSnapshot.length > 0) {
+  if (
+    !row &&
+    !isRequestEpochMismatch(req) &&
+    typeof req.body?.restoreSnapshot === 'string' &&
+    req.body.restoreSnapshot.length > 0
+  ) {
     const adminSnap = verifyAdminSnapshotToken(req.body.restoreSnapshot);
     if (adminSnap && (adminSnap.email === identifier || adminSnap.username === identifier)) {
       const restored = restoreAdminFromSnapshot(req.body.restoreSnapshot);

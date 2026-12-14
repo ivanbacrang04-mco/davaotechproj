@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, MailCheck, MailWarning, ShieldAlert, X } from 'lucide-react';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 
@@ -27,6 +27,13 @@ export function InvalidGmailModal({
 }: InvalidGmailModalProps) {
   const [directEmail, setDirectEmail] = useState('');
   const [directError, setDirectError] = useState('');
+
+  useEffect(() => {
+    if (open && attemptedEmail && validateRealGmailAddress(attemptedEmail).valid) {
+      setDirectEmail(attemptedEmail.trim().toLowerCase());
+      setDirectError('');
+    }
+  }, [open, attemptedEmail]);
 
   if (!open) return null;
 

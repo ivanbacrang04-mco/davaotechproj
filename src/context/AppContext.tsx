@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { apiFetch, getAuthToken, setAuthToken } from '../lib/api.ts';
+import { apiFetch, getAuthToken, setAuthToken, syncClientAuthEpoch } from '../lib/api.ts';
 import {
   deriveProductDocId,
   getAdminCatalogVault,
@@ -353,9 +353,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await apiFetch<{
         user: UserSession;
+        authEpoch?: string;
         adminSnapshot?: string;
         staffSnapshot?: string;
       }>('/api/auth/me');
+      if (syncClientAuthEpoch(data.authEpoch)) {
+        setAuthToken(null);
+        setUser(null);
+        return;
+      }
       setUser(data.user);
       if (data.adminSnapshot) {
         saveAdminSelfSnapshot(data.user, data.adminSnapshot);
@@ -375,17 +381,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const token = getAuthToken();
     if (!token) {
+      apiFetch<{ authEpoch?: string }>('/api/auth/bootstrap-status')
+        .then((s) => {
+          syncClientAuthEpoch(s.authEpoch);
+        })
+        .catch(() => {});
       setAuthRestoring(false);
       return;
     }
     let active = true;
     apiFetch<{
       user: UserSession;
+      authEpoch?: string;
       adminSnapshot?: string;
       staffSnapshot?: string;
     }>('/api/auth/me')
       .then((data) => {
         if (!active) return;
+        if (syncClientAuthEpoch(data.authEpoch)) {
+          setAuthToken(null);
+          setUser(null);
+          return;
+        }
         if (data.user.role !== 'Customer' && !data.user.gmailConnected) {
           setAuthToken(null);
           setUser(null);
@@ -410,6 +427,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         setAuthToken(null);
         setUser(null);
+        apiFetch<{ authEpoch?: string }>('/api/auth/bootstrap-status')
+          .then((s) => {
+            syncClientAuthEpoch(s.authEpoch);
+          })
+          .catch(() => {});
       })
       .finally(() => {
         if (active) setAuthRestoring(false);

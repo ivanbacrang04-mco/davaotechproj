@@ -35,7 +35,7 @@ import {
 } from 'recharts';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
-import { apiFetch, downloadOrderInvoicePDF, formatPHP } from '../../lib/api.ts';
+import { apiFetch, downloadOrderInvoicePDF, formatPHP, getClientAuthEpoch } from '../../lib/api.ts';
 import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
 import {
   clearPendingCloudDeletes,
@@ -138,6 +138,23 @@ export function AdminDashboard() {
           }
         }
 
+        const staffRes = await apiFetch<{ staffMembers?: Record<string, unknown>[] }>('/api/admin/staff');
+        if (cancelled) return;
+        const dbMembers = Array.isArray(staffRes.staffMembers) ? staffRes.staffMembers : [];
+        const dbEmails = new Set(dbMembers.map((m) => String(m.email || '').toLowerCase()));
+        const dbUsernames = new Set(dbMembers.map((m) => String(m.username || '').toLowerCase()));
+
+        const epoch = getClientAuthEpoch();
+        const cleanedKey = epoch ? `dtb_cloud_staff_cleaned_${epoch}` : '';
+        if (isBootstrapAdmin && cleanedKey && !localStorage.getItem(cleanedKey)) {
+          if (dbMembers.length === 0 && cloudStaffAccounts.length > 0) {
+            await deleteStaffAccountsFromCloud(cloudStaffAccounts.map((c) => c.staffKey));
+            localStorage.setItem(cleanedKey, '1');
+            return;
+          }
+          localStorage.setItem(cleanedKey, '1');
+        }
+
         const deletedMap = getStaffDeletedMap();
         const invalidCloudKeys = isBootstrapAdmin
           ? cloudStaffAccounts
@@ -162,12 +179,6 @@ export function AdminDashboard() {
         if (cloudEntries.length > 0) {
           upsertAdminStaffVault(cloudEntries);
         }
-
-        const staffRes = await apiFetch<{ staffMembers?: Record<string, unknown>[] }>('/api/admin/staff');
-        if (cancelled) return;
-        const dbMembers = Array.isArray(staffRes.staffMembers) ? staffRes.staffMembers : [];
-        const dbEmails = new Set(dbMembers.map((m) => String(m.email || '').toLowerCase()));
-        const dbUsernames = new Set(dbMembers.map((m) => String(m.username || '').toLowerCase()));
 
         const vault = getAdminStaffVault();
         const missingSnapshots = Object.values(vault)

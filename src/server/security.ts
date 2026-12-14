@@ -288,6 +288,7 @@ export interface TokenPayload {
   emailVerified?: boolean;
   gmailConnected?: boolean;
   authVersion?: number;
+  authEpoch?: string;
   role: RoleName;
   iat?: number;
   exp: number;
