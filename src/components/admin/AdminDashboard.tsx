@@ -44,6 +44,7 @@ import {
   getStaffDeletedMap,
   upsertAdminStaffVault,
 } from '../../lib/staffVault.ts';
+import { getAdminVault } from '../../lib/adminVault.ts';
 import {
   clearCatalogDeletedTombstone,
   clearPendingCatalogCloudDeletes,
@@ -87,6 +88,8 @@ export function AdminDashboard() {
     cloudStaffAccounts,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
+    fetchAdminAccountFromCloud,
+    syncAdminAccountToCloud,
     cloudCatalog,
     syncProductsToCloudCatalog,
     deleteProductsFromCloudCatalog,
@@ -212,6 +215,21 @@ export function AdminDashboard() {
         if (isBootstrapAdmin && mergedVaultEntries.length > 0) {
           await syncStaffAccountsToCloud(mergedVaultEntries);
         }
+
+        if (isBootstrapAdmin) {
+          const adminVault = getAdminVault();
+          if (adminVault?.adminSnapshot) {
+            const cloudAdmin = await fetchAdminAccountFromCloud().catch(() => null);
+            if (!cloudAdmin || cloudAdmin.credentialToken !== adminVault.adminSnapshot) {
+              await syncAdminAccountToCloud({
+                fullName: adminVault.fullName,
+                username: adminVault.username,
+                email: adminVault.email,
+                adminSnapshot: adminVault.adminSnapshot,
+              }).catch(() => false);
+            }
+          }
+        }
       } catch {
         // ignore transient sync error
       }
@@ -221,7 +239,15 @@ export function AdminDashboard() {
     return () => {
       cancelled = true;
     };
-  }, [user, isBootstrapAdmin, cloudStaffAccounts, syncStaffAccountsToCloud, deleteStaffAccountsFromCloud]);
+  }, [
+    user,
+    isBootstrapAdmin,
+    cloudStaffAccounts,
+    syncStaffAccountsToCloud,
+    deleteStaffAccountsFromCloud,
+    fetchAdminAccountFromCloud,
+    syncAdminAccountToCloud,
+  ]);
 
   useEffect(() => {
     if (!user || (user.role !== 'Super Admin' && user.role !== 'Admin')) {
@@ -2183,6 +2209,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
 function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   const { notify } = useApp();
+  const { isBootstrapAdmin, syncSingleProductToCloudCatalog } = useFirebase();
   const [data, setData] = useState<{
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
@@ -2204,6 +2231,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustTarget) return;
+    const adjustedId = Number(adjustTarget.id);
     try {
       await apiFetch('/api/admin/inventory/adjust', {
         method: 'POST',
@@ -2216,6 +2244,17 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       notify('Inventory updated and logged.', 'success');
       setAdjustTarget(null);
       load();
+      apiFetch<Record<string, unknown>[]>('/api/admin/products')
+        .then((prods) => {
+          const updated = prods.find((p) => Number(p.id) === adjustedId);
+          if (updated) {
+            const entries = upsertAdminCatalogVault([updated]);
+            if (isBootstrapAdmin && entries[0]) {
+              void syncSingleProductToCloudCatalog(entries[0]).catch(() => false);
+            }
+          }
+        })
+        .catch(() => {});
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Stock adjustment failed.', 'error');
     }

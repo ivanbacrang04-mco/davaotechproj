@@ -5,11 +5,11 @@
 1. **Identity Integrity**: Every user-owned document (`UserPublicProfile`, `UserPrivateInfo`, `WishlistItem`, `SavedAddress`, `SupportInquiry`) must store the authenticated caller's `request.auth.uid` matching both the path variable (when nested under `/users/{userId}`) and the document's `uid` or `authorId` field.
 2. **Email Verification Gate**: All authenticated writes and PII reads require `request.auth != null && request.auth.token.email_verified == true`.
 3. **PII Isolation**: Private contact info (`email`, `phone`, `streetAddress`, `city`, `province`, `postalCode`) lives exclusively in `/users/{userId}/private/info` and `/users/{userId}/addresses/{addressId}`, readable only by the verified owner (`request.auth.uid == userId`) or verified Admin.
-4. **Role Escalation Prevention**: Users cannot write to `/admins/{userId}` unless they are already the bootstrapped verified Admin (`ivanbacrang04@gmail.com`), and cannot inject `role`, `isAdmin`, or ghost fields into any collection (`keys().hasOnly(...)`).
+4. **Role Escalation Prevention**: Users cannot create, update, or delete `/admins/{userId}` unless they are already an authorized verified Admin (`isBootstrapAdmin()` / `isAdmin()`), and cannot inject `role`, `isAdmin`, or ghost fields into any collection (`keys().hasOnly(...)`).
 5. **Terminal State Locking**: Once a `SupportInquiry` document transitions to `status == 'Resolved'`, non-admin users cannot edit it again (`existing().status != 'Resolved'`).
 6. **Temporal Integrity**: `createdAt` must equal `request.time` on creation and remain immutable on update; `updatedAt` must equal `request.time` on creation and update.
 7. **Path & Size Hardening**: All document IDs (`userId`, `productId`, `addressId`, `inquiryId`, `staffKey`) must match `^[a-zA-Z0-9_-]+$` and be `<= 128` chars. Every string and numeric field enforces explicit type and range checks matching `firebase-blueprint.json`.
-8. **Staff Vault Isolation**: `/staffAccounts/{staffKey}` stores admin-managed staff records (with HMAC-signed hashed credential tokens, never plaintext passwords) and is strictly readable, writable, and deletable only by verified Store Admin (`isAdmin()` / `isBootstrapAdmin()`).
+8. **Staff Vault Isolation & Permanent Admin-Only Deletion**: `/staffAccounts/{staffKey}` stores persistent staff records (with HMAC-signed hashed credential tokens, never plaintext passwords). Verified Staff owners (`@gmail.com`) may read their own record, self-register strictly as active `'Staff'`, and update their own `fullName`/`credentialToken`/`updatedAt` (e.g., Settings password change) while active; strictly only verified Store Admin (`isAdmin()`) may list all staff, alter `role`/`status`/`username`/`email`, or delete any staff account.
 9. **Read-Only Customer Store Contact & Public Gateway Settings**: `/storeSettings/public` exposes public storefront contact details, shipping mode/fees, and public GCash/BPI/COD display settings (zero secret keys) for single-document `get` by customers, while blocking `list`, `delete`, and any non-admin `create` or `update`.
 10. **Persistent Public Store Catalog**: `/storeCatalog/{productId}` mirrors admin-managed catalog products including compressed `primaryImageUrl` (`<= 500000` chars), readable by customers when `status == 'Active'` and strictly created, updated, or deleted only by verified Store Admin (`isAdmin()`).
 
@@ -21,12 +21,12 @@
 4. **Shadow / Ghost Field Injection (Update)**: Verified customer updating `/inquiries/inq_1` with `{ status: 'Resolved' }` or extra `{ priority: 'urgent' }`.
 5. **UID Spoofing**: Verified customer `cust_1` creating `/users/cust_1/wishlist/prod_1` with `uid: 'cust_2'`.
 6. **Cross-Tenant PII Read**: Verified customer `cust_1` attempting `get /users/cust_2/private/info` or `get /users/cust_2/addresses/addr_1`.
-7. **Blanket List Query Scraping**: Verified customer `cust_1` calling `list /inquiries` or `list /staffAccounts`.
+7. **Blanket List Query Scraping**: Verified customer `cust_1` calling `list /inquiries` or unfiltered `list /staffAccounts`.
 8. **ID Poisoning**: Verified customer attempting `set /users/cust_1/wishlist/invalid..$$id` (`!isValidId`).
 9. **Resource Exhaustion (1MB String)**: Verified customer sending 2,500-char `subject` (`maxLength: 160`) in `/inquiries/inq_2`.
 10. **Client-Forged Timestamp**: Verified customer creating `/users/cust_1/addresses/addr_1` with `createdAt: Timestamp(2020-01-01)` instead of `request.time`.
 11. **Immortal Field Mutation**: Verified customer updating `/users/cust_1/private/info` with changed `createdAt` or `uid`.
 12. **Terminal State Bypass**: Verified customer attempting to edit `/inquiries/inq_1` after `existing().status == 'Resolved'`.
-13. **Unauthorized Staff Vault Access**: Non-admin authenticated user attempting `get`, `list`, `create`, `update`, or `delete` on `/staffAccounts/staff_maria`.
+13. **Unauthorized Staff Vault Access**: Unrelated non-admin user attempting `get`, `list`, `create`, `update`, or `delete` on `/staffAccounts/staff_maria` (or Staff attempting `delete` or `role`/`status` escalation on their own record).
 14. **Customer Store Settings Tampering**: Non-admin user attempting `create`, `update`, `delete`, or collection `list` on `/storeSettings/public`.
 15. **Oversized Catalog Image Poisoning**: Admin or user attempting to write `primaryImageUrl` > `500000` bytes or ghost field into `/storeCatalog/prod_1`.

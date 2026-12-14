@@ -2,7 +2,7 @@
   "entities": {
     "AdminMember": {
       "title": "AdminMember",
-      "description": "Authorized store administrator record verified against UID.",
+      "description": "Authorized store administrator record verified against UID, including profile and credential restore metadata.",
       "type": "object",
       "properties": {
         "uid": {
@@ -19,18 +19,40 @@
           "minLength": 3,
           "maxLength": 160
         },
+        "fullName": {
+          "type": "string",
+          "description": "Administrator full display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "description": "Administrator sign-in username.",
+          "minLength": 1,
+          "maxLength": 40
+        },
         "role": {
           "type": "string",
           "enum": ["Admin"],
           "description": "Administrator role designation."
         },
+        "credentialToken": {
+          "type": "string",
+          "description": "HMAC-signed server restore token containing hashed admin credentials (empty string if not yet initialized).",
+          "maxLength": 1200
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp when admin record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin record was last updated."
         }
       },
-      "required": ["uid", "email", "role", "createdAt"]
+      "required": ["uid", "email", "fullName", "username", "role", "credentialToken", "createdAt", "updatedAt"]
     },
     "UserPublicProfile": {
       "title": "UserPublicProfile",
@@ -428,7 +450,7 @@
     },
     "StaffAccountRecord": {
       "title": "StaffAccountRecord",
-      "description": "Admin-managed persistent staff account backup synchronized to Firestore.",
+      "description": "Persistent staff account backup synchronized to Firestore (Admin full CRUD; verified Staff owner self-read, self-registration as active Staff, and self-update of fullName/credentialToken; Admin-only deletion).",
       "type": "object",
       "properties": {
         "staffKey": {
@@ -670,7 +692,7 @@
     },
     "/staffAccounts/{staffKey}": {
       "schema": { "$ref": "#/entities/StaffAccountRecord" },
-      "description": "Verified store-admin-only persistent backup of staff accounts."
+      "description": "Persistent staff account vault: Store Admin has full CRUD; verified Gmail Staff owners may read, self-register as active Staff, and update own name/credentialToken; strictly Admin-only deletion."
     },
     "/storeSettings/{settingId}": {
       "schema": { "$ref": "#/entities/StoreContactSettings" },

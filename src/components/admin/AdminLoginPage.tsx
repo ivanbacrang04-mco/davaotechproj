@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, ShieldCheck, UserPlus } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, getClientAuthEpoch, syncClientAuthEpoch } from '../../lib/api.ts';
@@ -20,7 +20,14 @@ type ApiErr = Error & {
 
 export function AdminLoginPage() {
   const { user, loginSession, navigate, notify } = useApp();
-  const { loginWithGoogle } = useFirebase();
+  const {
+    firebaseUser,
+    authReady,
+    isBootstrapAdmin,
+    loginWithGoogle,
+    fetchAdminAccountFromCloud,
+    syncAdminAccountToCloud,
+  } = useFirebase();
   const [bootstrapStatus, setBootstrapStatus] = useState<{
     needsFirstRunSetup: boolean;
     envPasscodeConfigured: boolean;
@@ -28,13 +35,16 @@ export function AdminLoginPage() {
     authEpoch?: string;
   } | null>(null);
 
-  const [viewMode, setViewMode] = useState<'login' | 'forgot'>('login');
+  const [checkingBootstrap, setCheckingBootstrap] = useState(true);
+  const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [resetRequested, setResetRequested] = useState(false);
   const [resetCode, setResetCode] = useState('');
   const [newResetPw, setNewResetPw] = useState('');
@@ -66,12 +76,20 @@ export function AdminLoginPage() {
       .then((s) => {
         syncClientAuthEpoch(s.authEpoch);
         setBootstrapStatus(s);
+        if (s.needsFirstRunSetup || !s.superAdminExists) {
+          setViewMode((prev) => (prev === 'forgot' ? 'forgot' : 'register'));
+        } else {
+          setViewMode((prev) => (prev === 'register' ? 'login' : prev));
+        }
         return s;
       })
       .catch(() => {
         const fallback = { needsFirstRunSetup: false, envPasscodeConfigured: false, superAdminExists: true };
         setBootstrapStatus(fallback);
         return fallback;
+      })
+      .finally(() => {
+        setCheckingBootstrap(false);
       });
   };
 
@@ -82,6 +100,30 @@ export function AdminLoginPage() {
     }
     void refreshBootstrapStatus();
   }, [user, navigate]);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified || !isBootstrapAdmin) return;
+    if (!bootstrapStatus || bootstrapStatus.superAdminExists) return;
+    let cancelled = false;
+    void fetchAdminAccountFromCloud(firebaseUser)
+      .then((cloudAdmin) => {
+        if (cancelled || !cloudAdmin?.credentialToken) return;
+        saveAdminSelfSnapshot(
+          {
+            fullName: cloudAdmin.fullName,
+            username: cloudAdmin.username,
+            email: cloudAdmin.email,
+            role: 'Super Admin',
+          },
+          cloudAdmin.credentialToken
+        );
+        void refreshBootstrapStatus();
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser, isBootstrapAdmin, bootstrapStatus, fetchAdminAccountFromCloud]);
 
   const openInvalidModal = (
     message: string,
@@ -150,7 +192,8 @@ export function AdminLoginPage() {
     const check = validateRealGmailAddress(validEmail);
     if (!check.valid) return;
 
-    if (bootstrapStatus?.needsFirstRunSetup) {
+    if (viewMode === 'register' || bootstrapStatus?.needsFirstRunSetup) {
+      setViewMode('register');
       setGoogleProof({ token: 'vercel-direct-fallback', email: check.email });
       setEmail(check.email);
       notify(`Direct Gmail verified: ${check.email}`, 'success');
@@ -179,6 +222,13 @@ export function AdminLoginPage() {
     } catch (err: unknown) {
       const apiErr = err as ApiErr;
       const msg = apiErr instanceof Error ? apiErr.message : 'Direct login failed.';
+      if (apiErr.noAdminYet) {
+        setViewMode('register');
+        setGoogleProof({ token: 'vercel-direct-fallback', email: check.email });
+        setEmail(check.email);
+        notify(`Gmail verified (${check.email})! Complete the form below to create your Admin account.`, 'info');
+        return;
+      }
       openInvalidModal(msg, check.email, 'Admin Sign-In Blocked');
     } finally {
       setConnectingGoogle(false);
@@ -202,10 +252,15 @@ export function AdminLoginPage() {
 
     if (!googleProof?.token || googleProof.email !== check.email) {
       openInvalidModal(
-        `You must connect & verify ${check.email} via Google Sign-In before claiming the Super Admin account.`,
+        `You must connect & verify ${check.email} via Google Sign-In before creating the Store Admin account.`,
         check.email,
         'Google Gmail Connection Required'
       );
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.');
       return;
     }
 
@@ -225,6 +280,12 @@ export function AdminLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+        void syncAdminAccountToCloud({
+          fullName: res.user.fullName,
+          username: res.user.username,
+          email: res.user.email,
+          adminSnapshot: res.adminSnapshot,
+        }).catch(() => false);
       }
       loginSession(res.token, res.user);
       notify(`Super Admin initialized & connected to ${res.user.email}.`, 'success');
@@ -258,7 +319,11 @@ export function AdminLoginPage() {
         return;
       }
       const idToken = await fbUser.getIdToken(true);
-      const snap = findAdminSelfSnapshot(check.email);
+      let snap = findAdminSelfSnapshot(check.email);
+      const cloudAdmin = await fetchAdminAccountFromCloud(fbUser).catch(() => null);
+      if (!snap && cloudAdmin?.credentialToken) {
+        snap = cloudAdmin.credentialToken;
+      }
       const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
         body: JSON.stringify({ portal: 'admin', firebaseIdToken: idToken, restoreSnapshot: snap }),
@@ -266,6 +331,15 @@ export function AdminLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+        void syncAdminAccountToCloud(
+          {
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            adminSnapshot: res.adminSnapshot,
+          },
+          fbUser
+        ).catch(() => false);
       }
       loginSession(res.token, res.user);
       notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
@@ -346,6 +420,14 @@ export function AdminLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.adminSnapshot) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+        if (firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === res.user.email.toLowerCase()) {
+          void syncAdminAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            adminSnapshot: res.adminSnapshot,
+          }).catch(() => false);
+        }
       }
       loginSession(res.token, res.user);
       notify(`Signed in to Admin Console as ${res.user.role}.`, 'success');
@@ -416,6 +498,14 @@ export function AdminLoginPage() {
       });
       if (res.adminSnapshot && res.user) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+        if (firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === res.user.email.toLowerCase()) {
+          void syncAdminAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            adminSnapshot: res.adminSnapshot,
+          }).catch(() => false);
+        }
       }
       notify(res.message, 'success');
       setPassword(newResetPw);
@@ -451,19 +541,24 @@ export function AdminLoginPage() {
         </div>
 
         <div className="bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-6">
-          {bootstrapStatus?.needsFirstRunSetup ? (
+          {checkingBootstrap ? (
+            <div className="py-12 text-center space-y-2">
+              <div className="w-6 h-6 border-2 border-[#0088FF] border-t-transparent rounded-full animate-spin mx-auto" />
+              <p className="text-xs text-slate-400">Checking Store Admin account status...</p>
+            </div>
+          ) : viewMode === 'register' && !bootstrapStatus?.superAdminExists && !bootstrapStatus?.envPasscodeConfigured ? (
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  First-Run Owner Setup · Real Gmail Required
+                  No Admin Account Yet · Real Gmail Required
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
-                  Claim Super Admin Account
+                  Create Admin Account
                 </h1>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  All previous Admin accounts were cleared. Connect a genuine Google-verified{' '}
-                  <span className="font-mono text-slate-200">@gmail.com</span> account to claim the sole Store Owner account.
+                  There is no Store Admin account yet. Connect your genuine{' '}
+                  <span className="font-mono text-slate-200">@gmail.com</span> account and set your credentials to save your permanent Store Admin account.
                 </p>
               </div>
 
@@ -499,20 +594,38 @@ export function AdminLoginPage() {
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={connectingGoogle}
-                    onClick={handleConnectGoogleForSetup}
-                    className="w-full py-2.5 px-3 rounded-lg bg-white text-[#07090E] text-xs font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
-                  >
-                    {connectingGoogle ? 'Connecting Google...' : 'Connect Real Gmail via Google Sign-In'}
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={connectingGoogle}
+                      onClick={handleConnectGoogleForSetup}
+                      className="w-full py-2.5 px-3 rounded-lg bg-white text-[#07090E] text-xs font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                    >
+                      {connectingGoogle ? 'Connecting Google...' : 'Connect Real Gmail via Google Sign-In'}
+                    </button>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
+                      <span>Popup blocked on browser?</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openInvalidModal(
+                            'Enter your real @gmail.com address directly to verify it for your new Store Admin account.',
+                            email.includes('@') ? email : undefined,
+                            'Direct Gmail Verification'
+                          );
+                        }}
+                        className="text-[#0088FF] hover:underline font-medium"
+                      >
+                        Direct Gmail Sign-In →
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
 
               <form onSubmit={handleBootstrap} className="space-y-4">
                 <div>
-                  <label className="block text-xs text-slate-300 mb-1">Owner Full Name</label>
+                  <label className="block text-xs text-slate-300 mb-1">Owner Full Name *</label>
                   <input
                     type="text"
                     required
@@ -522,67 +635,127 @@ export function AdminLoginPage() {
                     className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">Admin Username</label>
-                  <input
-                    type="text"
-                    required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="admin_owner"
-                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">
-                    Verified Gmail Address (@gmail.com)
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    readOnly={Boolean(googleProof)}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Connect Google Gmail above..."
-                    className={`w-full bg-[#07090E] border rounded-lg px-3.5 py-2.5 text-sm text-white focus:outline-none ${
-                      googleProof
-                        ? 'border-emerald-500/40 text-emerald-200'
-                        : 'border-white/15 focus:border-[#0088FF]'
-                    }`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">
-                    Password (min. 8 characters)
-                  </label>
-                  <div className="relative">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Admin Username *</label>
                     <input
-                      type={showPassword ? 'text' : 'password'}
+                      type="text"
                       required
-                      minLength={8}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Choose a strong password"
-                      className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="admin_owner"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3.5 py-2 text-sm text-white font-mono focus:outline-none focus:border-[#0088FF]"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                    >
-                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      Verified Gmail *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      readOnly={Boolean(googleProof)}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Connect Google above"
+                      className={`w-full bg-[#07090E] border rounded-lg px-3.5 py-2 text-sm text-white focus:outline-none ${
+                        googleProof
+                          ? 'border-emerald-500/40 text-emerald-200'
+                          : 'border-white/15 focus:border-[#0088FF]'
+                      }`}
+                    />
                   </div>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      Password (min. 8 chars) *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Min. 8 characters"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      >
+                        {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      Confirm Password *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Repeat password"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((v) => !v)}
+                        aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      >
+                        {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {confirmPassword.length > 0 && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      password === confirmPassword ? 'text-emerald-400' : 'text-red-400'
+                    }`}
+                  >
+                    {password === confirmPassword
+                      ? 'Passwords match'
+                      : 'Passwords do not match — click the eye icon to check'}
+                  </p>
+                )}
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50"
+                  className="w-full py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2"
                 >
-                  {submitting ? 'Verifying & Initializing...' : 'Claim Super Admin & Enter Dashboard'}
+                  <UserPlus className="w-4 h-4" />
+                  {submitting ? 'Verifying & Creating...' : 'Create Admin Account'}
                 </button>
               </form>
+
+              <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode('login');
+                    setError('');
+                  }}
+                  className="text-slate-300 hover:text-white"
+                >
+                  ← Back to Admin Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/staff/login')}
+                  className="text-emerald-400 hover:underline font-medium"
+                >
+                  Staff Portal Login →
+                </button>
+              </div>
             </>
           ) : viewMode === 'forgot' ? (
             <>
@@ -842,6 +1015,20 @@ export function AdminLoginPage() {
                 </button>
               </form>
 
+              {!bootstrapStatus?.superAdminExists && !bootstrapStatus?.envPasscodeConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('');
+                    setViewMode('register');
+                  }}
+                  className="w-full py-2.5 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-[#66B8FF] text-sm font-semibold hover:bg-[#0088FF]/20 inline-flex items-center justify-center gap-2"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Create Admin Account (Real Gmail Required)
+                </button>
+              )}
+
               <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>Store Staff Member?</span>
                 <button
@@ -864,7 +1051,13 @@ export function AdminLoginPage() {
         attemptedEmail={invalidModal.attemptedEmail}
         onClose={() => setInvalidModal((prev) => ({ ...prev, open: false }))}
         connectingGoogle={connectingGoogle}
-        onConnectGoogle={invalidModal.showGoogleAction ? handleGooglePortalLogin : undefined}
+        onConnectGoogle={
+          invalidModal.showGoogleAction
+            ? viewMode === 'register'
+              ? handleConnectGoogleForSetup
+              : handleGooglePortalLogin
+            : undefined
+        }
         allowDirectInput={true}
         onDirectGmailSubmit={handleDirectGmailSubmit}
       />

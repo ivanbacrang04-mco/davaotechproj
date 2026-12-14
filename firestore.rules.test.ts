@@ -112,11 +112,11 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
   },
   {
     id: 13,
-    name: 'Non-Admin Read or Mutation on StaffAccountRecord Vault',
+    name: 'Unrelated Non-Admin Read or Mutation on StaffAccountRecord Vault',
     targetPath: '/staffAccounts/staff_maria',
     operation: 'get',
     expected: 'PERMISSION_DENIED',
-    reason: 'Only verified store admin (isAdmin / isBootstrapAdmin) may access /staffAccounts',
+    reason: 'Only verified store admin (isAdmin) or the verified Gmail Staff owner (existing().email == request.auth.token.email) may read /staffAccounts',
   },
   {
     id: 14,
@@ -133,5 +133,21 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     operation: 'create',
     expected: 'PERMISSION_DENIED',
     reason: 'isValidStoreCatalogItem enforces primaryImageUrl.size() <= 500000 and strict keys().hasOnly',
+  },
+  {
+    id: 16,
+    name: 'Staff Self-Delete Denial on StaffAccountRecord',
+    targetPath: '/staffAccounts/staff_maria',
+    operation: 'delete',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Staff accounts stay permanent until deleted strictly by verified Store Admin (isAdmin())',
+  },
+  {
+    id: 17,
+    name: 'Staff Role or Status Escalation on Own StaffAccountRecord',
+    targetPath: '/staffAccounts/staff_maria',
+    operation: 'update',
+    expected: 'PERMISSION_DENIED',
+    reason: 'Verified Staff owner may only update fullName, credentialToken, and updatedAt while role, status, username, and email remain immutable',
   },
 ];

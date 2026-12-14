@@ -45,12 +45,22 @@ service cloud.firestore {
 
     // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
     function isValidAdminMember(data) {
-      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+      return data.keys().hasAll([
+          'uid', 'email', 'fullName', 'username', 'role',
+          'credentialToken', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'fullName', 'username', 'role',
+          'credentialToken', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 40 &&
         data.role is string && data.role == 'Admin' &&
-        data.createdAt is timestamp;
+        data.credentialToken is string && data.credentialToken.size() <= 1200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     function isValidStaffAccountRecord(data, staffKey) {
@@ -253,36 +263,75 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Admins collection (bootstrap admin or verified admin may manage; verified owner/admin may read own doc)
+    // Admins collection (strictly verified bootstrap/existing admins; no non-admin self-promotion)
     match /admins/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && isAdmin();
       allow list: if isAdmin();
       allow create: if isValidId(userId) &&
-        (isBootstrapAdmin() || isOwner(userId)) &&
+        isBootstrapAdmin() &&
         isValidAdminMember(incoming()) &&
         incoming().uid == userId &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
-    }
-
-    // Persistent Staff Account Vault (strictly verified Store Admin read/write/delete)
-    match /staffAccounts/{staffKey} {
-      allow get: if isValidId(staffKey) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(staffKey) &&
-        isAdmin() &&
-        isValidStaffAccountRecord(incoming(), staffKey) &&
+        incoming().email == request.auth.token.email &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(staffKey) &&
+      allow update: if isValidId(userId) &&
         isAdmin() &&
-        isValidStaffAccountRecord(incoming(), staffKey) &&
+        isValidAdminMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'username', 'email', 'role', 'status', 'credentialToken', 'updatedAt'
-        ]) &&
+          'email', 'fullName', 'username', 'credentialToken', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Persistent Staff Account Vault (Admin full CRUD; verified Gmail Staff owner self-read, self-registration as Staff, and password/name update; Admin-only deletion)
+    match /staffAccounts/{staffKey} {
+      allow get: if isValidId(staffKey) && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.email == request.auth.token.email);
+      allow create: if isValidId(staffKey) &&
+        isValidStaffAccountRecord(incoming(), staffKey) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isVerifiedUser() &&
+            incoming().email == request.auth.token.email &&
+            incoming().email.matches('.*@gmail[.]com$') &&
+            incoming().role == 'Staff' &&
+            incoming().status == 'active'
+          )
+        );
+      allow update: if isValidId(staffKey) &&
+        isValidStaffAccountRecord(incoming(), staffKey) &&
         incoming().staffKey == existing().staffKey &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'username', 'email', 'role', 'status', 'credentialToken', 'updatedAt'
+            ])
+          ) ||
+          (
+            isVerifiedUser() &&
+            existing().email == request.auth.token.email &&
+            existing().status == 'active' &&
+            incoming().email == existing().email &&
+            incoming().username == existing().username &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'credentialToken', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(staffKey) && isAdmin();
     }
 

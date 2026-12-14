@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -24,7 +25,7 @@ import {
   signOutFirebase,
   testConnection,
 } from '../lib/firebase.ts';
-import type { AdminStaffVaultEntry } from '../lib/staffVault.ts';
+import { deriveStaffDocKey, type AdminStaffVaultEntry } from '../lib/staffVault.ts';
 import { getAdminVault, findAdminSelfSnapshot } from '../lib/adminVault.ts';
 import {
   deriveProductDocId,
@@ -85,6 +86,15 @@ export interface CloudStaffAccount {
   email: string;
   role: 'Staff' | 'Sales Staff' | 'Inventory Staff' | 'Payment Staff';
   status: 'active' | 'suspended';
+  credentialToken: string;
+}
+
+export interface CloudAdminAccount {
+  uid: string;
+  email: string;
+  fullName: string;
+  username: string;
+  role: 'Admin';
   credentialToken: string;
 }
 
@@ -175,6 +185,29 @@ interface FirebaseContextValue {
   cloudStaffAccounts: CloudStaffAccount[];
   syncStaffAccountsToCloud: (records: AdminStaffVaultEntry[]) => Promise<number>;
   deleteStaffAccountsFromCloud: (staffKeys: string[]) => Promise<void>;
+  fetchStaffAccountFromCloudByEmail: (email: string, userOverride?: User) => Promise<CloudStaffAccount | null>;
+  syncOwnStaffAccountToCloud: (
+    input: {
+      fullName?: string | null;
+      username?: string | null;
+      email?: string | null;
+      role?: string | null;
+      status?: string | null;
+      staffSnapshot?: string | null;
+    },
+    userOverride?: User
+  ) => Promise<boolean>;
+  fetchAdminAccountFromCloud: (userOverride?: User) => Promise<CloudAdminAccount | null>;
+  syncAdminAccountToCloud: (
+    input: {
+      fullName?: string | null;
+      username?: string | null;
+      email?: string | null;
+      adminSnapshot?: string | null;
+    },
+    userOverride?: User
+  ) => Promise<boolean>;
+  deleteAdminAccountFromCloud: (userOverride?: User) => Promise<boolean>;
   cloudStoreContact: CloudStoreContact | null;
   syncStoreContactToCloud: (input: Record<string, unknown>) => Promise<boolean>;
 }
@@ -410,18 +443,53 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
     if (isRecognizedAdminEmail(u.email)) {
       try {
-        await setDoc(
-          doc(db, 'admins', uid),
-          {
+        const adminRef = doc(db, 'admins', uid);
+        const adminSnap = await getDoc(adminRef);
+        const defaultName =
+          sanitizeBlueprintString(u.displayName || 'Store Owner', BLUEPRINT_LIMITS.fullNameMax);
+        const safeName = defaultName.length >= 2 ? defaultName : 'Store Owner';
+        const defaultUsername =
+          sanitizeBlueprintString(
+            (u.email.split('@')[0] || 'admin').toLowerCase().replace(/[^a-z0-9._-]/g, ''),
+            BLUEPRINT_LIMITS.usernameMax
+          ) || 'admin';
+        if (adminSnap.exists()) {
+          const existingAdmin = adminSnap.data() as Record<string, unknown>;
+          if (!existingAdmin.updatedAt || typeof existingAdmin.credentialToken !== 'string') {
+            await setDoc(adminRef, {
+              uid,
+              email,
+              fullName:
+                typeof existingAdmin.fullName === 'string' && existingAdmin.fullName.length >= 2
+                  ? sanitizeBlueprintString(existingAdmin.fullName, BLUEPRINT_LIMITS.fullNameMax)
+                  : safeName,
+              username:
+                typeof existingAdmin.username === 'string' && existingAdmin.username.length >= 1
+                  ? sanitizeBlueprintString(existingAdmin.username, BLUEPRINT_LIMITS.usernameMax)
+                  : defaultUsername,
+              role: 'Admin',
+              credentialToken:
+                typeof existingAdmin.credentialToken === 'string'
+                  ? sanitizeBlueprintString(existingAdmin.credentialToken, BLUEPRINT_LIMITS.credentialTokenMax)
+                  : '',
+              createdAt: existingAdmin.createdAt || serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else {
+          await setDoc(adminRef, {
             uid,
-            email: u.email,
+            email,
+            fullName: safeName,
+            username: defaultUsername,
             role: 'Admin',
+            credentialToken: '',
             createdAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+            updatedAt: serverTimestamp(),
+          });
+        }
       } catch {
-        // ignore
+        // ignore if caller is not bootstrap admin
       }
     }
   }, []);
@@ -879,6 +947,232 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser]
   );
 
+  const fetchStaffAccountFromCloudByEmail = useCallback(
+    async (rawEmail: string, userOverride?: User): Promise<CloudStaffAccount | null> => {
+      const activeUser = userOverride || firebaseUser;
+      const cleanEmail = sanitizeBlueprintString(rawEmail, BLUEPRINT_LIMITS.emailMax).toLowerCase();
+      if (!activeUser || !activeUser.emailVerified || !cleanEmail) {
+        return null;
+      }
+      try {
+        const q = query(collection(db, 'staffAccounts'), where('email', '==', cleanEmail));
+        const snap = await getDocs(q);
+        if (snap.empty) return null;
+        const d = snap.docs[0];
+        const data = d.data() as Omit<CloudStaffAccount, 'id'>;
+        return { id: d.id, ...data };
+      } catch {
+        return null;
+      }
+    },
+    [firebaseUser]
+  );
+
+  const syncOwnStaffAccountToCloud = useCallback(
+    async (
+      input: {
+        fullName?: string | null;
+        username?: string | null;
+        email?: string | null;
+        role?: string | null;
+        status?: string | null;
+        staffSnapshot?: string | null;
+      },
+      userOverride?: User
+    ): Promise<boolean> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified || !activeUser.email) {
+        return false;
+      }
+      const email = sanitizeBlueprintString(
+        input.email || activeUser.email,
+        BLUEPRINT_LIMITS.emailMax
+      ).toLowerCase();
+      if (email !== activeUser.email.trim().toLowerCase()) {
+        return false;
+      }
+      const fullNameRaw = sanitizeBlueprintString(
+        input.fullName || activeUser.displayName || 'Store Staff',
+        BLUEPRINT_LIMITS.fullNameMax
+      );
+      const fullName = fullNameRaw.length >= 2 ? fullNameRaw : 'Store Staff';
+      const usernameRaw = sanitizeBlueprintString(
+        (input.username || email.split('@')[0] || 'staff')
+          .toLowerCase()
+          .replace(/^@+/, '')
+          .replace(/[^a-z0-9._-]/g, ''),
+        BLUEPRINT_LIMITS.usernameMax
+      );
+      const username = usernameRaw.length >= 3 ? usernameRaw : `staff_${Date.now().toString().slice(-4)}`;
+      const credentialToken = sanitizeBlueprintString(
+        input.staffSnapshot || '',
+        BLUEPRINT_LIMITS.credentialTokenMax
+      );
+      if (credentialToken.length < 16) {
+        return false;
+      }
+
+      try {
+        const q = query(collection(db, 'staffAccounts'), where('email', '==', email));
+        const existingSnap = await getDocs(q);
+        if (!existingSnap.empty) {
+          const existingDoc = existingSnap.docs[0];
+          const existingData = existingDoc.data() as Partial<CloudStaffAccount>;
+          if (existingData.status === 'suspended') {
+            return false;
+          }
+          if (existingData.fullName === fullName && existingData.credentialToken === credentialToken) {
+            return true;
+          }
+          await updateDoc(existingDoc.ref, {
+            fullName,
+            credentialToken,
+            updatedAt: serverTimestamp(),
+          });
+          return true;
+        }
+
+        const staffKey = sanitizeBlueprintId(deriveStaffDocKey(username, email), BLUEPRINT_LIMITS.uidMax);
+        const ref = doc(db, 'staffAccounts', staffKey);
+        const docPath = `staffAccounts/${staffKey}`;
+        try {
+          await setDoc(ref, {
+            staffKey,
+            fullName,
+            username,
+            email,
+            role: 'Staff',
+            status: 'active',
+            credentialToken,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return true;
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, docPath);
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'staffAccounts');
+      }
+    },
+    [firebaseUser]
+  );
+
+  const fetchAdminAccountFromCloud = useCallback(
+    async (userOverride?: User): Promise<CloudAdminAccount | null> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified || !isRecognizedAdminEmail(activeUser.email)) {
+        return null;
+      }
+      const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
+      try {
+        const snap = await getDoc(doc(db, 'admins', uid));
+        if (!snap.exists()) return null;
+        return snap.data() as CloudAdminAccount;
+      } catch {
+        return null;
+      }
+    },
+    [firebaseUser]
+  );
+
+  const syncAdminAccountToCloud = useCallback(
+    async (
+      input: {
+        fullName?: string | null;
+        username?: string | null;
+        email?: string | null;
+        adminSnapshot?: string | null;
+      },
+      userOverride?: User
+    ): Promise<boolean> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified || !activeUser.email || !isRecognizedAdminEmail(activeUser.email)) {
+        return false;
+      }
+      const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
+      const email = sanitizeBlueprintString(input.email || activeUser.email, BLUEPRINT_LIMITS.emailMax).toLowerCase();
+      const rawName = sanitizeBlueprintString(
+        input.fullName || activeUser.displayName || 'Store Owner',
+        BLUEPRINT_LIMITS.fullNameMax
+      );
+      const fullName = rawName.length >= 2 ? rawName : 'Store Owner';
+      const username =
+        sanitizeBlueprintString(
+          (input.username || email.split('@')[0] || 'admin').toLowerCase().replace(/^@+/, ''),
+          BLUEPRINT_LIMITS.usernameMax
+        ) || 'admin';
+      const credentialToken = sanitizeBlueprintString(
+        input.adminSnapshot || '',
+        BLUEPRINT_LIMITS.credentialTokenMax
+      );
+
+      const docPath = `admins/${uid}`;
+      const ref = doc(db, 'admins', uid);
+      try {
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          const existingData = snap.data() as Partial<CloudAdminAccount> & {
+            createdAt?: unknown;
+            updatedAt?: unknown;
+          };
+          if (
+            existingData.updatedAt &&
+            existingData.email === email &&
+            existingData.fullName === fullName &&
+            existingData.username === username &&
+            existingData.credentialToken === credentialToken
+          ) {
+            return true;
+          }
+          await setDoc(ref, {
+            uid,
+            email,
+            fullName,
+            username,
+            role: 'Admin',
+            credentialToken: credentialToken || existingData.credentialToken || '',
+            createdAt: existingData.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(ref, {
+            uid,
+            email,
+            fullName,
+            username,
+            role: 'Admin',
+            credentialToken,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, docPath);
+      }
+    },
+    [firebaseUser]
+  );
+
+  const deleteAdminAccountFromCloud = useCallback(
+    async (userOverride?: User): Promise<boolean> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified || !isRecognizedAdminEmail(activeUser.email)) {
+        return false;
+      }
+      const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
+      const docPath = `admins/${uid}`;
+      try {
+        await deleteDoc(doc(db, 'admins', uid));
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, docPath);
+      }
+    },
+    [firebaseUser]
+  );
+
   const syncStoreContactToCloud = useCallback(
     async (rawInput: Record<string, unknown>): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
@@ -977,6 +1271,11 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         cloudStaffAccounts,
         syncStaffAccountsToCloud,
         deleteStaffAccountsFromCloud,
+        fetchStaffAccountFromCloudByEmail,
+        syncOwnStaffAccountToCloud,
+        fetchAdminAccountFromCloud,
+        syncAdminAccountToCloud,
+        deleteAdminAccountFromCloud,
         cloudStoreContact,
         syncStoreContactToCloud,
       }}

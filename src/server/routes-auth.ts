@@ -1536,7 +1536,29 @@ authRouter.put('/profile', requireAuth, (req: AuthedRequest, res) => {
     }
   })();
 
-  res.json({ user: resolveUserById(req.authUser!.id) });
+  checkpointDatabase();
+  const updatedUser = resolveUserById(req.authUser!.id);
+  let adminSnapshot: string | undefined;
+  let staffSnapshot: string | undefined;
+
+  if (updatedUser && updatedUser.role !== 'Customer') {
+    const fullRow = db
+      .prepare('SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?')
+      .get(updatedUser.id) as any;
+    if (fullRow) {
+      if (updatedUser.role === 'Super Admin' || updatedUser.role === 'Admin') {
+        adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: updatedUser.role }) || undefined;
+      } else {
+        staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: updatedUser.role }) || undefined;
+      }
+    }
+  }
+
+  res.json({
+    user: updatedUser,
+    ...(adminSnapshot ? { adminSnapshot } : {}),
+    ...(staffSnapshot ? { staffSnapshot } : {}),
+  });
 });
 
 authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {

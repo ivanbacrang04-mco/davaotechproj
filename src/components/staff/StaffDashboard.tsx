@@ -7,9 +7,13 @@ import {
   ClipboardList,
   CreditCard,
   ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
   LocateFixed,
   Lock,
   LogOut,
+  MailCheck,
   MapPin,
   Menu,
   MessageSquare,
@@ -18,6 +22,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Settings,
   ShoppingBag,
   Square,
   Store,
@@ -27,7 +32,9 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
+import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
+import { saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -36,9 +43,9 @@ import {
 } from '../maps/DeliveryTrackingMap.tsx';
 import { resolveFallbackLocationPoint, STORE_ORIGIN } from '../../shared/shipping.ts';
 import { StaffLoginPage } from './StaffLoginPage.tsx';
-import type { OrderStatus } from '../../shared/types.ts';
+import type { OrderStatus, UserSession } from '../../shared/types.ts';
 
-type StaffTab = 'operations' | 'orders' | 'tracking' | 'inventory' | 'payments' | 'inquiries';
+type StaffTab = 'operations' | 'orders' | 'tracking' | 'inventory' | 'payments' | 'inquiries' | 'settings';
 
 const STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'];
 
@@ -144,6 +151,7 @@ export function StaffDashboard() {
     { id: 'inventory', label: 'Inventory & Stock Control', icon: PackageCheck, visible: true },
     { id: 'payments', label: 'Payments & Verification', icon: CreditCard, visible: canPayments },
     { id: 'inquiries', label: 'Customer Inquiries', icon: MessageSquare, visible: canInquiries },
+    { id: 'settings', label: 'Settings', icon: Settings, visible: true },
   ];
 
   const allowedNav = navItems.filter((n) => n.visible);
@@ -190,7 +198,7 @@ export function StaffDashboard() {
           </p>
         </div>
 
-        <nav className="flex-1 px-3 py-3 flex flex-col justify-start gap-1 overflow-hidden">
+        <nav className="flex-1 px-3 py-3 flex flex-col justify-start gap-1 overflow-y-auto">
           {allowedNav.map((item) => (
             <button
               key={item.id}
@@ -215,7 +223,7 @@ export function StaffDashboard() {
               Admin-Only Controls
             </p>
             <p className="leading-relaxed">
-              Pricing, product deletion, refunds, reports export, store settings, and accounts are controlled only by Store Admin.
+              Pricing, product deletion, refunds, reports export, store-wide settings, and account deletion are controlled only by Store Admin.
             </p>
           </div>
         </nav>
@@ -399,6 +407,7 @@ export function StaffDashboard() {
           )}
           {activeTab === 'payments' && canPayments && <StaffPaymentsModule />}
           {activeTab === 'inquiries' && canInquiries && <StaffInquiriesModule />}
+          {activeTab === 'settings' && <StaffSettingsModule user={user} />}
         </main>
       </div>
     </div>
@@ -2106,6 +2115,310 @@ function StaffInquiriesModule() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function StaffSettingsModule({ user }: { user: UserSession }) {
+  const { notify } = useApp();
+  const { firebaseUser, loginWithGoogle, syncOwnStaffAccountToCloud } = useFirebase();
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [connectingCloud, setConnectingCloud] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [formSuccess, setFormSuccess] = useState('');
+
+  const cloudSyncConnected = Boolean(
+    firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === user.email.toLowerCase()
+  );
+
+  const handleConnectStaffCloudSync = async () => {
+    if (connectingCloud) return;
+    setConnectingCloud(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      if ((fbUser.email || '').trim().toLowerCase() !== user.email.toLowerCase()) {
+        notify(`Please select your Staff Gmail (${user.email}) to sync with the database.`, 'error');
+        return;
+      }
+      const meRes = await apiFetch<{ staffSnapshot?: string; user?: UserSession }>('/api/auth/me');
+      if (meRes.staffSnapshot) {
+        const targetUser = meRes.user || user;
+        saveStaffSelfSnapshot(targetUser, meRes.staffSnapshot);
+        await syncOwnStaffAccountToCloud(
+          {
+            fullName: targetUser.fullName,
+            username: targetUser.username,
+            email: targetUser.email,
+            role: targetUser.role,
+            staffSnapshot: meRes.staffSnapshot,
+          },
+          fbUser
+        ).catch(() => false);
+      }
+      notify('Staff Google Cloud Database Sync connected!', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Google Cloud Sync cancelled.', 'error');
+    } finally {
+      setConnectingCloud(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    setFormError('');
+    setFormSuccess('');
+
+    if (newPassword.length < 8) {
+      const msg = 'New password must be at least 8 characters long.';
+      setFormError(msg);
+      notify(msg, 'error');
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      const msg = 'New password and confirm password do not match.';
+      setFormError(msg);
+      notify(msg, 'error');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await apiFetch<{
+        message?: string;
+        user?: UserSession;
+        staffSnapshot?: string;
+      }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: currentPassword || undefined,
+          newPassword,
+        }),
+      });
+      const targetUser = res.user || user;
+      if (res.staffSnapshot && targetUser) {
+        saveStaffSelfSnapshot(targetUser, res.staffSnapshot);
+        if (cloudSyncConnected) {
+          await syncOwnStaffAccountToCloud({
+            fullName: targetUser.fullName,
+            username: targetUser.username,
+            email: targetUser.email,
+            role: targetUser.role,
+            staffSnapshot: res.staffSnapshot,
+          }).catch(() => false);
+        }
+      }
+      const successMsg =
+        res.message ||
+        'Staff password updated permanently! You can now sign in with your new password anytime.';
+      setFormSuccess(successMsg);
+      notify(successMsg, 'success');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to update password.';
+      setFormError(msg);
+      notify(msg, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <h2 className="font-display text-2xl font-bold text-white">Staff Account Settings</h2>
+        <p className="text-xs text-slate-400 mt-0.5">
+          View your verified Staff account details and update your Store Portal password anytime.
+        </p>
+      </div>
+
+      {/* Staff Account Summary */}
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-400">
+            <UserCheck className="w-4 h-4" />
+            Permanent Staff Profile
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-emerald-300 inline-flex items-center gap-1">
+              <MailCheck className="w-3.5 h-3.5" />
+              Connected Gmail Verified
+            </span>
+            {cloudSyncConnected ? (
+              <span className="px-2.5 py-1 rounded border border-emerald-500/35 bg-emerald-500/10 text-[11px] font-medium text-emerald-300">
+                Firestore DB Synced
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={connectingCloud}
+                onClick={handleConnectStaffCloudSync}
+                className="px-2.5 py-1 rounded border border-[#0088FF]/45 bg-[#0088FF]/10 text-[11px] font-medium text-[#70BEFF] hover:bg-[#0088FF]/20 disabled:opacity-50"
+              >
+                {connectingCloud ? 'Connecting...' : 'Connect Cloud DB Sync'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="p-3 rounded-lg bg-[#07090E] border border-white/8">
+            <p className="text-slate-400">Full Name</p>
+            <p className="text-white font-semibold mt-0.5">{user.fullName}</p>
+          </div>
+          <div className="p-3 rounded-lg bg-[#07090E] border border-white/8">
+            <p className="text-slate-400">Staff Username</p>
+            <p className="text-emerald-400 font-mono font-semibold mt-0.5">
+              @{user.username || 'staff'}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg bg-[#07090E] border border-white/8">
+            <p className="text-slate-400">Verified Gmail Address</p>
+            <p className="text-slate-200 font-mono mt-0.5 break-all">{user.email}</p>
+          </div>
+          <div className="p-3 rounded-lg bg-[#07090E] border border-white/8">
+            <p className="text-slate-400">Portal Access Role</p>
+            <p className="text-white font-medium mt-0.5">{user.role}</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Change Password Card */}
+      <form
+        onSubmit={handleChangePassword}
+        className="bg-[#0F131C] border border-emerald-500/25 rounded-xl p-5 sm:p-6 space-y-5"
+      >
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+            <KeyRound className="w-4 h-4 text-emerald-400" />
+            Change Staff Password
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Set or update the password you use with your username or Gmail on{' '}
+            <span className="font-mono text-slate-300">/staff/login</span>. If you signed in with Google Gmail, you can leave Current Password blank.
+          </p>
+        </div>
+
+        {formError && (
+          <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/35 text-xs text-red-200">
+            {formError}
+          </div>
+        )}
+
+        {formSuccess && (
+          <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{formSuccess}</span>
+          </div>
+        )}
+
+        <div className="space-y-4 text-xs">
+          <div className="max-w-md">
+            <label className="block text-slate-300 mb-1">
+              Current Password <span className="text-slate-500">(optional if signed in via Google)</span>
+            </label>
+            <div className="relative">
+              <input
+                type={showCurrentPw ? 'text' : 'password'}
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Enter current password"
+                className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCurrentPw((v) => !v)}
+                aria-label={showCurrentPw ? 'Hide current password' : 'Show current password'}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                {showCurrentPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-slate-300 mb-1">
+                New Password (min. 8 characters) *
+              </label>
+              <div className="relative">
+                <input
+                  type={showNewPw ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Min. 8 characters"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNewPw((v) => !v)}
+                  aria-label={showNewPw ? 'Hide new password' : 'Show new password'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  {showNewPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 mb-1">Confirm New Password *</label>
+              <div className="relative">
+                <input
+                  type={showConfirmPw ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repeat new password"
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPw((v) => !v)}
+                  aria-label={showConfirmPw ? 'Hide confirm password' : 'Show confirm password'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  {showConfirmPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {confirmPassword.length > 0 && (
+            <p
+              className={`text-[11px] font-medium ${
+                newPassword === confirmPassword ? 'text-emerald-400' : 'text-red-400'
+              }`}
+            >
+              {newPassword === confirmPassword
+                ? 'Passwords match'
+                : 'Passwords do not match — click the eye icon to check'}
+            </p>
+          )}
+        </div>
+
+        <div className="pt-1 flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-5 py-2.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-500 disabled:opacity-50 inline-flex items-center gap-2"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {saving ? 'Updating Password...' : 'Save New Password'}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

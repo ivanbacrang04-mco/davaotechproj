@@ -2299,7 +2299,25 @@ authRouter.put("/profile", requireAuth, (req, res) => {
       ).run(req.authUser.id, preferredPayment, newsletter);
     }
   })();
-  res.json({ user: resolveUserById(req.authUser.id) });
+  checkpointDatabase();
+  const updatedUser = resolveUserById(req.authUser.id);
+  let adminSnapshot;
+  let staffSnapshot;
+  if (updatedUser && updatedUser.role !== "Customer") {
+    const fullRow = db.prepare("SELECT full_name, username, email, status, password_hash, created_at FROM users WHERE id = ?").get(updatedUser.id);
+    if (fullRow) {
+      if (updatedUser.role === "Super Admin" || updatedUser.role === "Admin") {
+        adminSnapshot = buildSignedAdminSnapshotForRow({ ...fullRow, role: updatedUser.role }) || void 0;
+      } else {
+        staffSnapshot = buildSignedStaffSnapshotForRow({ ...fullRow, role: updatedUser.role }) || void 0;
+      }
+    }
+  }
+  res.json({
+    user: updatedUser,
+    ...adminSnapshot ? { adminSnapshot } : {},
+    ...staffSnapshot ? { staffSnapshot } : {}
+  });
 });
 authRouter.post("/change-password", requireAuth, (req, res) => {
   const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";

@@ -32,7 +32,7 @@ type ApiErr = Error & {
 
 export function StaffLoginPage() {
   const { user, loginSession, logoutSession, navigate, notify } = useApp();
-  const { loginWithGoogle } = useFirebase();
+  const { firebaseUser, loginWithGoogle, fetchStaffAccountFromCloudByEmail, syncOwnStaffAccountToCloud } = useFirebase();
   const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -162,7 +162,11 @@ export function StaffLoginPage() {
         return;
       }
       verifiedIdToken = await fbUser.getIdToken(true);
-      const restoreSnapshot = findStaffSelfSnapshot(check.email);
+      let restoreSnapshot = findStaffSelfSnapshot(check.email);
+      const cloudStaff = await fetchStaffAccountFromCloudByEmail(check.email, fbUser).catch(() => null);
+      if (!restoreSnapshot && cloudStaff?.credentialToken) {
+        restoreSnapshot = cloudStaff.credentialToken;
+      }
       const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string; authEpoch?: string }>(
         '/api/auth/google-portal-login',
         {
@@ -177,6 +181,16 @@ export function StaffLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.staffSnapshot) {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        void syncOwnStaffAccountToCloud(
+          {
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            role: res.user.role,
+            staffSnapshot: res.staffSnapshot,
+          },
+          fbUser
+        ).catch(() => false);
       }
       loginSession(res.token, res.user);
       notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
@@ -255,6 +269,16 @@ export function StaffLoginPage() {
       );
       if (res.staffSnapshot) {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        void syncOwnStaffAccountToCloud(
+          {
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            role: res.user.role,
+            staffSnapshot: res.staffSnapshot,
+          },
+          fbUser
+        ).catch(() => false);
       }
       setPendingGmailLink(null);
       setInvalidModal((prev) => ({ ...prev, open: false }));
@@ -399,6 +423,15 @@ export function StaffLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.staffSnapshot) {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        if (firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === res.user.email.toLowerCase()) {
+          void syncOwnStaffAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            role: res.user.role,
+            staffSnapshot: res.staffSnapshot,
+          }).catch(() => false);
+        }
       }
       loginSession(res.token, res.user);
       notify(`Signed in to Staff Portal (@${res.user.username || res.user.fullName}).`, 'success');
@@ -489,6 +522,15 @@ export function StaffLoginPage() {
       syncClientAuthEpoch(res.authEpoch);
       if (res.staffSnapshot) {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        if (firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === res.user.email.toLowerCase()) {
+          void syncOwnStaffAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            role: res.user.role,
+            staffSnapshot: res.staffSnapshot,
+          }).catch(() => false);
+        }
       }
       loginSession(res.token, res.user);
       notify(`Staff account @${res.user.username} connected to ${res.user.email}.`, 'success');
@@ -550,6 +592,15 @@ export function StaffLoginPage() {
       });
       if (res.staffSnapshot && res.user) {
         saveStaffSelfSnapshot(res.user, res.staffSnapshot);
+        if (firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === res.user.email.toLowerCase()) {
+          void syncOwnStaffAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            role: res.user.role,
+            staffSnapshot: res.staffSnapshot,
+          }).catch(() => false);
+        }
       }
       notify(res.message, 'success');
       setPassword(newResetPw);

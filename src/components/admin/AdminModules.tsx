@@ -1447,6 +1447,7 @@ export function AdminStaffModule() {
     loginWithGoogle,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
+    syncAdminAccountToCloud,
   } = useFirebase();
   const [data, setData] = useState<{
     staff: Record<string, unknown>[];
@@ -1786,10 +1787,24 @@ export function AdminStaffModule() {
             onSubmit={async (e) => {
               e.preventDefault();
               try {
-                await apiFetch('/api/auth/profile', {
-                  method: 'PUT',
-                  body: JSON.stringify({ fullName: adminName, username: adminUsername }),
-                });
+                const res = await apiFetch<{ user?: { fullName: string; username?: string; email: string; role: string }; adminSnapshot?: string }>(
+                  '/api/auth/profile',
+                  {
+                    method: 'PUT',
+                    body: JSON.stringify({ fullName: adminName, username: adminUsername }),
+                  }
+                );
+                if (res.adminSnapshot && res.user) {
+                  saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+                  if (isBootstrapAdmin) {
+                    void syncAdminAccountToCloud({
+                      fullName: res.user.fullName,
+                      username: res.user.username,
+                      email: res.user.email,
+                      adminSnapshot: res.adminSnapshot,
+                    }).catch(() => false);
+                  }
+                }
                 await refreshMe();
                 notify('Admin username and name updated.', 'success');
                 load();
@@ -2179,6 +2194,8 @@ export function AdminSettingsModule() {
     syncProductsToCloudCatalog,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
+    syncAdminAccountToCloud,
+    deleteAdminAccountFromCloud,
     cloudStoreContact,
     syncStoreContactToCloud,
   } = useFirebase();
@@ -2386,6 +2403,9 @@ export function AdminSettingsModule() {
           confirmText: adminDeleteConfirmText,
         }),
       });
+      if (isBootstrapAdmin) {
+        await deleteAdminAccountFromCloud().catch(() => false);
+      }
       clearAdminVault();
       logoutSession();
       notify(res.message, 'success');
@@ -2412,6 +2432,14 @@ export function AdminSettingsModule() {
       });
       if (res.adminSnapshot && res.user) {
         saveAdminSelfSnapshot(res.user, res.adminSnapshot);
+        if (isBootstrapAdmin) {
+          await syncAdminAccountToCloud({
+            fullName: res.user.fullName,
+            username: res.user.username,
+            email: res.user.email,
+            adminSnapshot: res.adminSnapshot,
+          }).catch(() => false);
+        }
       }
       notify(res.message || 'Admin password saved! You can now use this password on /admin/login.', 'success');
       setNewAdminPassword('');
