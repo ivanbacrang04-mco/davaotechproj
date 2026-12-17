@@ -29,8 +29,11 @@ const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 const MAP_ID = 'DEMO_MAP_ID';
 
-const DARK_TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
-const DARK_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors &copy; CARTO';
+const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors';
+const ESRI_STREET_TILE_URL =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+const ESRI_TILE_ATTRIBUTION = 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, OpenStreetMap contributors';
 
 function escapeHtml(raw: string): string {
   return String(raw || '')
@@ -42,19 +45,40 @@ function escapeHtml(raw: string): string {
 }
 
 function attachDarkTiles(map: L.Map): L.TileLayer {
-  const layer = L.tileLayer(DARK_TILE_URL, {
-    attribution: DARK_TILE_ATTRIBUTION,
-    subdomains: 'abcd',
-    maxZoom: 20,
+  const layer = L.tileLayer(OSM_TILE_URL, {
+    attribution: OSM_TILE_ATTRIBUTION,
+    maxZoom: 19,
+    maxNativeZoom: 19,
   });
-  let switchedToOsm = false;
+  let errorCount = 0;
+  let switchedToEsri = false;
   layer.on('tileerror', () => {
-    if (switchedToOsm) return;
-    switchedToOsm = true;
-    layer.setUrl('https://tile.openstreetmap.org/{z}/{x}/{y}.png');
+    errorCount += 1;
+    if (switchedToEsri || errorCount < 2) return;
+    switchedToEsri = true;
+    layer.setUrl(ESRI_STREET_TILE_URL);
+    map.attributionControl?.removeAttribution(OSM_TILE_ATTRIBUTION);
+    map.attributionControl?.addAttribution(ESRI_TILE_ATTRIBUTION);
   });
   layer.addTo(map);
   return layer;
+}
+
+function attachLeafletResizeSync(container: HTMLElement, map: L.Map): () => void {
+  const timer = window.setTimeout(() => {
+    map.invalidateSize({ animate: false });
+  }, 140);
+  if (typeof ResizeObserver === 'undefined') {
+    return () => window.clearTimeout(timer);
+  }
+  const ro = new ResizeObserver(() => {
+    map.invalidateSize({ animate: false });
+  });
+  ro.observe(container);
+  return () => {
+    window.clearTimeout(timer);
+    ro.disconnect();
+  };
 }
 
 export function dispatchGmpQuotaExceeded() {
@@ -496,8 +520,10 @@ function FallbackLeafletCheckoutMap({
 
     mapRef.current = map;
     dropMarkerRef.current = dropMarker;
+    const detachResize = attachLeafletResizeSync(containerRef.current, map);
 
     return () => {
+      detachResize();
       map.remove();
       mapRef.current = null;
       dropMarkerRef.current = null;
@@ -518,7 +544,7 @@ function FallbackLeafletCheckoutMap({
 
   return (
     <div className="relative w-full h-[250px] sm:h-[290px] bg-[#0B0E14]">
-      <div ref={containerRef} className="dtb-leaflet-map w-full h-full z-0" />
+      <div ref={containerRef} className="dtb-leaflet-map dtb-leaflet-dark-tiles w-full h-full z-0" />
       <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto sm:max-w-md z-[400] bg-[#090B0F]/92 border border-[#00B14F]/45 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-100 backdrop-blur-xs shadow-lg space-y-0.5">
         {landmarkLabel ? (
           <p className="font-semibold text-[#4ADE80] inline-flex items-center gap-1.5">
@@ -633,8 +659,10 @@ function FallbackLeafletTrackingMap({
     mapRef.current = map;
     storeMarkerRef.current = storeMarker;
     customerMarkerRef.current = customerMarker;
+    const detachResize = attachLeafletResizeSync(containerRef.current, map);
 
     return () => {
+      detachResize();
       map.remove();
       mapRef.current = null;
       storeMarkerRef.current = null;
@@ -761,7 +789,7 @@ function FallbackLeafletTrackingMap({
 
   return (
     <div className="relative w-full h-[340px] sm:h-[410px] bg-[#0B0E14]">
-      <div ref={containerRef} className="dtb-leaflet-map w-full h-full z-0" />
+      <div ref={containerRef} className="dtb-leaflet-map dtb-leaflet-dark-tiles w-full h-full z-0" />
       <div className="pointer-events-none absolute top-3 left-12 right-3 flex flex-wrap items-center gap-2 z-[400]">
         <span className="px-2.5 py-1 rounded-full bg-[#090B0F]/92 border border-[#00B14F]/45 text-[11px] font-semibold text-emerald-300 backdrop-blur-xs shadow-lg inline-flex items-center gap-1.5">
           <span className="w-2 h-2 rounded-full bg-[#00B14F] animate-pulse" />
@@ -812,7 +840,9 @@ function FallbackLeafletStoreMap({
     }).addTo(map);
 
     mapRef.current = map;
+    const detachResize = attachLeafletResizeSync(containerRef.current, map);
     return () => {
+      detachResize();
       map.remove();
       mapRef.current = null;
     };
@@ -825,7 +855,7 @@ function FallbackLeafletStoreMap({
 
   return (
     <div className="relative w-full h-[260px] sm:h-[320px] bg-[#0B0E14]">
-      <div ref={containerRef} className="dtb-leaflet-map w-full h-full z-0" />
+      <div ref={containerRef} className="dtb-leaflet-map dtb-leaflet-dark-tiles w-full h-full z-0" />
       <div className="pointer-events-none absolute bottom-3 left-3 z-[400] bg-[#090B0F]/92 border border-[#00B14F]/45 rounded-lg px-2.5 py-1 text-[11px] text-white backdrop-blur-xs shadow-lg flex items-center gap-2">
         <span className="w-1.5 h-1.5 rounded-full bg-[#00B14F] animate-pulse shrink-0" />
         <span>
