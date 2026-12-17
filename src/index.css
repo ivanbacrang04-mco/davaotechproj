@@ -8,11 +8,27 @@
 }
 
 @layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
   html, body {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     overflow-x: clip;
     max-width: 100%;
+    overflow-wrap: break-word;
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: none;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+  }
+
+  #root {
+    overflow-x: clip;
+    max-width: 100%;
+    overscroll-behavior-x: none;
   }
 
   h1, h2, h3, h4, .font-display {

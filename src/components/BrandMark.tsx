@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Cpu } from 'lucide-react';
 
-export function BrandLogoMark({ className = 'w-5 h-5' }: { className?: string }) {
+export function BrandLogoMark({ className = 'w-4 h-4' }: { className?: string }) {
   return (
     <svg
       viewBox="0 0 36 36"
@@ -43,7 +43,7 @@ export function ProductImage({
   if (!cleanSrc || failed) {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#12161E] to-[#0B0E14] text-slate-400 p-4 text-center">
-        <Cpu className="w-5 h-5 text-[#0088FF]/70 mb-1" />
+        <Cpu className="w-3.5 h-3.5 text-[#0088FF]/70 mb-1" />
         <span className="text-xs font-medium text-slate-300 line-clamp-2">{alt}</span>
       </div>
     );

@@ -32,7 +32,7 @@ function FacebookGlyph() {
       viewBox="0 0 24 24"
       fill="currentColor"
       aria-hidden="true"
-      className="w-3.5 h-3.5"
+      className="w-2.5 h-2.5"
     >
       <path d="M13.5 21v-7.5h2.5l.4-3h-2.9V8.6c0-.9.3-1.5 1.5-1.5h1.6V4.4c-.3 0-1.2-.1-2.3-.1-2.3 0-3.8 1.4-3.8 4v2.2H8v3h2.5V21h3z" />
     </svg>
@@ -66,7 +66,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
       delayClass: '',
       accentClass:
         'bg-gradient-to-br from-[#0088FF]/30 via-[#0066CC]/20 to-[#0B1220] border-[#38A3FF]/45 text-[#7CC4FF]',
-      icon: <Mail className="w-3.5 h-3.5" />,
+      icon: <Mail className="w-2.5 h-2.5" />,
       href: email ? `mailto:${email}` : undefined,
       onClick: email ? undefined : () => navigate('/support'),
     },
@@ -78,7 +78,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
       delayClass: 'contact-3d-icon-delay-1',
       accentClass:
         'bg-gradient-to-br from-emerald-500/25 via-emerald-600/15 to-[#0B1220] border-emerald-400/40 text-emerald-300',
-      icon: <Phone className="w-3.5 h-3.5" />,
+      icon: <Phone className="w-2.5 h-2.5" />,
       href: phone && phoneHref ? `tel:${phoneHref}` : undefined,
       onClick: phone && phoneHref ? undefined : () => navigate('/support'),
     },
@@ -90,7 +90,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
       delayClass: 'contact-3d-icon-delay-2',
       accentClass:
         'bg-gradient-to-br from-amber-500/25 via-orange-500/15 to-[#0B1220] border-amber-400/40 text-amber-300',
-      icon: <MapPin className="w-3.5 h-3.5" />,
+      icon: <MapPin className="w-2.5 h-2.5" />,
       href: locationHref,
       external: true,
     },
@@ -126,7 +126,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
       delayClass: 'contact-3d-icon-delay-1',
       accentClass:
         'bg-gradient-to-br from-sky-400/30 via-[#0088FF]/20 to-[#0B1220] border-sky-400/45 text-sky-300',
-      icon: <MessageCircle className="w-3.5 h-3.5" />,
+      icon: <MessageCircle className="w-2.5 h-2.5" />,
       href: messengerUrl || undefined,
       external: Boolean(messengerUrl),
       onClick: messengerUrl ? undefined : () => navigate('/support'),
@@ -139,7 +139,7 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
         <span className="contact-3d-sheen" aria-hidden="true" />
         <span
           className={`contact-3d-icon ${tile.delayClass} shrink-0 rounded-lg border flex items-center justify-center ${
-            compact ? 'w-6 h-6' : 'w-7 h-7'
+            compact ? 'w-5 h-5' : 'w-6 h-6'
           } ${tile.accentClass}`}
           aria-hidden="true"
         >
@@ -159,14 +159,14 @@ export function StoreContactCards({ variant = 'footer' }: StoreContactCardsProps
           </span>
         </span>
 
-        <span className="contact-3d-content shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-[#66B8FF] opacity-85 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all whitespace-nowrap">
-          <span className={compact ? 'hidden sm:inline' : 'inline'}>{tile.actionHint}</span>
-          <ArrowUpRight className="w-3 h-3" />
+        <span className="contact-3d-content shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold text-[#66B8FF] opacity-90 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all whitespace-nowrap">
+          <span className="inline">{tile.actionHint}</span>
+          <ArrowUpRight className="w-2.5 h-2.5 shrink-0" />
         </span>
       </>
     );
 
-    const cardClasses = `contact-3d-card group w-full min-h-[44px] flex items-center gap-2.5 rounded-xl border border-white/10 hover:border-[#0088FF]/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0088FF]/60 bg-gradient-to-br from-[#121722] via-[#0E131D] to-[#090C12] hover:from-[#151D2C] hover:to-[#0C111B] ${
+    const cardClasses = `contact-3d-card group w-full min-h-[38px] flex items-center gap-2 rounded-xl border border-white/10 hover:border-[#0088FF]/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0088FF]/60 bg-gradient-to-br from-[#121722] via-[#0E131D] to-[#090C12] hover:from-[#151D2C] hover:to-[#0C111B] ${
       compact ? 'px-2.5 py-2' : 'px-3 py-2.5'
     }`;
 

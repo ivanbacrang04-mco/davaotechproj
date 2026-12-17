@@ -52,20 +52,20 @@ export function StoreHeader() {
 
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-[#090B0F]/95 backdrop-blur-md">
-      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-6 lg:gap-8">
+      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-8 min-h-12 sm:min-h-14 py-1.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5">
         {/* Zone 1: Brand wordmark */}
         <button
           onClick={() => navigate('/')}
-          className="flex items-center gap-2 text-left min-w-0 shrink focus-visible:outline-2 focus-visible:outline-[#0088FF] rounded"
+          className="flex items-center gap-1.5 text-left min-w-0 shrink focus-visible:outline-2 focus-visible:outline-[#0088FF] rounded"
         >
-          <BrandLogoMark className="w-5 h-5 shrink-0" />
-          <span className="font-display text-sm sm:text-lg font-bold tracking-tight text-[#F4F6FA] truncate">
+          <BrandLogoMark className="w-4 h-4 shrink-0" />
+          <span className="font-display text-[11px] sm:text-base font-bold tracking-tight text-[#F4F6FA] truncate">
             DAVAO TECH BARGAIN
           </span>
         </button>
 
         {/* Zone 2: Concise single-line navigation links */}
-        <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
+        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium">
           {navItems.map((item) => {
             const active =
               item.path === '/shop'
@@ -98,22 +98,23 @@ export function StoreHeader() {
         </nav>
 
         {/* Zone 3: Functional action controls */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 shrink-0">
           <button
             onClick={() => setSearchOpen((v) => !v)}
             aria-label="Search catalog"
-            className="p-2 sm:p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+            className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/5 text-[11px] sm:text-xs font-medium text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
           >
-            <Search className="w-3.5 h-3.5" />
+            <Search className="w-3 h-3 text-[#0088FF] shrink-0" />
+            <span>Search</span>
           </button>
 
           {compareList.length > 0 && (
             <button
               onClick={() => setCompareOpen(true)}
               aria-label="Compare products"
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
             >
-              <Scale className="w-3 h-3 text-[#0088FF]" />
+              <Scale className="w-3 h-3 text-[#0088FF] shrink-0" />
               <span className="tabular-nums">Compare ({compareList.length})</span>
             </button>
           )}
@@ -121,45 +122,44 @@ export function StoreHeader() {
           <button
             onClick={() => navigate('/account?tab=wishlist')}
             aria-label="Wishlist"
-            className="hidden sm:inline-flex relative p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/5 text-xs font-medium text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
           >
-            <Heart className="w-3.5 h-3.5" />
-            {wishlistIds.length > 0 && (
-              <span className="absolute top-1 right-1 text-[10px] font-mono tabular-nums text-[#0088FF]">
-                {wishlistIds.length}
-              </span>
-            )}
+            <Heart className="w-3 h-3 text-[#0088FF] shrink-0" />
+            <span className="tabular-nums">
+              Wishlist{wishlistIds.length > 0 ? ` (${wishlistIds.length})` : ''}
+            </span>
           </button>
 
-          <div className="hidden sm:flex items-center gap-2 shrink-0">
+          <div className="hidden sm:flex items-center gap-1.5 shrink-0">
             <PushNotificationControl audience="customer" />
           </div>
 
           <button
             onClick={() => setCartOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs font-semibold bg-[#0088FF] text-white hover:bg-[#0073DB] transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold bg-[#0088FF] text-white hover:bg-[#0073DB] transition-colors whitespace-nowrap shrink-0"
           >
-            <ShoppingCart className="w-3.5 h-3.5" />
+            <ShoppingCart className="w-3 h-3 shrink-0" />
             <span className="tabular-nums">Cart ({cartCount})</span>
           </button>
 
           <button
             onClick={() => setMobileMenuOpen((v) => !v)}
             aria-label="Toggle menu"
-            className="lg:hidden p-1.5 sm:p-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/5"
+            className="lg:hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-[11px] sm:text-xs font-medium text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
           >
-            {mobileMenuOpen ? <X className="w-3.5 h-3.5" /> : <Menu className="w-3.5 h-3.5" />}
+            {mobileMenuOpen ? <X className="w-3 h-3 shrink-0" /> : <Menu className="w-3 h-3 shrink-0" />}
+            <span>{mobileMenuOpen ? 'Close' : 'Menu'}</span>
           </button>
         </div>
       </div>
 
       {/* Mobile Always-Visible Action Strip (Zero Hidden Buttons) */}
-      <div className="sm:hidden border-t border-white/8 bg-[#0B0E14] px-3 py-1.5 flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="sm:hidden border-t border-white/8 bg-[#0B0E14] px-2.5 py-1 flex flex-wrap items-center justify-between gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
             onClick={() => navigate('/shop')}
-            className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
+            className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors ${
               route === '/' || route.startsWith('/shop')
                 ? 'bg-[#0088FF] text-white'
                 : 'bg-white/5 text-slate-200'
@@ -170,7 +170,7 @@ export function StoreHeader() {
           <button
             type="button"
             onClick={() => navigate('/track')}
-            className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
+            className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors ${
               route.startsWith('/track') ? 'bg-[#0088FF] text-white' : 'bg-white/5 text-slate-200'
             }`}
           >
@@ -179,23 +179,23 @@ export function StoreHeader() {
           <button
             type="button"
             onClick={() => navigate('/account?tab=wishlist')}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-white/5 text-slate-200"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/5 text-slate-200"
           >
-            <Heart className="w-3 h-3 text-[#0088FF]" />
+            <Heart className="w-2.5 h-2.5 text-[#0088FF]" />
             <span className="tabular-nums">Wishlist{wishlistIds.length > 0 ? ` (${wishlistIds.length})` : ''}</span>
           </button>
           {compareList.length > 0 && (
             <button
               type="button"
               onClick={() => setCompareOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#0088FF]/15 text-[#59B2FF] border border-[#0088FF]/30"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#0088FF]/15 text-[#59B2FF] border border-[#0088FF]/30"
             >
-              <Scale className="w-3 h-3" />
+              <Scale className="w-2.5 h-2.5" />
               <span className="tabular-nums">Compare ({compareList.length})</span>
             </button>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1">
           <PushNotificationControl audience="customer" />
         </div>
       </div>
@@ -307,8 +307,8 @@ export function CartDrawer() {
         onClick={() => setCartOpen(false)}
       />
       <aside className="relative w-full max-w-md bg-[#0E121A] border-l border-white/10 h-full flex flex-col z-10">
-        <div className="px-6 py-5 border-b border-white/10 flex items-center justify-between">
-          <div>
+        <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-white/10 flex items-center justify-between gap-2">
+          <div className="min-w-0">
             <h2 className="font-display text-lg font-semibold text-white">Shopping Cart</h2>
             <p className="text-xs text-slate-400 tabular-nums">
               {cart.reduce((s, i) => s + i.quantity, 0)} items selected
@@ -317,16 +317,17 @@ export function CartDrawer() {
           <button
             onClick={() => setCartOpen(false)}
             aria-label="Close cart"
-            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-3 h-3" />
+            <span>Close</span>
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
           {cart.length === 0 ? (
             <div className="py-16 text-center space-y-4">
-              <ShoppingCart className="w-5 h-5 text-slate-600 mx-auto" />
+              <ShoppingCart className="w-4 h-4 text-slate-600 mx-auto" />
               <p className="text-sm text-slate-300">Your hardware cart is empty.</p>
               <button
                 onClick={() => {
@@ -342,13 +343,13 @@ export function CartDrawer() {
             cart.map((item) => (
               <div
                 key={`${item.product_id}-${item.variant_id ?? 'base'}`}
-                className="flex gap-4 pb-4 border-b border-white/10"
+                className="flex gap-3 sm:gap-4 pb-4 border-b border-white/10"
               >
                 <div className="w-20 h-16 rounded-lg overflow-hidden bg-[#151A24] shrink-0">
                   <ProductImage src={item.image_url} alt={item.product_name} />
                 </div>
                 <div className="flex-1 min-w-0">
-                  <p className="text-sm font-semibold text-white truncate">
+                  <p className="text-sm font-semibold text-white line-clamp-2 leading-snug">
                     {item.product_name}
                   </p>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
@@ -369,7 +370,7 @@ export function CartDrawer() {
                           aria-label="Decrease quantity"
                           className="p-1.5 text-slate-300 hover:text-white"
                         >
-                          <Minus className="w-3 h-3" />
+                          <Minus className="w-2.5 h-2.5" />
                         </button>
                         <span className="px-2.5 min-w-[2rem] text-center text-xs font-mono tabular-nums text-white">
                           {item.quantity}
@@ -382,7 +383,7 @@ export function CartDrawer() {
                           aria-label="Increase quantity"
                           className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                         >
-                          <Plus className="w-3 h-3" />
+                          <Plus className="w-2.5 h-2.5" />
                         </button>
                       </div>
                       <span className="text-[11px] text-slate-400 tabular-nums">
@@ -394,7 +395,7 @@ export function CartDrawer() {
                       aria-label="Remove item"
                       className="text-xs text-slate-400 hover:text-red-400 inline-flex items-center gap-1"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-2.5 h-2.5" />
                       Remove
                     </button>
                   </div>
@@ -481,7 +482,7 @@ export function CartDrawer() {
                 className="px-3.5 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs sm:text-sm font-semibold hover:bg-[#0073DB] inline-flex items-center justify-center gap-1.5"
               >
                 Checkout
-                <ArrowRight className="w-3 h-3" />
+                <ArrowRight className="w-2.5 h-2.5" />
               </button>
             </div>
           </div>
@@ -502,15 +503,17 @@ export function CompareModal() {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
       <div className="w-full max-w-5xl bg-[#10141D] border border-white/12 rounded-xl overflow-hidden max-h-[90vh] flex flex-col">
-        <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between">
-          <h2 className="font-display text-lg font-semibold text-white">
+        <div className="px-4 sm:px-6 py-4 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+          <h2 className="font-display text-base sm:text-lg font-semibold text-white">
             Hardware Comparison Matrix
           </h2>
           <button
             onClick={() => setCompareOpen(false)}
-            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+            aria-label="Close comparison"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-3 h-3" />
+            <span>Close</span>
           </button>
         </div>
 
@@ -521,46 +524,48 @@ export function CompareModal() {
             </p>
           ) : (
             <>
-              {/* Mobile Stacked Comparison Cards (Zero Side-Swipe) */}
-              <div className="md:hidden space-y-4">
+              {/* Mobile, Tablet & Laptop Stacked/Grid Comparison Cards (Zero Side-Swipe) */}
+              <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-4">
                 {compareList.map((p) => (
                   <div
                     key={p.id}
-                    className="bg-[#0B0E14] border border-white/10 rounded-xl p-4 space-y-3 text-xs"
+                    className="bg-[#0B0E14] border border-white/10 rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between"
                   >
-                    <div className="flex gap-3 items-start">
-                      <div className="w-20 aspect-[4/3] rounded-lg overflow-hidden bg-[#151A24] shrink-0">
-                        <ProductImage src={p.images[0]?.image_url} alt={p.name} />
+                    <div className="space-y-3">
+                      <div className="flex gap-3 items-start">
+                        <div className="w-20 aspect-[4/3] rounded-lg overflow-hidden bg-[#151A24] shrink-0">
+                          <ProductImage src={p.images[0]?.image_url} alt={p.name} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-slate-400">
+                            {p.brand_name} · {p.category_name}
+                          </p>
+                          <p className="text-sm font-semibold text-white break-words">{p.name}</p>
+                          <p className="text-sm font-mono tabular-nums text-[#0088FF] mt-0.5">
+                            {formatPHP(p.sale_price_centavos ?? p.price_centavos)}
+                          </p>
+                        </div>
                       </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-slate-400">
-                          {p.brand_name} · {p.category_name}
-                        </p>
-                        <p className="text-sm font-semibold text-white">{p.name}</p>
-                        <p className="text-sm font-mono tabular-nums text-[#0088FF] mt-0.5">
-                          {formatPHP(p.sale_price_centavos ?? p.price_centavos)}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="divide-y divide-white/8 border-t border-white/8 pt-2">
-                      <div className="py-1.5 flex justify-between gap-2">
-                        <span className="text-slate-400">SKU</span>
-                        <span className="font-mono text-slate-200">{p.sku}</span>
-                      </div>
-                      <div className="py-1.5 flex justify-between gap-2">
-                        <span className="text-slate-400">Availability</span>
-                        <span className="text-slate-200 tabular-nums">
-                          {p.stock_qty > 0 ? `${p.stock_qty} in stock` : 'Out of Stock'}
-                        </span>
-                      </div>
-                      {allSpecKeys.map((specKey) => (
-                        <div key={specKey} className="py-1.5 flex justify-between gap-2">
-                          <span className="text-slate-400">{specKey}</span>
-                          <span className="text-slate-200 text-right">
-                            {p.specs?.[specKey] || '—'}
+                      <div className="divide-y divide-white/8 border-t border-white/8 pt-2">
+                        <div className="py-1.5 flex justify-between gap-2">
+                          <span className="text-slate-400 shrink-0">SKU</span>
+                          <span className="font-mono text-slate-200 break-all text-right">{p.sku}</span>
+                        </div>
+                        <div className="py-1.5 flex justify-between gap-2">
+                          <span className="text-slate-400 shrink-0">Availability</span>
+                          <span className="text-slate-200 tabular-nums text-right">
+                            {p.stock_qty > 0 ? `${p.stock_qty} in stock` : 'Out of Stock'}
                           </span>
                         </div>
-                      ))}
+                        {allSpecKeys.map((specKey) => (
+                          <div key={specKey} className="py-1.5 flex justify-between gap-2">
+                            <span className="text-slate-400 shrink-0">{specKey}</span>
+                            <span className="text-slate-200 text-right break-words">
+                              {p.specs?.[specKey] || '—'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                     <div className="flex gap-2 pt-1">
                       <button
@@ -581,24 +586,24 @@ export function CompareModal() {
               </div>
 
               {/* Desktop Comparison Table */}
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
+              <div className="hidden xl:block">
+                <table className="w-full table-fixed text-left border-collapse text-sm">
                   <thead>
                     <tr className="border-b border-white/10">
-                      <th className="py-3 pr-4 text-xs font-medium text-slate-400 w-44">Attribute</th>
+                      <th className="py-3 pr-4 text-xs font-medium text-slate-400 w-40">Attribute</th>
                       {compareList.map((p) => (
-                        <th key={p.id} className="py-3 px-4 min-w-[210px] align-top">
+                        <th key={p.id} className="py-3 px-3 align-top break-words">
                           <div className="aspect-[4/3] rounded-lg overflow-hidden bg-[#151A24] mb-3">
                             <ProductImage src={p.images[0]?.image_url} alt={p.name} />
                           </div>
                           <p className="text-xs text-slate-400">
                             {p.brand_name} · {p.category_name}
                           </p>
-                          <p className="text-sm font-semibold text-white mt-0.5">{p.name}</p>
+                          <p className="text-sm font-semibold text-white mt-0.5 break-words">{p.name}</p>
                           <p className="text-sm font-mono tabular-nums text-[#0088FF] mt-1">
                             {formatPHP(p.sale_price_centavos ?? p.price_centavos)}
                           </p>
-                          <div className="flex gap-2 mt-3">
+                          <div className="flex flex-wrap gap-2 mt-3">
                             <button
                               onClick={() => addToCart(p, 1)}
                               className="px-3 py-1.5 rounded bg-[#0088FF] text-white text-xs font-medium hover:bg-[#0073DB]"
@@ -620,7 +625,7 @@ export function CompareModal() {
                     <tr>
                       <td className="py-2.5 pr-4 text-slate-400">SKU</td>
                       {compareList.map((p) => (
-                        <td key={p.id} className="py-2.5 px-4 font-mono text-xs text-slate-200">
+                        <td key={p.id} className="py-2.5 px-3 font-mono text-xs text-slate-200 break-all">
                           {p.sku}
                         </td>
                       ))}
@@ -628,7 +633,7 @@ export function CompareModal() {
                     <tr>
                       <td className="py-2.5 pr-4 text-slate-400">Availability</td>
                       {compareList.map((p) => (
-                        <td key={p.id} className="py-2.5 px-4 text-slate-200 tabular-nums">
+                        <td key={p.id} className="py-2.5 px-3 text-slate-200 tabular-nums">
                           {p.stock_qty > 0 ? `${p.stock_qty} in stock` : 'Out of Stock'}
                         </td>
                       ))}
@@ -636,16 +641,16 @@ export function CompareModal() {
                     <tr>
                       <td className="py-2.5 pr-4 text-slate-400">Warranty</td>
                       {compareList.map((p) => (
-                        <td key={p.id} className="py-2.5 px-4 text-slate-200">
+                        <td key={p.id} className="py-2.5 px-3 text-slate-200 break-words">
                           {p.warranty_info}
                         </td>
                       ))}
                     </tr>
                     {allSpecKeys.map((specKey) => (
                       <tr key={specKey}>
-                        <td className="py-2.5 pr-4 text-slate-400">{specKey}</td>
+                        <td className="py-2.5 pr-4 text-slate-400 break-words">{specKey}</td>
                         {compareList.map((p) => (
-                          <td key={p.id} className="py-2.5 px-4 text-slate-200">
+                          <td key={p.id} className="py-2.5 px-3 text-slate-200 break-words">
                             {p.specs?.[specKey] || '—'}
                           </td>
                         ))}
@@ -710,9 +715,10 @@ export function QuickViewModal() {
           <button
             onClick={() => setQuickViewProduct(null)}
             aria-label="Close quick view"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-3 h-3" />
+            <span>Close</span>
           </button>
         </div>
 
@@ -832,7 +838,7 @@ export function QuickViewModal() {
                     aria-label="Decrease quantity"
                     className="p-2 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                   >
-                    <Minus className="w-3 h-3" />
+                    <Minus className="w-2.5 h-2.5" />
                   </button>
                   <span className="px-3 min-w-[2.25rem] text-center text-sm font-mono tabular-nums text-white">
                     {inStock ? qty : 0}
@@ -844,7 +850,7 @@ export function QuickViewModal() {
                     aria-label="Increase quantity"
                     className="p-2 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
                   >
-                    <Plus className="w-3 h-3" />
+                    <Plus className="w-2.5 h-2.5" />
                   </button>
                 </div>
                 <div className="text-right">
@@ -866,7 +872,7 @@ export function QuickViewModal() {
                   disabled={!inStock}
                   className="px-4 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 inline-flex items-center justify-center gap-1.5"
                 >
-                  <ShoppingCart className="w-3 h-3" />
+                  <ShoppingCart className="w-2.5 h-2.5" />
                   Add to Cart ({inStock ? qty : 0})
                 </button>
                 <button
@@ -885,7 +891,7 @@ export function QuickViewModal() {
 
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
-                  <ShieldCheck className="w-3 h-3 text-[#0088FF]" />
+                  <ShieldCheck className="w-2.5 h-2.5 text-[#0088FF]" />
                   {product.warranty_info || 'Store Warranty Covered'}
                 </span>
                 <button
@@ -897,7 +903,7 @@ export function QuickViewModal() {
                   }}
                   className="text-[#0088FF] hover:underline inline-flex items-center gap-1"
                 >
-                  <Eye className="w-3 h-3" />
+                  <Eye className="w-2.5 h-2.5" />
                   Full Specs
                 </button>
               </div>
@@ -956,11 +962,11 @@ export function StoreFooter() {
   };
 
   return (
-    <footer className="border-t border-white/10 bg-[#07090D] mt-20">
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-14 grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-10">
+    <footer className="border-t border-white/10 bg-[#07090D] mt-12 sm:mt-16">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-14 grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-10">
         <div className="md:col-span-3 space-y-3">
           <div className="flex items-center gap-2.5">
-            <BrandLogoMark className="w-5 h-5" />
+            <BrandLogoMark className="w-4 h-4" />
             <span className="font-display text-base font-bold text-white">
               DAVAO TECH BARGAIN
             </span>
@@ -1054,9 +1060,10 @@ export function StoreFooter() {
                 type="button"
                 onClick={() => setPortalAccessOpen(false)}
                 aria-label="Close portal access"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
+                <span>Close</span>
               </button>
             </div>
             <p className="text-xs text-slate-400">
@@ -1072,7 +1079,7 @@ export function StoreFooter() {
                 className="w-full px-4 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] text-left flex items-center justify-between"
               >
                 <span>{isAdminUser ? 'Open Admin Console' : 'Admin Login'}</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                <ArrowRight className="w-3 h-3" />
               </button>
               <button
                 type="button"
@@ -1083,7 +1090,7 @@ export function StoreFooter() {
                 className="w-full px-4 py-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 text-left flex items-center justify-between"
               >
                 <span>{isStaffUser ? 'Open Staff Portal' : 'Staff Login'}</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                <ArrowRight className="w-3 h-3" />
               </button>
             </div>
           </div>

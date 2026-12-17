@@ -683,6 +683,453 @@
         "cashPaymentEnabled",
         "updatedAt"
       ]
+    },
+    "StaffDirectoryEntry": {
+      "title": "StaffDirectoryEntry",
+      "description": "Email-indexed active staff lookup record used for O(1) Firestore security rule authorization.",
+      "type": "object",
+      "properties": {
+        "emailKey": {
+          "type": "string",
+          "description": "Normalized email key matching document ID.",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase staff email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "staffKey": {
+          "type": "string",
+          "description": "Linked staffAccounts document key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Staff member display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Staff", "Sales Staff", "Inventory Staff", "Payment Staff"],
+          "description": "Assigned staff role."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Staff account status."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["emailKey", "email", "staffKey", "fullName", "role", "status", "updatedAt"]
+    },
+    "CloudOrder": {
+      "title": "CloudOrder",
+      "description": "Full cross-device order record with customer details, ordered items, fulfillment info, and live rider/customer GPS coordinates.",
+      "type": "object",
+      "properties": {
+        "orderNumber": {
+          "type": "string",
+          "description": "Unique order reference number.",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Optional Firebase Auth UID of the customer.",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "customerEmail": {
+          "type": "string",
+          "description": "Customer email address.",
+          "maxLength": 160
+        },
+        "customerPhone": {
+          "type": "string",
+          "description": "Customer contact phone.",
+          "maxLength": 40
+        },
+        "shippingAddress": {
+          "type": "string",
+          "description": "Street delivery address.",
+          "maxLength": 300
+        },
+        "city": {
+          "type": "string",
+          "description": "City or municipality.",
+          "maxLength": 80
+        },
+        "province": {
+          "type": "string",
+          "description": "Province or region.",
+          "maxLength": 80
+        },
+        "postalCode": {
+          "type": "string",
+          "description": "Postal code.",
+          "maxLength": 20
+        },
+        "landmarkLabel": {
+          "type": "string",
+          "description": "Auto-detected or pinned delivery landmark.",
+          "maxLength": 200
+        },
+        "orderNotes": {
+          "type": "string",
+          "description": "Customer delivery instructions or notes.",
+          "maxLength": 600
+        },
+        "itemsSummary": {
+          "type": "string",
+          "description": "Human-readable list of ordered products and quantities.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "itemsJson": {
+          "type": "string",
+          "description": "Serialized JSON array of ordered line items.",
+          "minLength": 2,
+          "maxLength": 12000
+        },
+        "subtotalCentavos": { "type": "integer", "description": "Subtotal in centavos." },
+        "discountCentavos": { "type": "integer", "description": "Discount in centavos." },
+        "shippingFeeCentavos": { "type": "integer", "description": "Shipping fee in centavos." },
+        "totalCentavos": { "type": "integer", "description": "Grand total in centavos." },
+        "orderStatus": {
+          "type": "string",
+          "enum": [
+            "Pending Payment",
+            "Paid",
+            "Processing",
+            "Preparing Order",
+            "Ready for Pickup",
+            "Shipped",
+            "Out for Delivery",
+            "Delivered",
+            "Cancelled",
+            "Refunded"
+          ]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["Pending", "Paid", "Failed", "Cancelled", "Refunded", "Partially Refunded"]
+        },
+        "paymentMethod": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "shippingMethod": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "carrier": { "type": "string", "maxLength": 80 },
+        "trackingNumber": { "type": "string", "maxLength": 120 },
+        "estimatedDelivery": { "type": "string", "maxLength": 80 },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "hasCustomerCoords": { "type": "boolean" },
+        "riderLat": { "type": "number" },
+        "riderLng": { "type": "number" },
+        "riderHeading": { "type": "number" },
+        "hasRiderCoords": { "type": "boolean" },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "riderPhone": { "type": "string", "maxLength": 40 },
+        "riderEmail": { "type": "string", "maxLength": 160 },
+        "riderStatus": { "type": "string", "maxLength": 120 },
+        "riderUpdatedAt": { "type": "string", "maxLength": 60 },
+        "createdAtIso": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber",
+        "customerUid",
+        "customerName",
+        "customerEmail",
+        "customerPhone",
+        "shippingAddress",
+        "city",
+        "province",
+        "postalCode",
+        "landmarkLabel",
+        "orderNotes",
+        "itemsSummary",
+        "itemsJson",
+        "subtotalCentavos",
+        "discountCentavos",
+        "shippingFeeCentavos",
+        "totalCentavos",
+        "orderStatus",
+        "paymentStatus",
+        "paymentMethod",
+        "shippingMethod",
+        "carrier",
+        "trackingNumber",
+        "estimatedDelivery",
+        "customerLat",
+        "customerLng",
+        "hasCustomerCoords",
+        "riderLat",
+        "riderLng",
+        "riderHeading",
+        "hasRiderCoords",
+        "riderName",
+        "riderPhone",
+        "riderEmail",
+        "riderStatus",
+        "riderUpdatedAt",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderTrackingTelemetry": {
+      "title": "OrderTrackingTelemetry",
+      "description": "Zero-PII real-time delivery tracking projection synced for cross-device customer live map.",
+      "type": "object",
+      "properties": {
+        "orderNumber": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerUid": { "type": "string", "maxLength": 128 },
+        "customerFirstName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "cityProvinceLabel": { "type": "string", "maxLength": 140 },
+        "landmarkLabel": { "type": "string", "maxLength": 200 },
+        "itemsSummary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "itemsJson": { "type": "string", "minLength": 2, "maxLength": 12000 },
+        "subtotalCentavos": { "type": "integer" },
+        "discountCentavos": { "type": "integer" },
+        "shippingFeeCentavos": { "type": "integer" },
+        "totalCentavos": { "type": "integer" },
+        "orderStatus": {
+          "type": "string",
+          "enum": [
+            "Pending Payment",
+            "Paid",
+            "Processing",
+            "Preparing Order",
+            "Ready for Pickup",
+            "Shipped",
+            "Out for Delivery",
+            "Delivered",
+            "Cancelled",
+            "Refunded"
+          ]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["Pending", "Paid", "Failed", "Cancelled", "Refunded", "Partially Refunded"]
+        },
+        "paymentMethod": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "shippingMethod": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "carrier": { "type": "string", "maxLength": 80 },
+        "trackingNumber": { "type": "string", "maxLength": 120 },
+        "estimatedDelivery": { "type": "string", "maxLength": 80 },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "hasCustomerCoords": { "type": "boolean" },
+        "riderLat": { "type": "number" },
+        "riderLng": { "type": "number" },
+        "riderHeading": { "type": "number" },
+        "hasRiderCoords": { "type": "boolean" },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "riderPhone": { "type": "string", "maxLength": 40 },
+        "riderStatus": { "type": "string", "maxLength": 120 },
+        "riderUpdatedAt": { "type": "string", "maxLength": 60 },
+        "createdAtIso": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderNumber",
+        "customerUid",
+        "customerFirstName",
+        "cityProvinceLabel",
+        "landmarkLabel",
+        "itemsSummary",
+        "itemsJson",
+        "subtotalCentavos",
+        "discountCentavos",
+        "shippingFeeCentavos",
+        "totalCentavos",
+        "orderStatus",
+        "paymentStatus",
+        "paymentMethod",
+        "shippingMethod",
+        "carrier",
+        "trackingNumber",
+        "estimatedDelivery",
+        "customerLat",
+        "customerLng",
+        "hasCustomerCoords",
+        "riderLat",
+        "riderLng",
+        "riderHeading",
+        "hasRiderCoords",
+        "riderName",
+        "riderPhone",
+        "riderStatus",
+        "riderUpdatedAt",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreCategoryItem": {
+      "title": "StoreCategoryItem",
+      "description": "Public storefront product category metadata managed by Store Admin.",
+      "type": "object",
+      "properties": {
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "numericId": { "type": "integer" },
+        "parentGroup": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "productCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["categoryId", "numericId", "parentGroup", "name", "slug", "productCount", "updatedAt"]
+    },
+    "StoreBrandItem": {
+      "title": "StoreBrandItem",
+      "description": "Public hardware brand metadata managed by Store Admin.",
+      "type": "object",
+      "properties": {
+        "brandId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "numericId": { "type": "integer" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "country": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandId", "numericId", "name", "slug", "country", "updatedAt"]
+    },
+    "CloudPaymentRecord": {
+      "title": "CloudPaymentRecord",
+      "description": "Persistent payment and refund ledger record synced across customer checkout, staff verification, and admin ledger.",
+      "type": "object",
+      "properties": {
+        "paymentId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "transactionRef": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "customerUid": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerEmail": { "type": "string", "maxLength": 160 },
+        "paymentMethod": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "provider": { "type": "string", "maxLength": 60 },
+        "checkoutSessionId": { "type": "string", "maxLength": 120 },
+        "amountCentavos": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Paid", "Failed", "Cancelled", "Refunded", "Partially Refunded"]
+        },
+        "isSimulated": { "type": "boolean" },
+        "rawMetadataJson": { "type": "string", "maxLength": 2000 },
+        "createdAtIso": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "paymentId",
+        "orderNumber",
+        "transactionRef",
+        "customerUid",
+        "customerName",
+        "customerEmail",
+        "paymentMethod",
+        "provider",
+        "checkoutSessionId",
+        "amountCentavos",
+        "status",
+        "isSimulated",
+        "rawMetadataJson",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryMovementLog": {
+      "title": "InventoryMovementLog",
+      "description": "Immutable stock movement audit log recorded by Store Admin or active Staff.",
+      "type": "object",
+      "properties": {
+        "logId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "changeType": {
+          "type": "string",
+          "enum": ["Restock", "Sale", "Adjustment", "Return", "Damaged", "Reserve"]
+        },
+        "quantityChange": { "type": "integer" },
+        "previousStock": { "type": "integer" },
+        "newStock": { "type": "integer" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "createdAtIso": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "logId",
+        "productId",
+        "productName",
+        "sku",
+        "changeType",
+        "quantityChange",
+        "previousStock",
+        "newStock",
+        "reason",
+        "actorName",
+        "actorEmail",
+        "createdAtIso",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -693,6 +1140,10 @@
     "/staffAccounts/{staffKey}": {
       "schema": { "$ref": "#/entities/StaffAccountRecord" },
       "description": "Persistent staff account vault: Store Admin has full CRUD; verified Gmail Staff owners may read, self-register as active Staff, and update own name/credentialToken; strictly Admin-only deletion."
+    },
+    "/staffDirectory/{emailKey}": {
+      "schema": { "$ref": "#/entities/StaffDirectoryEntry" },
+      "description": "Email-keyed active staff authorization lookup directory."
     },
     "/storeSettings/{settingId}": {
       "schema": { "$ref": "#/entities/StoreContactSettings" },
@@ -720,7 +1171,31 @@
     },
     "/storeCatalog/{productId}": {
       "schema": { "$ref": "#/entities/StoreCatalogItem" },
-      "description": "Active store catalog mirror readable by storefront visitors and managed by admin."
+      "description": "Active store catalog mirror readable by storefront visitors and managed by Store Admin (with active Staff stock adjustments)."
+    },
+    "/storeCategories/{categoryId}": {
+      "schema": { "$ref": "#/entities/StoreCategoryItem" },
+      "description": "Public product category metadata managed by Store Admin."
+    },
+    "/storeBrands/{brandId}": {
+      "schema": { "$ref": "#/entities/StoreBrandItem" },
+      "description": "Public hardware brand metadata managed by Store Admin."
+    },
+    "/orders/{orderNumber}": {
+      "schema": { "$ref": "#/entities/CloudOrder" },
+      "description": "Full cross-device order records with PII strictly gated to Store Admin, active Staff, and owner."
+    },
+    "/orderTracking/{orderNumber}": {
+      "schema": { "$ref": "#/entities/OrderTrackingTelemetry" },
+      "description": "Zero-PII live delivery tracking projection readable by orderNumber and updated by Store Admin or active Staff."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/CloudPaymentRecord" },
+      "description": "Cross-device payment verification and refund ledger restricted to Store Admin, active Staff, and verified payer."
+    },
+    "/inventoryLogs/{logId}": {
+      "schema": { "$ref": "#/entities/InventoryMovementLog" },
+      "description": "Immutable inventory movement log restricted strictly to Store Admin and active Staff."
     }
   }
 }

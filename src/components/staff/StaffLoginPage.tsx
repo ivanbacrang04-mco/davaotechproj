@@ -620,7 +620,7 @@ export function StaffLoginPage() {
     return (
       <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
         <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-4 text-center">
-          <ShieldAlert className="w-5 h-5 text-[#0088FF] mx-auto" />
+          <ShieldAlert className="w-3.5 h-3.5 text-[#0088FF] mx-auto" />
           <h1 className="font-display text-xl font-bold text-white">Signed In as Store Admin</h1>
           <p className="text-xs text-slate-400">
             You are currently authenticated as <strong>{user.fullName}</strong> ({user.role}). Use the full Admin Console or sign out to log into a Staff account.
@@ -649,7 +649,7 @@ export function StaffLoginPage() {
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <BrandLogoMark className="w-5 h-5" />
+            <BrandLogoMark className="w-4 h-4" />
             <span className="font-display text-sm sm:text-base font-bold tracking-tight">
               DAVAO TECH BARGAIN
             </span>
@@ -658,7 +658,7 @@ export function StaffLoginPage() {
             onClick={() => navigate('/')}
             className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1"
           >
-            <ArrowLeft className="w-3 h-3" />
+            <ArrowLeft className="w-2.5 h-2.5" />
             Storefront
           </button>
         </div>
@@ -668,7 +668,7 @@ export function StaffLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <KeyRound className="w-3.5 h-3.5" />
+                  <KeyRound className="w-3 h-3" />
                   Staff Password Recovery
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -738,15 +738,16 @@ export function StaffLoginPage() {
                         minLength={8}
                         value={newResetPw}
                         onChange={(e) => setNewResetPw(e.target.value)}
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
                       />
                       <button
                         type="button"
                         onClick={() => setShowResetPw((v) => !v)}
                         aria-label={showResetPw ? 'Hide password' : 'Show password'}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showResetPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showResetPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showResetPw ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -777,7 +778,7 @@ export function StaffLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <UserPlus className="w-3.5 h-3.5" />
+                  <UserPlus className="w-3 h-3" />
                   New Staff Registration · Real Gmail Required
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -797,12 +798,12 @@ export function StaffLoginPage() {
               <div className="p-3.5 rounded-xl bg-[#07090E] border border-emerald-500/30 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
-                    <MailCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    <MailCheck className="w-3 h-3 text-emerald-400" />
                     Step 1: Verify Google Gmail
                   </span>
                   {googleProof && (
                     <span className="text-[11px] font-medium text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" />
+                      <CheckCircle2 className="w-2.5 h-2.5" />
                       Connected
                     </span>
                   )}
@@ -882,16 +883,17 @@ export function StaffLoginPage() {
                         minLength={8}
                         value={regPassword}
                         onChange={(e) => setRegPassword(e.target.value)}
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
                       />
                       <button
                         type="button"
                         onClick={() => setShowRegPw((v) => !v)}
                         aria-label={showRegPw ? 'Hide password' : 'Show password'}
                         title={showRegPw ? 'Hide password' : 'View password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showRegPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showRegPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showRegPw ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -904,16 +906,17 @@ export function StaffLoginPage() {
                         minLength={8}
                         value={regConfirmPw}
                         onChange={(e) => setRegConfirmPw(e.target.value)}
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2 text-sm text-white focus:outline-none focus:border-emerald-400"
                       />
                       <button
                         type="button"
                         onClick={() => setShowRegConfirmPw((v) => !v)}
                         aria-label={showRegConfirmPw ? 'Hide confirm password' : 'Show confirm password'}
                         title={showRegConfirmPw ? 'Hide password' : 'View password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showRegConfirmPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showRegConfirmPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showRegConfirmPw ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -962,7 +965,7 @@ export function StaffLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400">
-                  <UserCheck className="w-3.5 h-3.5" />
+                  <UserCheck className="w-3 h-3" />
                   Staff Operations Portal · Connected Gmail Only
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -987,7 +990,7 @@ export function StaffLoginPage() {
                         }}
                         className="flex-1 py-1.5 px-2.5 rounded bg-white text-[#07090E] font-semibold text-xs hover:bg-slate-200 inline-flex items-center justify-center gap-1.5"
                       >
-                        <MailCheck className="w-3.5 h-3.5 text-emerald-600" />
+                        <MailCheck className="w-3 h-3 text-emerald-600" />
                         Sign In with Google
                       </button>
                       <button
@@ -1004,7 +1007,7 @@ export function StaffLoginPage() {
                         }}
                         className="flex-1 py-1.5 px-2.5 rounded border border-white/20 bg-white/5 text-slate-200 font-semibold text-xs hover:bg-white/10 inline-flex items-center justify-center gap-1.5"
                       >
-                        <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                        <KeyRound className="w-3 h-3 text-amber-400" />
                         Set / Reset Password
                       </button>
                     </div>
@@ -1027,7 +1030,7 @@ export function StaffLoginPage() {
                     onClick={handleCompletePendingGmailLink}
                     className="w-full py-2 px-3 rounded-lg bg-amber-400 text-[#07090E] font-semibold hover:bg-amber-300 disabled:opacity-50 inline-flex items-center justify-center gap-2"
                   >
-                    <MailCheck className="w-3.5 h-3.5" />
+                    <MailCheck className="w-3 h-3" />
                     {connectingGoogle ? 'Connecting Google...' : 'Verify Gmail via Google Sign-In'}
                   </button>
                 </div>
@@ -1040,7 +1043,7 @@ export function StaffLoginPage() {
                   onClick={handleGooglePortalLogin}
                   className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2 shadow-sm"
                 >
-                  <MailCheck className="w-4 h-4 text-emerald-600" />
+                  <MailCheck className="w-3 h-3 text-emerald-600" />
                   {connectingGoogle ? 'Verifying Google Gmail...' : 'Sign in with Connected Gmail (Google)'}
                 </button>
                 <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
@@ -1105,15 +1108,16 @@ export function StaffLoginPage() {
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Your store portal password"
-                      className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
                     />
                     <button
                       type="button"
                       onClick={() => setShowLoginPw((v) => !v)}
                       aria-label={showLoginPw ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                     >
-                      {showLoginPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      {showLoginPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showLoginPw ? 'Hide' : 'Show'}</span>
                     </button>
                   </div>
                   <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
@@ -1137,7 +1141,7 @@ export function StaffLoginPage() {
                 }}
                 className="w-full py-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-sm font-semibold hover:bg-emerald-500/20 inline-flex items-center justify-center gap-2"
               >
-                <UserPlus className="w-3.5 h-3.5" />
+                <UserPlus className="w-3 h-3" />
                 Create Account (Real Gmail Required)
               </button>
 

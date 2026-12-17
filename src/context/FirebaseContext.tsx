@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -17,6 +18,7 @@ import {
   auth,
   BLUEPRINT_LIMITS,
   db,
+  deriveEmailKey,
   handleFirestoreError,
   OperationType,
   sanitizeBlueprintId,
@@ -151,11 +153,164 @@ export interface CloudCatalogProduct {
 
 export type CloudCatalogInput = Product | AdminCatalogVaultEntry | Record<string, unknown>;
 
+export interface CloudOrderItem {
+  id?: number;
+  product_id?: number;
+  product_name: string;
+  sku: string;
+  quantity: number;
+  unit_price_centavos: number;
+  line_total_centavos: number;
+}
+
+export interface CloudOrderRecord {
+  orderNumber: string;
+  customerUid: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  shippingAddress: string;
+  city: string;
+  province: string;
+  postalCode: string;
+  landmarkLabel: string;
+  orderNotes: string;
+  itemsSummary: string;
+  itemsJson: string;
+  subtotalCentavos: number;
+  discountCentavos: number;
+  shippingFeeCentavos: number;
+  totalCentavos: number;
+  orderStatus: string;
+  paymentStatus: string;
+  paymentMethod: string;
+  shippingMethod: string;
+  carrier: string;
+  trackingNumber: string;
+  estimatedDelivery: string;
+  customerLat: number;
+  customerLng: number;
+  hasCustomerCoords: boolean;
+  riderLat: number;
+  riderLng: number;
+  riderHeading: number;
+  hasRiderCoords: boolean;
+  riderName: string;
+  riderPhone: string;
+  riderEmail: string;
+  riderStatus: string;
+  riderUpdatedAt: string;
+  createdAtIso: string;
+}
+
+export interface CloudOrderTrackingRecord {
+  orderNumber: string;
+  customerUid: string;
+  customerFirstName: string;
+  cityProvinceLabel: string;
+  landmarkLabel: string;
+  itemsSummary: string;
+  itemsJson: string;
+  subtotalCentavos: number;
+  discountCentavos: number;
+  shippingFeeCentavos: number;
+  totalCentavos: number;
+  orderStatus: string;
+  paymentStatus: string;
+  paymentMethod: string;
+  shippingMethod: string;
+  carrier: string;
+  trackingNumber: string;
+  estimatedDelivery: string;
+  customerLat: number;
+  customerLng: number;
+  hasCustomerCoords: boolean;
+  riderLat: number;
+  riderLng: number;
+  riderHeading: number;
+  hasRiderCoords: boolean;
+  riderName: string;
+  riderPhone: string;
+  riderStatus: string;
+  riderUpdatedAt: string;
+  createdAtIso: string;
+}
+
+export interface CloudCategoryItem {
+  categoryId: string;
+  numericId: number;
+  parentGroup: string;
+  name: string;
+  slug: string;
+  productCount: number;
+}
+
+export interface CloudBrandItem {
+  brandId: string;
+  numericId: number;
+  name: string;
+  slug: string;
+  country: string;
+}
+
+export interface CloudPaymentRecord {
+  paymentId: string;
+  orderNumber: string;
+  transactionRef: string;
+  customerUid: string;
+  customerName: string;
+  customerEmail: string;
+  paymentMethod: string;
+  provider: string;
+  checkoutSessionId: string;
+  amountCentavos: number;
+  status: string;
+  isSimulated: boolean;
+  rawMetadataJson: string;
+  createdAtIso: string;
+}
+
+export interface CloudInventoryLogRecord {
+  logId: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  changeType: 'Restock' | 'Sale' | 'Adjustment' | 'Return' | 'Damaged' | 'Reserve';
+  quantityChange: number;
+  previousStock: number;
+  newStock: number;
+  reason: string;
+  actorName: string;
+  actorEmail: string;
+  createdAtIso: string;
+}
+
+export interface CloudOrderUpdateInput {
+  orderStatus?: string;
+  paymentStatus?: string;
+  carrier?: string;
+  trackingNumber?: string;
+  estimatedDelivery?: string;
+  customerLat?: number | null;
+  customerLng?: number | null;
+  landmarkLabel?: string;
+  riderLat?: number | null;
+  riderLng?: number | null;
+  riderHeading?: number | null;
+  riderName?: string;
+  riderPhone?: string;
+  riderEmail?: string;
+  riderStatus?: string;
+  riderUpdatedAt?: string;
+  fallbackOrder?: Record<string, unknown>;
+}
+
 interface FirebaseContextValue {
   firebaseUser: User | null;
   authReady: boolean;
   firestoreConnected: boolean | null;
   isBootstrapAdmin: boolean;
+  isActiveCloudStaff: boolean;
   cloudWishlist: CloudWishlistItem[];
   cloudAddresses: CloudSavedAddress[];
   cloudInquiries: CloudSupportInquiry[];
@@ -210,6 +365,54 @@ interface FirebaseContextValue {
   deleteAdminAccountFromCloud: (userOverride?: User) => Promise<boolean>;
   cloudStoreContact: CloudStoreContact | null;
   syncStoreContactToCloud: (input: Record<string, unknown>) => Promise<boolean>;
+  cloudOrders: CloudOrderRecord[];
+  customerCloudOrders: CloudOrderRecord[];
+  syncOrderToCloud: (rawOrder: Record<string, unknown>, userOverride?: User) => Promise<boolean>;
+  reconcileOrdersToCloud: (ordersList: Record<string, unknown>[]) => Promise<number>;
+  updateCloudOrderTracking: (orderNumber: string, updates: CloudOrderUpdateInput) => Promise<boolean>;
+  subscribeCloudOrderTracking: (
+    orderNumber: string,
+    onUpdate: (tracking: CloudOrderTrackingRecord | null) => void
+  ) => () => void;
+  fetchCloudOrderTrackingOnce: (orderNumber: string) => Promise<CloudOrderTrackingRecord | null>;
+  cloudCategories: CloudCategoryItem[];
+  syncCategoriesToCloud: (
+    categories: Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
+  ) => Promise<number>;
+  deleteCategoryFromCloud: (categoryId: number | string) => Promise<void>;
+  cloudBrands: CloudBrandItem[];
+  syncBrandsToCloud: (
+    brands: Array<{ id: number; name: string; slug: string; country?: string }>
+  ) => Promise<number>;
+  cloudPayments: CloudPaymentRecord[];
+  customerCloudPayments: CloudPaymentRecord[];
+  syncPaymentToCloud: (rawPayment: Record<string, unknown>, userOverride?: User) => Promise<boolean>;
+  updateCloudPaymentStatus: (input: {
+    paymentId?: string;
+    orderNumber: string;
+    status: 'Pending' | 'Paid' | 'Failed' | 'Cancelled' | 'Refunded' | 'Partially Refunded';
+    rawMetadataJson?: string;
+    alsoUpdateOrderStatus?: string;
+  }) => Promise<boolean>;
+  cloudInventoryLogs: CloudInventoryLogRecord[];
+  adjustCatalogStockInCloud: (input: {
+    productId: string | number;
+    productName: string;
+    sku: string;
+    changeType: 'Restock' | 'Sale' | 'Adjustment' | 'Return' | 'Damaged' | 'Reserve';
+    quantityChange: number;
+    previousStock: number;
+    newStock: number;
+    reason: string;
+    actorName?: string;
+    actorEmail?: string;
+    fallbackProduct?: CloudCatalogInput;
+  }) => Promise<boolean>;
+  cloudOperatorInquiries: CloudSupportInquiry[];
+  updateCloudInquiryStatus: (
+    inquiryId: string,
+    status: 'Open' | 'In Progress' | 'Resolved'
+  ) => Promise<boolean>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -281,6 +484,15 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudStaffAccounts, setCloudStaffAccounts] = useState<CloudStaffAccount[]>([]);
   const [cloudStoreContact, setCloudStoreContact] = useState<CloudStoreContact | null>(null);
   const [cloudCatalog, setCloudCatalog] = useState<CloudCatalogProduct[]>([]);
+  const [cloudCategories, setCloudCategories] = useState<CloudCategoryItem[]>([]);
+  const [cloudBrands, setCloudBrands] = useState<CloudBrandItem[]>([]);
+  const [cloudOrders, setCloudOrders] = useState<CloudOrderRecord[]>([]);
+  const [customerCloudOrders, setCustomerCloudOrders] = useState<CloudOrderRecord[]>([]);
+  const [cloudPayments, setCloudPayments] = useState<CloudPaymentRecord[]>([]);
+  const [customerCloudPayments, setCustomerCloudPayments] = useState<CloudPaymentRecord[]>([]);
+  const [cloudInventoryLogs, setCloudInventoryLogs] = useState<CloudInventoryLogRecord[]>([]);
+  const [cloudOperatorInquiries, setCloudOperatorInquiries] = useState<CloudSupportInquiry[]>([]);
+  const [isActiveCloudStaff, setIsActiveCloudStaff] = useState(false);
 
   useEffect(() => {
     void testConnection().then(setFirestoreConnected);
@@ -338,12 +550,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const isVerifiedBootstrap = Boolean(
-      firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email)
+    const isOperator = Boolean(
+      firebaseUser?.emailVerified && (isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff)
     );
-    const catalogQuery = isVerifiedBootstrap
-      ? collection(db, 'storeCatalog')
-      : query(collection(db, 'storeCatalog'), where('status', '==', 'Active'));
+    const catalogQuery = isOperator
+      ? query(collection(db, 'storeCatalog'), limit(200))
+      : query(collection(db, 'storeCatalog'), where('status', '==', 'Active'), limit(200));
 
     const unsub = onSnapshot(
       catalogQuery,
@@ -383,7 +595,55 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return () => unsub();
-  }, [firebaseUser]);
+  }, [firebaseUser, isActiveCloudStaff]);
+
+  useEffect(() => {
+    const unsubCats = onSnapshot(
+      query(collection(db, 'storeCategories'), limit(100)),
+      (snap) => {
+        setCloudCategories(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              return {
+                categoryId: String(raw.categoryId || d.id),
+                numericId: Math.max(1, Math.round(Number(raw.numericId ?? d.id) || 1)),
+                parentGroup: String(raw.parentGroup || 'COMPONENTS'),
+                name: String(raw.name || ''),
+                slug: String(raw.slug || ''),
+                productCount: Math.max(0, Math.round(Number(raw.productCount ?? 0) || 0)),
+              };
+            })
+            .sort((a, b) => a.numericId - b.numericId)
+        );
+      },
+      () => {}
+    );
+    const unsubBrands = onSnapshot(
+      query(collection(db, 'storeBrands'), limit(60)),
+      (snap) => {
+        setCloudBrands(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              return {
+                brandId: String(raw.brandId || d.id),
+                numericId: Math.max(1, Math.round(Number(raw.numericId ?? d.id) || 1)),
+                name: String(raw.name || ''),
+                slug: String(raw.slug || ''),
+                country: String(raw.country || ''),
+              };
+            })
+            .sort((a, b) => a.numericId - b.numericId)
+        );
+      },
+      () => {}
+    );
+    return () => {
+      unsubCats();
+      unsubBrands();
+    };
+  }, []);
 
   const ensureProfileDocuments = useCallback(async (u: User) => {
     if (!u.emailVerified || !u.email) return;
@@ -525,7 +785,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     const isVerifiedBootstrap = isRecognizedAdminEmail(firebaseUser.email);
 
     const unsubWishlist = onSnapshot(
-      query(collection(db, 'users', uid, 'wishlist'), where('uid', '==', uid)),
+      query(collection(db, 'users', uid, 'wishlist'), where('uid', '==', uid), limit(100)),
       (snap) => {
         setCloudWishlist(
           snap.docs.map((d) => ({
@@ -540,7 +800,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     );
 
     const unsubAddresses = onSnapshot(
-      query(collection(db, 'users', uid, 'addresses'), where('uid', '==', uid)),
+      query(collection(db, 'users', uid, 'addresses'), where('uid', '==', uid), limit(100)),
       (snap) => {
         setCloudAddresses(
           snap.docs.map((d) => ({
@@ -555,7 +815,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     );
 
     const unsubInquiries = onSnapshot(
-      query(collection(db, 'inquiries'), where('authorId', '==', uid)),
+      query(collection(db, 'inquiries'), where('authorId', '==', uid), limit(100)),
       (snap) => {
         setCloudInquiries(
           snap.docs.map((d) => ({
@@ -569,10 +829,93 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    const unsubCustOrders = onSnapshot(
+      query(collection(db, 'orders'), where('customerUid', '==', uid), limit(50)),
+      (snap) => {
+        setCustomerCloudOrders(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              return {
+                orderNumber: String(raw.orderNumber || d.id),
+                customerUid: String(raw.customerUid || ''),
+                customerName: String(raw.customerName || 'Customer'),
+                customerEmail: String(raw.customerEmail || ''),
+                customerPhone: String(raw.customerPhone || ''),
+                shippingAddress: String(raw.shippingAddress || ''),
+                city: String(raw.city || ''),
+                province: String(raw.province || ''),
+                postalCode: String(raw.postalCode || ''),
+                landmarkLabel: String(raw.landmarkLabel || ''),
+                orderNotes: String(raw.orderNotes || ''),
+                itemsSummary: String(raw.itemsSummary || 'Hardware Order'),
+                itemsJson: String(raw.itemsJson || '[]'),
+                subtotalCentavos: Math.max(0, Math.round(Number(raw.subtotalCentavos ?? 0) || 0)),
+                discountCentavos: Math.max(0, Math.round(Number(raw.discountCentavos ?? 0) || 0)),
+                shippingFeeCentavos: Math.max(0, Math.round(Number(raw.shippingFeeCentavos ?? 0) || 0)),
+                totalCentavos: Math.max(0, Math.round(Number(raw.totalCentavos ?? 0) || 0)),
+                orderStatus: String(raw.orderStatus || 'Processing'),
+                paymentStatus: String(raw.paymentStatus || 'Pending'),
+                paymentMethod: String(raw.paymentMethod || 'Direct'),
+                shippingMethod: String(raw.shippingMethod || 'Door-to-Door Delivery'),
+                carrier: String(raw.carrier || ''),
+                trackingNumber: String(raw.trackingNumber || ''),
+                estimatedDelivery: String(raw.estimatedDelivery || ''),
+                customerLat: Number(raw.customerLat ?? 0) || 0,
+                customerLng: Number(raw.customerLng ?? 0) || 0,
+                hasCustomerCoords: Boolean(raw.hasCustomerCoords),
+                riderLat: Number(raw.riderLat ?? 0) || 0,
+                riderLng: Number(raw.riderLng ?? 0) || 0,
+                riderHeading: Number(raw.riderHeading ?? 0) || 0,
+                hasRiderCoords: Boolean(raw.hasRiderCoords),
+                riderName: String(raw.riderName || ''),
+                riderPhone: String(raw.riderPhone || ''),
+                riderEmail: String(raw.riderEmail || ''),
+                riderStatus: String(raw.riderStatus || ''),
+                riderUpdatedAt: String(raw.riderUpdatedAt || ''),
+                createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+              };
+            })
+            .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+        );
+      },
+      () => {}
+    );
+
+    const unsubCustPayments = onSnapshot(
+      query(collection(db, 'payments'), where('customerUid', '==', uid), limit(50)),
+      (snap) => {
+        setCustomerCloudPayments(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              return {
+                paymentId: String(raw.paymentId || d.id),
+                orderNumber: String(raw.orderNumber || ''),
+                transactionRef: String(raw.transactionRef || d.id),
+                customerUid: String(raw.customerUid || ''),
+                customerName: String(raw.customerName || 'Customer'),
+                customerEmail: String(raw.customerEmail || ''),
+                paymentMethod: String(raw.paymentMethod || 'Direct'),
+                provider: String(raw.provider || ''),
+                checkoutSessionId: String(raw.checkoutSessionId || ''),
+                amountCentavos: Math.max(0, Math.round(Number(raw.amountCentavos ?? 0) || 0)),
+                status: String(raw.status || 'Pending'),
+                isSimulated: Boolean(raw.isSimulated),
+                rawMetadataJson: String(raw.rawMetadataJson || '{}'),
+                createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+              };
+            })
+            .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+        );
+      },
+      () => {}
+    );
+
     let unsubStaff: (() => void) | null = null;
     if (isVerifiedBootstrap) {
       unsubStaff = onSnapshot(
-        collection(db, 'staffAccounts'),
+        query(collection(db, 'staffAccounts'), limit(100)),
         (snap) => {
           setCloudStaffAccounts(
             snap.docs.map((d) => ({
@@ -589,13 +932,189 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setCloudStaffAccounts([]);
     }
 
+    let unsubStaffDir: (() => void) | null = null;
+    const callerEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const callerEmailKey = callerEmail ? deriveEmailKey(callerEmail) : '';
+    if (!isVerifiedBootstrap && callerEmailKey) {
+      unsubStaffDir = onSnapshot(
+        doc(db, 'staffDirectory', callerEmailKey),
+        (snap) => {
+          const data = snap.exists() ? (snap.data() as { status?: string }) : null;
+          setIsActiveCloudStaff(Boolean(data && data.status === 'active'));
+        },
+        () => {
+          setIsActiveCloudStaff(false);
+        }
+      );
+    } else {
+      setIsActiveCloudStaff(false);
+    }
+
     return () => {
       unsubWishlist();
       unsubAddresses();
       unsubInquiries();
+      unsubCustOrders();
+      unsubCustPayments();
       if (unsubStaff) unsubStaff();
+      if (unsubStaffDir) unsubStaffDir();
     };
   }, [authReady, firebaseUser]);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !firebaseUser.emailVerified) {
+      setCloudOrders([]);
+      setCloudPayments([]);
+      setCloudInventoryLogs([]);
+      setCloudOperatorInquiries([]);
+      return;
+    }
+    const isAdminUser = isRecognizedAdminEmail(firebaseUser.email);
+    if (!isAdminUser && !isActiveCloudStaff) {
+      setCloudOrders([]);
+      setCloudPayments([]);
+      setCloudInventoryLogs([]);
+      setCloudOperatorInquiries([]);
+      return;
+    }
+    const ordersQ = query(collection(db, 'orders'), limit(120));
+    const unsubOrders = onSnapshot(
+      ordersQ,
+      (snap) => {
+        const list: CloudOrderRecord[] = snap.docs
+          .map((d) => {
+            const raw = d.data() as Record<string, unknown>;
+            return {
+              orderNumber: String(raw.orderNumber || d.id),
+              customerUid: String(raw.customerUid || ''),
+              customerName: String(raw.customerName || 'Customer'),
+              customerEmail: String(raw.customerEmail || ''),
+              customerPhone: String(raw.customerPhone || ''),
+              shippingAddress: String(raw.shippingAddress || ''),
+              city: String(raw.city || ''),
+              province: String(raw.province || ''),
+              postalCode: String(raw.postalCode || ''),
+              landmarkLabel: String(raw.landmarkLabel || ''),
+              orderNotes: String(raw.orderNotes || ''),
+              itemsSummary: String(raw.itemsSummary || 'Hardware Order'),
+              itemsJson: String(raw.itemsJson || '[]'),
+              subtotalCentavos: Math.max(0, Math.round(Number(raw.subtotalCentavos ?? 0) || 0)),
+              discountCentavos: Math.max(0, Math.round(Number(raw.discountCentavos ?? 0) || 0)),
+              shippingFeeCentavos: Math.max(0, Math.round(Number(raw.shippingFeeCentavos ?? 0) || 0)),
+              totalCentavos: Math.max(0, Math.round(Number(raw.totalCentavos ?? 0) || 0)),
+              orderStatus: String(raw.orderStatus || 'Processing'),
+              paymentStatus: String(raw.paymentStatus || 'Pending'),
+              paymentMethod: String(raw.paymentMethod || 'Direct'),
+              shippingMethod: String(raw.shippingMethod || 'Door-to-Door Delivery'),
+              carrier: String(raw.carrier || ''),
+              trackingNumber: String(raw.trackingNumber || ''),
+              estimatedDelivery: String(raw.estimatedDelivery || ''),
+              customerLat: Number(raw.customerLat ?? 0) || 0,
+              customerLng: Number(raw.customerLng ?? 0) || 0,
+              hasCustomerCoords: Boolean(raw.hasCustomerCoords),
+              riderLat: Number(raw.riderLat ?? 0) || 0,
+              riderLng: Number(raw.riderLng ?? 0) || 0,
+              riderHeading: Number(raw.riderHeading ?? 0) || 0,
+              hasRiderCoords: Boolean(raw.hasRiderCoords),
+              riderName: String(raw.riderName || ''),
+              riderPhone: String(raw.riderPhone || ''),
+              riderEmail: String(raw.riderEmail || ''),
+              riderStatus: String(raw.riderStatus || ''),
+              riderUpdatedAt: String(raw.riderUpdatedAt || ''),
+              createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+            };
+          })
+          .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+        setCloudOrders(list);
+      },
+      (error) => {
+        console.warn('Cloud orders listener warning:', error);
+      }
+    );
+
+    const unsubPayments = onSnapshot(
+      query(collection(db, 'payments'), limit(120)),
+      (snap) => {
+        setCloudPayments(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              return {
+                paymentId: String(raw.paymentId || d.id),
+                orderNumber: String(raw.orderNumber || ''),
+                transactionRef: String(raw.transactionRef || d.id),
+                customerUid: String(raw.customerUid || ''),
+                customerName: String(raw.customerName || 'Customer'),
+                customerEmail: String(raw.customerEmail || ''),
+                paymentMethod: String(raw.paymentMethod || 'Direct'),
+                provider: String(raw.provider || ''),
+                checkoutSessionId: String(raw.checkoutSessionId || ''),
+                amountCentavos: Math.max(0, Math.round(Number(raw.amountCentavos ?? 0) || 0)),
+                status: String(raw.status || 'Pending'),
+                isSimulated: Boolean(raw.isSimulated),
+                rawMetadataJson: String(raw.rawMetadataJson || '{}'),
+                createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+              };
+            })
+            .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+        );
+      },
+      () => {}
+    );
+
+    const unsubInvLogs = onSnapshot(
+      query(collection(db, 'inventoryLogs'), limit(100)),
+      (snap) => {
+        setCloudInventoryLogs(
+          snap.docs
+            .map((d) => {
+              const raw = d.data() as Record<string, unknown>;
+              const ct = String(raw.changeType || 'Adjustment');
+              const changeType: CloudInventoryLogRecord['changeType'] =
+                ct === 'Restock' || ct === 'Sale' || ct === 'Return' || ct === 'Damaged' || ct === 'Reserve'
+                  ? ct
+                  : 'Adjustment';
+              return {
+                logId: String(raw.logId || d.id),
+                productId: String(raw.productId || ''),
+                productName: String(raw.productName || 'Hardware Item'),
+                sku: String(raw.sku || ''),
+                changeType,
+                quantityChange: Math.round(Number(raw.quantityChange ?? 0) || 0),
+                previousStock: Math.max(0, Math.round(Number(raw.previousStock ?? 0) || 0)),
+                newStock: Math.max(0, Math.round(Number(raw.newStock ?? 0) || 0)),
+                reason: String(raw.reason || ''),
+                actorName: String(raw.actorName || 'Store Operator'),
+                actorEmail: String(raw.actorEmail || ''),
+                createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+              };
+            })
+            .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+        );
+      },
+      () => {}
+    );
+
+    const unsubOpInquiries = onSnapshot(
+      query(collection(db, 'inquiries'), limit(100)),
+      (snap) => {
+        setCloudOperatorInquiries(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<CloudSupportInquiry, 'id'>),
+          }))
+        );
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubOrders();
+      unsubPayments();
+      unsubInvLogs();
+      unsubOpInquiries();
+    };
+  }, [authReady, firebaseUser, isActiveCloudStaff]);
 
   const loginWithGoogle = useCallback(async () => {
     const u = await signInWithGoogle();
@@ -884,41 +1403,58 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         const ref = doc(db, 'staffAccounts', staffKey);
         try {
           const snap = await getDoc(ref);
+          const staffPayload = {
+            staffKey,
+            fullName,
+            username,
+            email: email.toLowerCase(),
+            role: rec.role,
+            status: rec.status,
+            credentialToken,
+          };
+          const dirEmailKey = deriveEmailKey(email);
+          const dirPayload = {
+            emailKey: dirEmailKey,
+            email: email.toLowerCase(),
+            staffKey,
+            fullName,
+            role: rec.role,
+            status: rec.status,
+            updatedAt: serverTimestamp(),
+          };
           if (snap.exists()) {
             const existingData = snap.data() as Partial<CloudStaffAccount>;
-            if (
+            const changed = !(
               existingData.fullName === fullName &&
               existingData.username === username &&
-              existingData.email === email &&
+              existingData.email === staffPayload.email &&
               existingData.role === rec.role &&
               existingData.status === rec.status &&
               existingData.credentialToken === credentialToken
-            ) {
-              continue;
+            );
+            if (changed) {
+              await updateDoc(ref, {
+                fullName,
+                username,
+                email: staffPayload.email,
+                role: rec.role,
+                status: rec.status,
+                credentialToken,
+                updatedAt: serverTimestamp(),
+              });
+              synced += 1;
             }
-            await updateDoc(ref, {
-              fullName,
-              username,
-              email,
-              role: rec.role,
-              status: rec.status,
-              credentialToken,
-              updatedAt: serverTimestamp(),
-            });
           } else {
             await setDoc(ref, {
-              staffKey,
-              fullName,
-              username,
-              email,
-              role: rec.role,
-              status: rec.status,
-              credentialToken,
+              ...staffPayload,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
+            synced += 1;
           }
-          synced += 1;
+          if (dirEmailKey.length >= 3) {
+            await setDoc(doc(db, 'staffDirectory', dirEmailKey), dirPayload).catch(() => {});
+          }
         } catch (error) {
           handleFirestoreError(error, OperationType.WRITE, docPath);
         }
@@ -938,7 +1474,16 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         if (!staffKey) continue;
         const docPath = `staffAccounts/${staffKey}`;
         try {
-          await deleteDoc(doc(db, 'staffAccounts', staffKey));
+          const staffRef = doc(db, 'staffAccounts', staffKey);
+          const snap = await getDoc(staffRef);
+          const emailVal = snap.exists() ? String((snap.data() as { email?: string }).email || '') : '';
+          await deleteDoc(staffRef);
+          if (emailVal) {
+            const dirKey = deriveEmailKey(emailVal);
+            if (dirKey) {
+              await deleteDoc(doc(db, 'staffDirectory', dirKey)).catch(() => {});
+            }
+          }
         } catch (error) {
           handleFirestoreError(error, OperationType.DELETE, docPath);
         }
@@ -1012,6 +1557,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
 
+      const dirEmailKey = deriveEmailKey(email);
+
       try {
         const q = query(collection(db, 'staffAccounts'), where('email', '==', email));
         const existingSnap = await getDocs(q);
@@ -1021,14 +1568,24 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           if (existingData.status === 'suspended') {
             return false;
           }
-          if (existingData.fullName === fullName && existingData.credentialToken === credentialToken) {
-            return true;
+          if (existingData.fullName !== fullName || existingData.credentialToken !== credentialToken) {
+            await updateDoc(existingDoc.ref, {
+              fullName,
+              credentialToken,
+              updatedAt: serverTimestamp(),
+            });
           }
-          await updateDoc(existingDoc.ref, {
-            fullName,
-            credentialToken,
-            updatedAt: serverTimestamp(),
-          });
+          if (dirEmailKey.length >= 3 && String(existingData.role || 'Staff') === 'Staff') {
+            await setDoc(doc(db, 'staffDirectory', dirEmailKey), {
+              emailKey: dirEmailKey,
+              email,
+              staffKey: String(existingData.staffKey || existingDoc.id),
+              fullName,
+              role: 'Staff',
+              status: 'active',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
           return true;
         }
 
@@ -1047,6 +1604,17 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+          if (dirEmailKey.length >= 3) {
+            await setDoc(doc(db, 'staffDirectory', dirEmailKey), {
+              emailKey: dirEmailKey,
+              email,
+              staffKey,
+              fullName,
+              role: 'Staff',
+              status: 'active',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
           return true;
         } catch (err) {
           handleFirestoreError(err, OperationType.CREATE, docPath);
@@ -1244,6 +1812,876 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser]
   );
 
+  const normalizeCloudOrderPayloads = useCallback(
+    (rawOrder: Record<string, unknown>, ownerUid: string) => {
+      const rawNum = String(rawOrder.order_number ?? rawOrder.orderNumber ?? '').trim().toUpperCase();
+      const orderNumber = sanitizeBlueprintId(rawNum, BLUEPRINT_LIMITS.orderNumberMax);
+      const rawItems = Array.isArray(rawOrder.items)
+        ? (rawOrder.items as Record<string, unknown>[])
+        : (() => {
+            if (typeof rawOrder.itemsJson === 'string') {
+              try {
+                const parsed = JSON.parse(rawOrder.itemsJson);
+                return Array.isArray(parsed) ? (parsed as Record<string, unknown>[]) : [];
+              } catch {
+                return [];
+              }
+            }
+            return [];
+          })();
+
+      const normalizedItems: CloudOrderItem[] = rawItems.slice(0, 40).map((it, idx) => ({
+        id: Number(it.id ?? idx + 1) || idx + 1,
+        product_id: Number(it.product_id ?? it.productId ?? 0) || 0,
+        product_name:
+          sanitizeBlueprintString(String(it.product_name ?? it.productName ?? 'Hardware Item'), 140) ||
+          'Hardware Item',
+        sku: sanitizeBlueprintString(String(it.sku ?? 'DTB-ITEM'), 48) || 'DTB-ITEM',
+        quantity: Math.max(1, Math.round(Number(it.quantity ?? 1) || 1)),
+        unit_price_centavos: Math.max(0, Math.round(Number(it.unit_price_centavos ?? it.unitPriceCentavos ?? 0) || 0)),
+        line_total_centavos: Math.max(0, Math.round(Number(it.line_total_centavos ?? it.lineTotalCentavos ?? 0) || 0)),
+      }));
+
+      let itemsJson = JSON.stringify(normalizedItems);
+      if (itemsJson.length > BLUEPRINT_LIMITS.itemsJsonMax) {
+        itemsJson = JSON.stringify(normalizedItems.slice(0, 12));
+      }
+      const itemsSummary =
+        sanitizeBlueprintString(
+          normalizedItems.length > 0
+            ? normalizedItems.map((it) => `${it.quantity}x ${it.product_name}`).join(', ')
+            : String(rawOrder.itemsSummary ?? 'Hardware Order'),
+          BLUEPRINT_LIMITS.itemsSummaryMax
+        ) || 'Hardware Order';
+
+      const customerName =
+        sanitizeBlueprintString(String(rawOrder.customer_name ?? rawOrder.customerName ?? 'Customer'), BLUEPRINT_LIMITS.recipientNameMax) ||
+        'Customer';
+      const customerFirstName =
+        sanitizeBlueprintString(customerName.split(/\s+/)[0] || 'Customer', 60) || 'Customer';
+      const customerEmail = sanitizeBlueprintString(
+        String(rawOrder.customer_email ?? rawOrder.customerEmail ?? '').toLowerCase(),
+        BLUEPRINT_LIMITS.emailMax
+      );
+      const customerPhone = sanitizeBlueprintString(
+        String(rawOrder.customer_phone ?? rawOrder.customerPhone ?? ''),
+        BLUEPRINT_LIMITS.phoneMax
+      );
+      const shippingAddress = sanitizeBlueprintString(
+        String(rawOrder.shipping_address ?? rawOrder.shippingAddress ?? ''),
+        BLUEPRINT_LIMITS.shippingAddressMax
+      );
+      const city = sanitizeBlueprintString(String(rawOrder.city ?? ''), BLUEPRINT_LIMITS.cityMax);
+      const province = sanitizeBlueprintString(String(rawOrder.province ?? ''), BLUEPRINT_LIMITS.provinceMax);
+      const postalCode = sanitizeBlueprintString(String(rawOrder.postal_code ?? rawOrder.postalCode ?? ''), BLUEPRINT_LIMITS.postalCodeMax);
+      const landmarkLabel = sanitizeBlueprintString(
+        String(rawOrder.landmark_label ?? rawOrder.landmarkLabel ?? ''),
+        BLUEPRINT_LIMITS.landmarkMax
+      );
+      const orderNotes = sanitizeBlueprintString(String(rawOrder.notes ?? rawOrder.orderNotes ?? ''), BLUEPRINT_LIMITS.orderNotesMax);
+      const shippingMethod =
+        sanitizeBlueprintString(String(rawOrder.shipping_method ?? rawOrder.shippingMethod ?? 'Door-to-Door Delivery'), 80) ||
+        'Door-to-Door Delivery';
+      const cityProvinceLabel = sanitizeBlueprintString(
+        shippingMethod === 'Store Pick Up'
+          ? 'Store Pick Up · Davao City Hub'
+          : [city, province, postalCode].filter(Boolean).join(', ') || 'Philippines',
+        BLUEPRINT_LIMITS.cityProvinceLabelMax
+      );
+
+      const allowedOrderStatuses = [
+        'Pending Payment',
+        'Paid',
+        'Processing',
+        'Preparing Order',
+        'Ready for Pickup',
+        'Shipped',
+        'Out for Delivery',
+        'Delivered',
+        'Cancelled',
+        'Refunded',
+      ];
+      const rawOrderStatus = String(rawOrder.order_status ?? rawOrder.orderStatus ?? 'Processing');
+      const orderStatus = allowedOrderStatuses.includes(rawOrderStatus) ? rawOrderStatus : 'Processing';
+
+      const allowedPaymentStatuses = ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'];
+      const rawPayStatus = String(rawOrder.payment_status ?? rawOrder.paymentStatus ?? 'Pending');
+      const paymentStatus = allowedPaymentStatuses.includes(rawPayStatus) ? rawPayStatus : 'Pending';
+
+      const clampLat = (val: unknown) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= -90 && n <= 90 ? n : 0;
+      };
+      const clampLng = (val: unknown) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n >= -180 && n <= 180 ? n : 0;
+      };
+      const hasNum = (val: unknown) => val !== null && val !== undefined && val !== '' && Number.isFinite(Number(val));
+
+      const hasCustomerCoords = Boolean(
+        rawOrder.hasCustomerCoords ??
+          (hasNum(rawOrder.customer_lat ?? rawOrder.customerLat) && hasNum(rawOrder.customer_lng ?? rawOrder.customerLng))
+      );
+      const customerLat = hasCustomerCoords ? clampLat(rawOrder.customer_lat ?? rawOrder.customerLat) : 0;
+      const customerLng = hasCustomerCoords ? clampLng(rawOrder.customer_lng ?? rawOrder.customerLng) : 0;
+
+      const hasRiderCoords = Boolean(
+        rawOrder.hasRiderCoords ??
+          (hasNum(rawOrder.rider_lat ?? rawOrder.riderLat) && hasNum(rawOrder.rider_lng ?? rawOrder.riderLng))
+      );
+      const riderLat = hasRiderCoords ? clampLat(rawOrder.rider_lat ?? rawOrder.riderLat) : 0;
+      const riderLng = hasRiderCoords ? clampLng(rawOrder.rider_lng ?? rawOrder.riderLng) : 0;
+      const rawHeading = Number(rawOrder.rider_heading ?? rawOrder.riderHeading ?? 0);
+      const riderHeading = Number.isFinite(rawHeading) ? ((rawHeading % 360) + 360) % 360 : 0;
+
+      const createdAtIso =
+        sanitizeBlueprintString(String(rawOrder.created_at ?? rawOrder.createdAtIso ?? new Date().toISOString()), BLUEPRINT_LIMITS.isoTimestampMax) ||
+        new Date().toISOString();
+
+      const commonMeta = {
+        orderNumber,
+        customerUid: sanitizeBlueprintString(String(rawOrder.customerUid ?? ownerUid), BLUEPRINT_LIMITS.uidMax),
+        landmarkLabel,
+        itemsSummary,
+        itemsJson,
+        subtotalCentavos: Math.max(0, Math.round(Number(rawOrder.subtotal_centavos ?? rawOrder.subtotalCentavos ?? 0) || 0)),
+        discountCentavos: Math.max(0, Math.round(Number(rawOrder.discount_centavos ?? rawOrder.discountCentavos ?? 0) || 0)),
+        shippingFeeCentavos: Math.max(0, Math.round(Number(rawOrder.shipping_fee_centavos ?? rawOrder.shippingFeeCentavos ?? 0) || 0)),
+        totalCentavos: Math.max(0, Math.round(Number(rawOrder.total_centavos ?? rawOrder.totalCentavos ?? 0) || 0)),
+        orderStatus,
+        paymentStatus,
+        paymentMethod:
+          sanitizeBlueprintString(String(rawOrder.payment_method ?? rawOrder.paymentMethod ?? 'Direct'), 60) || 'Direct',
+        shippingMethod,
+        carrier: sanitizeBlueprintString(String(rawOrder.carrier ?? ''), BLUEPRINT_LIMITS.carrierMax),
+        trackingNumber: sanitizeBlueprintString(
+          String(rawOrder.tracking_number ?? rawOrder.trackingNumber ?? ''),
+          BLUEPRINT_LIMITS.trackingNumberMax
+        ),
+        estimatedDelivery: sanitizeBlueprintString(
+          String(rawOrder.estimated_delivery ?? rawOrder.estimatedDelivery ?? ''),
+          BLUEPRINT_LIMITS.estimatedDeliveryMax
+        ),
+        customerLat,
+        customerLng,
+        hasCustomerCoords,
+        riderLat,
+        riderLng,
+        riderHeading,
+        hasRiderCoords,
+        riderName: sanitizeBlueprintString(String(rawOrder.rider_name ?? rawOrder.riderName ?? ''), BLUEPRINT_LIMITS.riderNameMax),
+        riderPhone: sanitizeBlueprintString(String(rawOrder.rider_phone ?? rawOrder.riderPhone ?? ''), BLUEPRINT_LIMITS.phoneMax),
+        riderStatus: sanitizeBlueprintString(
+          String(rawOrder.rider_status ?? rawOrder.riderStatus ?? ''),
+          BLUEPRINT_LIMITS.riderStatusMax
+        ),
+        riderUpdatedAt: sanitizeBlueprintString(
+          String(rawOrder.rider_updated_at ?? rawOrder.riderUpdatedAt ?? ''),
+          BLUEPRINT_LIMITS.isoTimestampMax
+        ),
+        createdAtIso,
+      };
+
+      const fullOrderDoc = {
+        ...commonMeta,
+        customerName,
+        customerEmail,
+        customerPhone,
+        shippingAddress,
+        city,
+        province,
+        postalCode,
+        orderNotes,
+        riderEmail: sanitizeBlueprintString(
+          String(rawOrder.rider_email ?? rawOrder.riderEmail ?? ''),
+          BLUEPRINT_LIMITS.emailMax
+        ).toLowerCase(),
+      };
+
+      const trackingDoc = {
+        ...commonMeta,
+        customerFirstName,
+        cityProvinceLabel,
+      };
+
+      return { orderNumber, fullOrderDoc, trackingDoc };
+    },
+    []
+  );
+
+  const syncOrderToCloud = useCallback(
+    async (rawOrder: Record<string, unknown>, userOverride?: User): Promise<boolean> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified) {
+        return false;
+      }
+      const { orderNumber, fullOrderDoc, trackingDoc } = normalizeCloudOrderPayloads(
+        rawOrder,
+        activeUser.uid
+      );
+      if (!orderNumber || orderNumber.length < 4) return false;
+
+      const orderRef = doc(db, 'orders', orderNumber);
+      const trackRef = doc(db, 'orderTracking', orderNumber);
+      try {
+        const orderSnap = await getDoc(orderRef);
+        if (orderSnap.exists()) {
+          await updateDoc(orderRef, {
+            orderStatus: fullOrderDoc.orderStatus,
+            paymentStatus: fullOrderDoc.paymentStatus,
+            carrier: fullOrderDoc.carrier,
+            trackingNumber: fullOrderDoc.trackingNumber,
+            estimatedDelivery: fullOrderDoc.estimatedDelivery,
+            landmarkLabel: fullOrderDoc.landmarkLabel,
+            customerLat: fullOrderDoc.customerLat,
+            customerLng: fullOrderDoc.customerLng,
+            hasCustomerCoords: fullOrderDoc.hasCustomerCoords,
+            riderLat: fullOrderDoc.riderLat,
+            riderLng: fullOrderDoc.riderLng,
+            riderHeading: fullOrderDoc.riderHeading,
+            hasRiderCoords: fullOrderDoc.hasRiderCoords,
+            riderName: fullOrderDoc.riderName,
+            riderPhone: fullOrderDoc.riderPhone,
+            riderEmail: fullOrderDoc.riderEmail,
+            riderStatus: fullOrderDoc.riderStatus,
+            riderUpdatedAt: fullOrderDoc.riderUpdatedAt,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(orderRef, {
+            ...fullOrderDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const trackSnap = await getDoc(trackRef);
+        if (trackSnap.exists()) {
+          await updateDoc(trackRef, {
+            orderStatus: trackingDoc.orderStatus,
+            paymentStatus: trackingDoc.paymentStatus,
+            carrier: trackingDoc.carrier,
+            trackingNumber: trackingDoc.trackingNumber,
+            estimatedDelivery: trackingDoc.estimatedDelivery,
+            landmarkLabel: trackingDoc.landmarkLabel,
+            customerLat: trackingDoc.customerLat,
+            customerLng: trackingDoc.customerLng,
+            hasCustomerCoords: trackingDoc.hasCustomerCoords,
+            riderLat: trackingDoc.riderLat,
+            riderLng: trackingDoc.riderLng,
+            riderHeading: trackingDoc.riderHeading,
+            hasRiderCoords: trackingDoc.hasRiderCoords,
+            riderName: trackingDoc.riderName,
+            riderPhone: trackingDoc.riderPhone,
+            riderStatus: trackingDoc.riderStatus,
+            riderUpdatedAt: trackingDoc.riderUpdatedAt,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(trackRef, {
+            ...trackingDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        console.warn('syncOrderToCloud skipped or failed:', error);
+        return false;
+      }
+    },
+    [firebaseUser, normalizeCloudOrderPayloads]
+  );
+
+  const reconcileOrdersToCloud = useCallback(
+    async (ordersList: Record<string, unknown>[]): Promise<number> => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return 0;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      if (!isOperator) return 0;
+      const existingNums = new Set(cloudOrders.map((o) => o.orderNumber.toUpperCase()));
+      let count = 0;
+      for (const ord of ordersList.slice(0, 30)) {
+        const num = sanitizeBlueprintId(
+          String(ord.order_number ?? ord.orderNumber ?? '').trim().toUpperCase(),
+          BLUEPRINT_LIMITS.orderNumberMax
+        );
+        if (!num || existingNums.has(num)) continue;
+        const ok = await syncOrderToCloud(ord);
+        if (ok) count += 1;
+      }
+      return count;
+    },
+    [firebaseUser, isActiveCloudStaff, cloudOrders, syncOrderToCloud]
+  );
+
+  const updateCloudOrderTracking = useCallback(
+    async (rawOrderNumber: string, updates: CloudOrderUpdateInput): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return false;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      if (!isOperator) return false;
+
+      const orderNumber = sanitizeBlueprintId(rawOrderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
+      if (!orderNumber || orderNumber.length < 4) return false;
+
+      const orderRef = doc(db, 'orders', orderNumber);
+      const trackRef = doc(db, 'orderTracking', orderNumber);
+      try {
+        const snap = await getDoc(orderRef);
+        const existingCloud = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+        const baseOrder: Record<string, unknown> = existingCloud || updates.fallbackOrder || {
+          orderNumber,
+          customerName: 'Customer',
+          itemsSummary: 'Hardware Order',
+          itemsJson: '[]',
+        };
+
+        const merged: Record<string, unknown> = {
+          ...baseOrder,
+          orderNumber,
+        };
+        if (updates.orderStatus !== undefined) merged.orderStatus = updates.orderStatus;
+        if (updates.paymentStatus !== undefined) merged.paymentStatus = updates.paymentStatus;
+        if (updates.carrier !== undefined) merged.carrier = updates.carrier;
+        if (updates.trackingNumber !== undefined) merged.trackingNumber = updates.trackingNumber;
+        if (updates.estimatedDelivery !== undefined) merged.estimatedDelivery = updates.estimatedDelivery;
+        if (updates.landmarkLabel !== undefined) merged.landmarkLabel = updates.landmarkLabel;
+        if (updates.customerLat !== undefined && updates.customerLng !== undefined) {
+          if (updates.customerLat !== null && updates.customerLng !== null) {
+            merged.customerLat = updates.customerLat;
+            merged.customerLng = updates.customerLng;
+            merged.hasCustomerCoords = true;
+          }
+        }
+        if (updates.riderLat !== undefined && updates.riderLng !== undefined) {
+          if (updates.riderLat !== null && updates.riderLng !== null) {
+            merged.riderLat = updates.riderLat;
+            merged.riderLng = updates.riderLng;
+            merged.hasRiderCoords = true;
+          }
+        }
+        if (updates.riderHeading !== undefined && updates.riderHeading !== null) {
+          merged.riderHeading = updates.riderHeading;
+        }
+        if (updates.riderName !== undefined) merged.riderName = updates.riderName;
+        if (updates.riderPhone !== undefined) merged.riderPhone = updates.riderPhone;
+        if (updates.riderEmail !== undefined) merged.riderEmail = updates.riderEmail;
+        if (updates.riderStatus !== undefined) merged.riderStatus = updates.riderStatus;
+        if (updates.riderUpdatedAt !== undefined) merged.riderUpdatedAt = updates.riderUpdatedAt;
+
+        const { fullOrderDoc, trackingDoc } = normalizeCloudOrderPayloads(merged, String(merged.customerUid || ''));
+
+        if (existingCloud) {
+          await updateDoc(orderRef, {
+            orderStatus: fullOrderDoc.orderStatus,
+            paymentStatus: fullOrderDoc.paymentStatus,
+            carrier: fullOrderDoc.carrier,
+            trackingNumber: fullOrderDoc.trackingNumber,
+            estimatedDelivery: fullOrderDoc.estimatedDelivery,
+            landmarkLabel: fullOrderDoc.landmarkLabel,
+            customerLat: fullOrderDoc.customerLat,
+            customerLng: fullOrderDoc.customerLng,
+            hasCustomerCoords: fullOrderDoc.hasCustomerCoords,
+            riderLat: fullOrderDoc.riderLat,
+            riderLng: fullOrderDoc.riderLng,
+            riderHeading: fullOrderDoc.riderHeading,
+            hasRiderCoords: fullOrderDoc.hasRiderCoords,
+            riderName: fullOrderDoc.riderName,
+            riderPhone: fullOrderDoc.riderPhone,
+            riderEmail: fullOrderDoc.riderEmail,
+            riderStatus: fullOrderDoc.riderStatus,
+            riderUpdatedAt: fullOrderDoc.riderUpdatedAt,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(orderRef, {
+            ...fullOrderDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const trackSnap = await getDoc(trackRef);
+        if (trackSnap.exists()) {
+          await updateDoc(trackRef, {
+            orderStatus: trackingDoc.orderStatus,
+            paymentStatus: trackingDoc.paymentStatus,
+            carrier: trackingDoc.carrier,
+            trackingNumber: trackingDoc.trackingNumber,
+            estimatedDelivery: trackingDoc.estimatedDelivery,
+            landmarkLabel: trackingDoc.landmarkLabel,
+            customerLat: trackingDoc.customerLat,
+            customerLng: trackingDoc.customerLng,
+            hasCustomerCoords: trackingDoc.hasCustomerCoords,
+            riderLat: trackingDoc.riderLat,
+            riderLng: trackingDoc.riderLng,
+            riderHeading: trackingDoc.riderHeading,
+            hasRiderCoords: trackingDoc.hasRiderCoords,
+            riderName: trackingDoc.riderName,
+            riderPhone: trackingDoc.riderPhone,
+            riderStatus: trackingDoc.riderStatus,
+            riderUpdatedAt: trackingDoc.riderUpdatedAt,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(trackRef, {
+            ...trackingDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        return true;
+      } catch (error) {
+        console.warn('updateCloudOrderTracking error:', error);
+        return false;
+      }
+    },
+    [firebaseUser, isActiveCloudStaff, normalizeCloudOrderPayloads]
+  );
+
+  const subscribeCloudOrderTracking = useCallback(
+    (
+      rawOrderNumber: string,
+      onUpdate: (tracking: CloudOrderTrackingRecord | null) => void
+    ): (() => void) => {
+      const orderNumber = sanitizeBlueprintId(rawOrderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
+      if (!orderNumber || orderNumber.length < 4) {
+        onUpdate(null);
+        return () => {};
+      }
+      const ref = doc(db, 'orderTracking', orderNumber);
+      const unsub = onSnapshot(
+        ref,
+        (snap) => {
+          if (!snap.exists()) {
+            onUpdate(null);
+            return;
+          }
+          const raw = snap.data() as Record<string, unknown>;
+          onUpdate({
+            orderNumber: String(raw.orderNumber || orderNumber),
+            customerUid: String(raw.customerUid || ''),
+            customerFirstName: String(raw.customerFirstName || 'Customer'),
+            cityProvinceLabel: String(raw.cityProvinceLabel || ''),
+            landmarkLabel: String(raw.landmarkLabel || ''),
+            itemsSummary: String(raw.itemsSummary || 'Hardware Order'),
+            itemsJson: String(raw.itemsJson || '[]'),
+            subtotalCentavos: Math.max(0, Math.round(Number(raw.subtotalCentavos ?? 0) || 0)),
+            discountCentavos: Math.max(0, Math.round(Number(raw.discountCentavos ?? 0) || 0)),
+            shippingFeeCentavos: Math.max(0, Math.round(Number(raw.shippingFeeCentavos ?? 0) || 0)),
+            totalCentavos: Math.max(0, Math.round(Number(raw.totalCentavos ?? 0) || 0)),
+            orderStatus: String(raw.orderStatus || 'Processing'),
+            paymentStatus: String(raw.paymentStatus || 'Pending'),
+            paymentMethod: String(raw.paymentMethod || 'Direct'),
+            shippingMethod: String(raw.shippingMethod || 'Door-to-Door Delivery'),
+            carrier: String(raw.carrier || ''),
+            trackingNumber: String(raw.trackingNumber || ''),
+            estimatedDelivery: String(raw.estimatedDelivery || ''),
+            customerLat: Number(raw.customerLat ?? 0) || 0,
+            customerLng: Number(raw.customerLng ?? 0) || 0,
+            hasCustomerCoords: Boolean(raw.hasCustomerCoords),
+            riderLat: Number(raw.riderLat ?? 0) || 0,
+            riderLng: Number(raw.riderLng ?? 0) || 0,
+            riderHeading: Number(raw.riderHeading ?? 0) || 0,
+            hasRiderCoords: Boolean(raw.hasRiderCoords),
+            riderName: String(raw.riderName || ''),
+            riderPhone: String(raw.riderPhone || ''),
+            riderStatus: String(raw.riderStatus || ''),
+            riderUpdatedAt: String(raw.riderUpdatedAt || ''),
+            createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+          });
+        },
+        (error) => {
+          console.warn('subscribeCloudOrderTracking warning:', error);
+          onUpdate(null);
+        }
+      );
+      return unsub;
+    },
+    []
+  );
+
+  const fetchCloudOrderTrackingOnce = useCallback(
+    async (rawOrderNumber: string): Promise<CloudOrderTrackingRecord | null> => {
+      const orderNumber = sanitizeBlueprintId(rawOrderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
+      if (!orderNumber || orderNumber.length < 4) return null;
+      try {
+        const snap = await getDoc(doc(db, 'orderTracking', orderNumber));
+        if (!snap.exists()) return null;
+        const raw = snap.data() as Record<string, unknown>;
+        return {
+          orderNumber: String(raw.orderNumber || orderNumber),
+          customerUid: String(raw.customerUid || ''),
+          customerFirstName: String(raw.customerFirstName || 'Customer'),
+          cityProvinceLabel: String(raw.cityProvinceLabel || ''),
+          landmarkLabel: String(raw.landmarkLabel || ''),
+          itemsSummary: String(raw.itemsSummary || 'Hardware Order'),
+          itemsJson: String(raw.itemsJson || '[]'),
+          subtotalCentavos: Math.max(0, Math.round(Number(raw.subtotalCentavos ?? 0) || 0)),
+          discountCentavos: Math.max(0, Math.round(Number(raw.discountCentavos ?? 0) || 0)),
+          shippingFeeCentavos: Math.max(0, Math.round(Number(raw.shippingFeeCentavos ?? 0) || 0)),
+          totalCentavos: Math.max(0, Math.round(Number(raw.totalCentavos ?? 0) || 0)),
+          orderStatus: String(raw.orderStatus || 'Processing'),
+          paymentStatus: String(raw.paymentStatus || 'Pending'),
+          paymentMethod: String(raw.paymentMethod || 'Direct'),
+          shippingMethod: String(raw.shippingMethod || 'Door-to-Door Delivery'),
+          carrier: String(raw.carrier || ''),
+          trackingNumber: String(raw.trackingNumber || ''),
+          estimatedDelivery: String(raw.estimatedDelivery || ''),
+          customerLat: Number(raw.customerLat ?? 0) || 0,
+          customerLng: Number(raw.customerLng ?? 0) || 0,
+          hasCustomerCoords: Boolean(raw.hasCustomerCoords),
+          riderLat: Number(raw.riderLat ?? 0) || 0,
+          riderLng: Number(raw.riderLng ?? 0) || 0,
+          riderHeading: Number(raw.riderHeading ?? 0) || 0,
+          hasRiderCoords: Boolean(raw.hasRiderCoords),
+          riderName: String(raw.riderName || ''),
+          riderPhone: String(raw.riderPhone || ''),
+          riderStatus: String(raw.riderStatus || ''),
+          riderUpdatedAt: String(raw.riderUpdatedAt || ''),
+          createdAtIso: String(raw.createdAtIso || new Date().toISOString()),
+        };
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const syncCategoriesToCloud = useCallback(
+    async (
+      categoriesList: Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
+    ): Promise<number> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+        return 0;
+      }
+      let synced = 0;
+      for (const cat of categoriesList.slice(0, 100)) {
+        const numericId = Math.max(1, Math.round(Number(cat.id) || 1));
+        const categoryId = sanitizeBlueprintId(String(numericId), 64);
+        const name = sanitizeBlueprintString(cat.name, BLUEPRINT_LIMITS.categoryMax);
+        const slug = sanitizeBlueprintString(
+          cat.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          BLUEPRINT_LIMITS.slugMax
+        );
+        const parentGroup = sanitizeBlueprintString(
+          cat.parent_group || 'COMPONENTS',
+          BLUEPRINT_LIMITS.parentGroupMax
+        ) || 'COMPONENTS';
+        if (!categoryId || !name || !slug) continue;
+        const docPath = `storeCategories/${categoryId}`;
+        try {
+          await setDoc(doc(db, 'storeCategories', categoryId), {
+            categoryId,
+            numericId,
+            parentGroup,
+            name,
+            slug,
+            productCount: Math.max(0, Math.round(Number(cat.product_count ?? 0) || 0)),
+            updatedAt: serverTimestamp(),
+          });
+          synced += 1;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        }
+      }
+      return synced;
+    },
+    [firebaseUser]
+  );
+
+  const deleteCategoryFromCloud = useCallback(
+    async (rawId: number | string): Promise<void> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+        return;
+      }
+      const categoryId = sanitizeBlueprintId(String(rawId), 64);
+      if (!categoryId) return;
+      const docPath = `storeCategories/${categoryId}`;
+      try {
+        await deleteDoc(doc(db, 'storeCategories', categoryId));
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, docPath);
+      }
+    },
+    [firebaseUser]
+  );
+
+  const syncBrandsToCloud = useCallback(
+    async (brandsList: Array<{ id: number; name: string; slug: string; country?: string }>): Promise<number> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+        return 0;
+      }
+      let synced = 0;
+      for (const br of brandsList.slice(0, 60)) {
+        const numericId = Math.max(1, Math.round(Number(br.id) || 1));
+        const brandId = sanitizeBlueprintId(String(numericId), 64);
+        const name = sanitizeBlueprintString(br.name, BLUEPRINT_LIMITS.brandMax);
+        const slug = sanitizeBlueprintString(
+          br.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          BLUEPRINT_LIMITS.slugMax
+        );
+        const country = sanitizeBlueprintString(br.country || '', BLUEPRINT_LIMITS.countryMax);
+        if (!brandId || !name || !slug) continue;
+        const docPath = `storeBrands/${brandId}`;
+        try {
+          await setDoc(doc(db, 'storeBrands', brandId), {
+            brandId,
+            numericId,
+            name,
+            slug,
+            country,
+            updatedAt: serverTimestamp(),
+          });
+          synced += 1;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        }
+      }
+      return synced;
+    },
+    [firebaseUser]
+  );
+
+  const syncPaymentToCloud = useCallback(
+    async (rawPayment: Record<string, unknown>, userOverride?: User): Promise<boolean> => {
+      const activeUser = userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified) {
+        return false;
+      }
+      const rawOrderNum = String(rawPayment.order_number ?? rawPayment.orderNumber ?? '').trim().toUpperCase();
+      const orderNumber = sanitizeBlueprintId(rawOrderNum, BLUEPRINT_LIMITS.orderNumberMax);
+      if (!orderNumber || orderNumber.length < 4) return false;
+
+      const rawPayId = String(rawPayment.paymentId ?? rawPayment.transaction_ref ?? `pay_${orderNumber}`);
+      const paymentId = sanitizeBlueprintId(rawPayId, BLUEPRINT_LIMITS.paymentIdMax);
+      if (!paymentId || paymentId.length < 4) return false;
+
+      const allowedPayStatuses = ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'];
+      const rawStatus = String(rawPayment.status ?? 'Pending');
+      const status = allowedPayStatuses.includes(rawStatus) ? rawStatus : 'Pending';
+
+      const docPath = `payments/${paymentId}`;
+      const payRef = doc(db, 'payments', paymentId);
+      const payload = {
+        paymentId,
+        orderNumber,
+        transactionRef: sanitizeBlueprintString(
+          String(rawPayment.transaction_ref ?? rawPayment.transactionRef ?? `TX-${orderNumber}`),
+          BLUEPRINT_LIMITS.transactionRefMax
+        ) || `TX-${orderNumber}`,
+        customerUid: sanitizeBlueprintString(
+          String(rawPayment.customerUid ?? activeUser.uid),
+          BLUEPRINT_LIMITS.uidMax
+        ),
+        customerName: sanitizeBlueprintString(
+          String(rawPayment.customer_name ?? rawPayment.customerName ?? 'Customer'),
+          BLUEPRINT_LIMITS.recipientNameMax
+        ) || 'Customer',
+        customerEmail: sanitizeBlueprintString(
+          String(rawPayment.customer_email ?? rawPayment.customerEmail ?? activeUser.email ?? '').toLowerCase(),
+          BLUEPRINT_LIMITS.emailMax
+        ),
+        paymentMethod: sanitizeBlueprintString(
+          String(rawPayment.payment_method ?? rawPayment.paymentMethod ?? 'Direct'),
+          BLUEPRINT_LIMITS.paymentMethodMax
+        ) || 'Direct',
+        provider: sanitizeBlueprintString(
+          String(rawPayment.provider ?? 'Store Direct QR'),
+          BLUEPRINT_LIMITS.providerMax
+        ),
+        checkoutSessionId: sanitizeBlueprintString(
+          String(rawPayment.checkout_session_id ?? rawPayment.checkoutSessionId ?? ''),
+          BLUEPRINT_LIMITS.checkoutSessionIdMax
+        ),
+        amountCentavos: Math.max(0, Math.round(Number(rawPayment.amount_centavos ?? rawPayment.amountCentavos ?? 0) || 0)),
+        status,
+        isSimulated: Boolean(rawPayment.isSimulated ?? Number(rawPayment.is_simulated ?? 0) === 1),
+        rawMetadataJson: sanitizeBlueprintString(
+          String(rawPayment.raw_metadata_json ?? rawPayment.rawMetadataJson ?? '{}'),
+          BLUEPRINT_LIMITS.rawMetadataJsonMax
+        ) || '{}',
+        createdAtIso: sanitizeBlueprintString(
+          String(rawPayment.created_at ?? rawPayment.createdAtIso ?? new Date().toISOString()),
+          BLUEPRINT_LIMITS.isoTimestampMax
+        ) || new Date().toISOString(),
+      };
+
+      try {
+        const snap = await getDoc(payRef);
+        if (!snap.exists()) {
+          await setDoc(payRef, {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return true;
+      } catch (error) {
+        console.warn('syncPaymentToCloud skipped or failed:', error);
+        return false;
+      }
+    },
+    [firebaseUser]
+  );
+
+  const updateCloudPaymentStatus = useCallback(
+    async (input: {
+      paymentId?: string;
+      orderNumber: string;
+      status: 'Pending' | 'Paid' | 'Failed' | 'Cancelled' | 'Refunded' | 'Partially Refunded';
+      rawMetadataJson?: string;
+      alsoUpdateOrderStatus?: string;
+    }): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return false;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      if (!isOperator) return false;
+
+      const orderNumber = sanitizeBlueprintId(input.orderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
+      const paymentId = sanitizeBlueprintId(
+        input.paymentId || `pay_${orderNumber}`,
+        BLUEPRINT_LIMITS.paymentIdMax
+      );
+      if (!paymentId || paymentId.length < 4) return false;
+
+      const payRef = doc(db, 'payments', paymentId);
+      const docPath = `payments/${paymentId}`;
+      try {
+        const snap = await getDoc(payRef);
+        if (snap.exists()) {
+          const existingData = snap.data() as Record<string, unknown>;
+          const updateFields: Record<string, unknown> = {
+            status: input.status,
+            updatedAt: serverTimestamp(),
+          };
+          if (input.rawMetadataJson !== undefined) {
+            updateFields.rawMetadataJson = sanitizeBlueprintString(
+              input.rawMetadataJson,
+              BLUEPRINT_LIMITS.rawMetadataJsonMax
+            );
+          } else if (existingData.rawMetadataJson !== undefined) {
+            updateFields.rawMetadataJson = String(existingData.rawMetadataJson || '{}');
+          }
+          await updateDoc(payRef, updateFields);
+        }
+        if (orderNumber && orderNumber.length >= 4) {
+          await updateCloudOrderTracking(orderNumber, {
+            paymentStatus: input.status,
+            ...(input.alsoUpdateOrderStatus ? { orderStatus: input.alsoUpdateOrderStatus } : {}),
+          });
+        }
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, docPath);
+      }
+    },
+    [firebaseUser, isActiveCloudStaff, updateCloudOrderTracking]
+  );
+
+  const adjustCatalogStockInCloud = useCallback(
+    async (input: {
+      productId: string | number;
+      productName: string;
+      sku: string;
+      changeType: 'Restock' | 'Sale' | 'Adjustment' | 'Return' | 'Damaged' | 'Reserve';
+      quantityChange: number;
+      previousStock: number;
+      newStock: number;
+      reason: string;
+      actorName?: string;
+      actorEmail?: string;
+      fallbackProduct?: CloudCatalogInput;
+    }): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return false;
+      const isAdminUser = isRecognizedAdminEmail(firebaseUser.email);
+      if (!isAdminUser && !isActiveCloudStaff) return false;
+
+      const productId = sanitizeBlueprintId(deriveProductDocId(input.productId), BLUEPRINT_LIMITS.productIdMax);
+      const nextStock = Math.max(0, Math.round(Number(input.newStock) || 0));
+      const prevStock = Math.max(0, Math.round(Number(input.previousStock) || 0));
+      const nextStatus: CloudCatalogProduct['status'] = nextStock <= 0 ? 'Out of Stock' : 'Active';
+
+      const catRef = doc(db, 'storeCatalog', productId);
+      try {
+        const catSnap = await getDoc(catRef);
+        if (catSnap.exists()) {
+          await updateDoc(catRef, {
+            stockQty: nextStock,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        } else if (isAdminUser && input.fallbackProduct) {
+          const payload = buildCatalogPayload(input.fallbackProduct);
+          await setDoc(catRef, {
+            ...payload,
+            stockQty: nextStock,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `storeCatalog/${productId}`);
+      }
+
+      const logId = sanitizeBlueprintId(
+        `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        BLUEPRINT_LIMITS.logIdMax
+      );
+      const logPath = `inventoryLogs/${logId}`;
+      try {
+        await setDoc(doc(db, 'inventoryLogs', logId), {
+          logId,
+          productId,
+          productName: sanitizeBlueprintString(input.productName || 'Hardware Item', BLUEPRINT_LIMITS.productNameMax) || 'Hardware Item',
+          sku: sanitizeBlueprintString(input.sku || `SKU-${productId}`, BLUEPRINT_LIMITS.skuMax) || `SKU-${productId}`,
+          changeType: input.changeType,
+          quantityChange: Math.round(Number(input.quantityChange) || 0),
+          previousStock: prevStock,
+          newStock: nextStock,
+          reason: sanitizeBlueprintString(input.reason || 'Stock adjustment', BLUEPRINT_LIMITS.reasonMax),
+          actorName: sanitizeBlueprintString(
+            input.actorName || firebaseUser.displayName || 'Store Operator',
+            BLUEPRINT_LIMITS.fullNameMax
+          ) || 'Store Operator',
+          actorEmail: sanitizeBlueprintString(
+            (input.actorEmail || firebaseUser.email || '').toLowerCase(),
+            BLUEPRINT_LIMITS.emailMax
+          ),
+          createdAtIso: new Date().toISOString(),
+          createdAt: serverTimestamp(),
+        });
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, logPath);
+      }
+    },
+    [firebaseUser, isActiveCloudStaff, buildCatalogPayload]
+  );
+
+  const updateCloudInquiryStatus = useCallback(
+    async (
+      inquiryId: string,
+      status: 'Open' | 'In Progress' | 'Resolved'
+    ): Promise<boolean> => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return false;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      if (!isOperator) return false;
+      const safeId = sanitizeBlueprintId(inquiryId, BLUEPRINT_LIMITS.uidMax);
+      if (!safeId) return false;
+      const docPath = `inquiries/${safeId}`;
+      try {
+        await updateDoc(doc(db, 'inquiries', safeId), {
+          status,
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, docPath);
+      }
+    },
+    [firebaseUser, isActiveCloudStaff]
+  );
+
   const isBootstrapAdmin = Boolean(
     firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email)
   );
@@ -1255,6 +2693,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         authReady,
         firestoreConnected,
         isBootstrapAdmin,
+        isActiveCloudStaff,
         cloudWishlist,
         cloudAddresses,
         cloudInquiries,
@@ -1278,6 +2717,26 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         deleteAdminAccountFromCloud,
         cloudStoreContact,
         syncStoreContactToCloud,
+        cloudOrders,
+        customerCloudOrders,
+        syncOrderToCloud,
+        reconcileOrdersToCloud,
+        updateCloudOrderTracking,
+        subscribeCloudOrderTracking,
+        fetchCloudOrderTrackingOnce,
+        cloudCategories,
+        syncCategoriesToCloud,
+        deleteCategoryFromCloud,
+        cloudBrands,
+        syncBrandsToCloud,
+        cloudPayments,
+        customerCloudPayments,
+        syncPaymentToCloud,
+        updateCloudPaymentStatus,
+        cloudInventoryLogs,
+        adjustCatalogStockInCloud,
+        cloudOperatorInquiries,
+        updateCloudInquiryStatus,
       }}
     >
       {children}

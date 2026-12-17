@@ -107,7 +107,7 @@ export function ProductCard({
           aria-label={`Quick view ${product.name}`}
           className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#090B0F]/85 border border-white/15 text-[11px] font-medium text-slate-100 hover:text-white hover:border-[#0088FF] inline-flex items-center gap-1.5 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
         >
-          <Eye className="w-3 h-3 text-[#0088FF]" />
+          <Eye className="w-2.5 h-2.5 text-[#0088FF]" />
           Quick View
         </button>
       </div>
@@ -193,7 +193,7 @@ export function ProductCard({
                 aria-label="Decrease quantity"
                 className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
               >
-                <Minus className="w-3 h-3" />
+                <Minus className="w-2.5 h-2.5" />
               </button>
               <span className="px-2.5 min-w-[2rem] text-center text-xs font-mono tabular-nums text-white">
                 {inStock ? qty : 0}
@@ -205,7 +205,7 @@ export function ProductCard({
                 aria-label="Increase quantity"
                 className="p-1.5 text-slate-300 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed"
               >
-                <Plus className="w-3 h-3" />
+                <Plus className="w-2.5 h-2.5" />
               </button>
             </div>
           </div>
@@ -220,7 +220,7 @@ export function ProductCard({
               disabled={!inStock}
               className="px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
-              <ShoppingCart className="w-3 h-3" />
+              <ShoppingCart className="w-2.5 h-2.5" />
               Add to Cart
             </button>
             <button
@@ -235,41 +235,48 @@ export function ProductCard({
             </button>
           </div>
 
-          <div className="mt-2.5 flex items-center justify-between text-xs text-slate-400">
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <button
               onClick={openDetails}
-              className="hover:text-white transition-colors"
+              className="font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap"
             >
               View Details
             </button>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 onClick={() => toggleWishlist(product.id)}
                 aria-label="Add to wishlist"
                 title="Add to Wishlist"
-                className={`p-1.5 rounded hover:bg-white/5 transition-colors ${
-                  isSaved ? 'text-[#0088FF]' : 'text-slate-400 hover:text-white'
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded border transition-colors whitespace-nowrap ${
+                  isSaved
+                    ? 'border-[#0088FF]/45 bg-[#0088FF]/10 text-[#66B8FF]'
+                    : 'border-white/10 text-slate-300 hover:text-white hover:bg-white/5'
                 }`}
               >
-                <Heart className="w-3 h-3" />
+                <Heart className="w-2.5 h-2.5 shrink-0" />
+                <span>{isSaved ? 'Saved' : 'Save'}</span>
               </button>
               <button
                 onClick={() => toggleCompare(product)}
                 aria-label="Compare product"
                 title="Compare Product"
-                className={`p-1.5 rounded hover:bg-white/5 transition-colors ${
-                  isCompared ? 'text-[#0088FF]' : 'text-slate-400 hover:text-white'
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded border transition-colors whitespace-nowrap ${
+                  isCompared
+                    ? 'border-[#0088FF]/45 bg-[#0088FF]/10 text-[#66B8FF]'
+                    : 'border-white/10 text-slate-300 hover:text-white hover:bg-white/5'
                 }`}
               >
-                <Scale className="w-3 h-3" />
+                <Scale className="w-2.5 h-2.5 shrink-0" />
+                <span>{isCompared ? 'Compared' : 'Compare'}</span>
               </button>
               <button
                 onClick={handleShare}
                 aria-label="Share product"
                 title="Share Product"
-                className="p-1.5 rounded text-slate-400 hover:text-white hover:bg-white/5 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-white/10 text-slate-300 hover:text-white hover:bg-white/5 transition-colors whitespace-nowrap"
               >
-                <Share2 className="w-3 h-3" />
+                <Share2 className="w-2.5 h-2.5 shrink-0" />
+                <span>Share</span>
               </button>
             </div>
           </div>

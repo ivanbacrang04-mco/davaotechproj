@@ -31,6 +31,7 @@ import {
 import { getPushStats, sendPushNotification, type PushAudience } from './push.ts';
 import { emitLiveSync } from './realtime.ts';
 import { validateRealGmailAddress } from '../shared/gmail.ts';
+import { detectAddressLandmark } from '../shared/shipping.ts';
 import type { OrderStatus } from '../shared/types.ts';
 
 function resolveSafeImageUrl(raw: unknown, fallback = ''): string {
@@ -1025,7 +1026,7 @@ adminRouter.post('/inventory/adjust', requirePermission('inventory.manage'), (re
 adminRouter.get('/orders', requirePermission('orders.manage'), (_req, res) => {
   const orders = db
     .prepare(
-      `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.shipped_at, s.delivered_at,
+      `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
               s.customer_lat, s.customer_lng, s.rider_lat, s.rider_lng, s.rider_heading,
               s.rider_name, s.rider_phone, s.rider_status, s.rider_updated_at,
               p.payment_method, p.transaction_ref, p.id as payment_id
@@ -1037,10 +1038,28 @@ adminRouter.get('/orders', requirePermission('orders.manage'), (_req, res) => {
     .all() as Record<string, unknown>[];
 
   const items = db.prepare('SELECT * FROM order_items').all() as { order_id: number }[];
-  const enriched = orders.map((o) => ({
-    ...o,
-    items: items.filter((i) => i.order_id === Number(o.id)),
-  }));
+  const enriched = orders.map((o) => {
+    const cLat =
+      o.customer_lat !== null && o.customer_lat !== undefined && Number.isFinite(Number(o.customer_lat))
+        ? Number(o.customer_lat)
+        : null;
+    const cLng =
+      o.customer_lng !== null && o.customer_lng !== undefined && Number.isFinite(Number(o.customer_lng))
+        ? Number(o.customer_lng)
+        : null;
+    return {
+      ...o,
+      landmark_label: detectAddressLandmark({
+        shippingAddress: String(o.shipping_address || ''),
+        city: String(o.city || ''),
+        province: String(o.province || ''),
+        postalCode: String(o.postal_code || ''),
+        lat: cLat,
+        lng: cLng,
+      }),
+      items: items.filter((i) => i.order_id === Number(o.id)),
+    };
+  });
   res.json(enriched);
 });
 
@@ -1202,6 +1221,167 @@ adminRouter.put('/orders/:id/shipping', requirePermission('orders.manage'), (req
   logAudit(req, 'UPDATE_SHIPPING', 'shipping', String(oid), { carrier, trackingNumber });
   emitLiveSync(['orders'], { source: 'admin', orderId: oid });
   res.json({ message: 'Shipping tracking details updated.' });
+});
+
+function parseValidAdminCoord(latRaw: unknown, lngRaw: unknown): { lat: number; lng: number } | null {
+  if (latRaw === undefined || latRaw === null || latRaw === '' || lngRaw === undefined || lngRaw === null || lngRaw === '') {
+    return null;
+  }
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+adminRouter.put('/orders/:id/location', requirePermission('orders.manage'), (req: AuthedRequest, res) => {
+  const oid = Number(req.params.id);
+  const order = db.prepare('SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?').get(oid) as
+    | { id: number; order_number: string; user_id: number | null; order_status: string }
+    | undefined;
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+  const riderCoords = parseValidAdminCoord(req.body?.riderLat, req.body?.riderLng);
+  const customerCoords = parseValidAdminCoord(req.body?.customerLat, req.body?.customerLng);
+  const riderHeading =
+    req.body?.riderHeading !== undefined && req.body?.riderHeading !== null && Number.isFinite(Number(req.body.riderHeading))
+      ? Number(req.body.riderHeading)
+      : null;
+  const riderName = sanitizeText(req.body?.riderName, 100);
+  const riderPhone = sanitizeText(req.body?.riderPhone, 40);
+  const riderStatus = sanitizeText(req.body?.riderStatus, 80);
+  const requestedOrderStatus = req.body?.orderStatus as OrderStatus | undefined;
+
+  if (!riderCoords && !customerCoords && !riderStatus && !riderName && !requestedOrderStatus) {
+    return res.status(400).json({ error: 'Provide valid GPS coordinates, rider assignment, or delivery status.' });
+  }
+
+  const existingShip = db
+    .prepare('SELECT * FROM shipping WHERE order_id = ?')
+    .get(oid) as Record<string, unknown> | undefined;
+
+  const nextRiderLat = riderCoords ? riderCoords.lat : (existingShip?.rider_lat as number | null) ?? null;
+  const nextRiderLng = riderCoords ? riderCoords.lng : (existingShip?.rider_lng as number | null) ?? null;
+  const nextCustomerLat = customerCoords
+    ? customerCoords.lat
+    : (existingShip?.customer_lat as number | null) ?? null;
+  const nextCustomerLng = customerCoords
+    ? customerCoords.lng
+    : (existingShip?.customer_lng as number | null) ?? null;
+  const nextRiderName = riderName || String(existingShip?.rider_name || '');
+  const nextRiderPhone = riderPhone !== '' ? riderPhone : String(existingShip?.rider_phone || '');
+  const nextRiderStatus = riderStatus || String(existingShip?.rider_status || 'Preparing Dispatch');
+  const now = new Date().toISOString();
+
+  const allowedOrderStatuses: OrderStatus[] = [
+    'Pending Payment',
+    'Paid',
+    'Processing',
+    'Preparing Order',
+    'Ready for Pickup',
+    'Shipped',
+    'Out for Delivery',
+    'Delivered',
+    'Cancelled',
+  ];
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO shipping (
+         order_id, customer_lat, customer_lng, rider_lat, rider_lng, rider_heading,
+         rider_name, rider_phone, rider_status, rider_updated_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(order_id) DO UPDATE SET
+         customer_lat = excluded.customer_lat,
+         customer_lng = excluded.customer_lng,
+         rider_lat = excluded.rider_lat,
+         rider_lng = excluded.rider_lng,
+         rider_heading = COALESCE(excluded.rider_heading, shipping.rider_heading),
+         rider_name = excluded.rider_name,
+         rider_phone = excluded.rider_phone,
+         rider_status = excluded.rider_status,
+         rider_updated_at = excluded.rider_updated_at,
+         updated_at = excluded.updated_at`
+    ).run(
+      oid,
+      nextCustomerLat,
+      nextCustomerLng,
+      nextRiderLat,
+      nextRiderLng,
+      riderHeading,
+      nextRiderName,
+      nextRiderPhone,
+      nextRiderStatus,
+      now,
+      now
+    );
+
+    if (
+      requestedOrderStatus &&
+      allowedOrderStatuses.includes(requestedOrderStatus) &&
+      order.order_status !== requestedOrderStatus &&
+      order.order_status !== 'Cancelled' &&
+      order.order_status !== 'Refunded'
+    ) {
+      db.prepare('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?').run(
+        requestedOrderStatus,
+        now,
+        oid
+      );
+      if (requestedOrderStatus === 'Shipped') {
+        db.prepare('UPDATE shipping SET shipped_at = COALESCE(shipped_at, ?), updated_at = ? WHERE order_id = ?').run(
+          now,
+          now,
+          oid
+        );
+      } else if (requestedOrderStatus === 'Delivered') {
+        db.prepare('UPDATE shipping SET delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE order_id = ?').run(
+          now,
+          now,
+          oid
+        );
+      }
+    }
+  })();
+
+  checkpointDatabase();
+  logAudit(req, 'UPDATE_DELIVERY_LOCATION', 'shipping', String(oid), {
+    orderNumber: order.order_number,
+    riderName: nextRiderName,
+    riderStatus: nextRiderStatus,
+    riderLat: nextRiderLat,
+    riderLng: nextRiderLng,
+    customerLat: nextCustomerLat,
+    customerLng: nextCustomerLng,
+  });
+
+  if (requestedOrderStatus && order.order_status !== requestedOrderStatus) {
+    void sendPushNotification({
+      audience: 'customer',
+      userId: order.user_id,
+      orderNumber: order.order_number,
+      title: `Delivery Update (${order.order_number})`,
+      body: nextRiderName
+        ? `${nextRiderName} (${nextRiderStatus}) · Track your rider live.`
+        : `Order ${order.order_number} is now ${requestedOrderStatus}.`,
+      url: `/track/${order.order_number}`,
+      tag: `dtb-track-${order.order_number}`,
+    });
+  }
+
+  emitLiveSync(['orders'], { source: 'admin', orderId: oid });
+  res.json({
+    ok: true,
+    orderId: oid,
+    riderLat: nextRiderLat,
+    riderLng: nextRiderLng,
+    customerLat: nextCustomerLat,
+    customerLng: nextCustomerLng,
+    riderName: nextRiderName,
+    riderPhone: nextRiderPhone,
+    riderStatus: nextRiderStatus,
+    riderUpdatedAt: now,
+  });
 });
 
 // E. Payment Receiving & Management (Connected to PayMongo verification & refunds)

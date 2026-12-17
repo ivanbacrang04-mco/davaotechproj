@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
@@ -31,7 +31,13 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
-import { useFirebase } from '../../context/FirebaseContext.tsx';
+import {
+  useFirebase,
+  type CloudCatalogProduct,
+  type CloudOrderRecord,
+  type CloudPaymentRecord,
+  type CloudSupportInquiry,
+} from '../../context/FirebaseContext.tsx';
 import { firebaseProjectInfo } from '../../lib/firebase.ts';
 import {
   apiFetch,
@@ -58,18 +64,24 @@ import type { Product } from '../../shared/types.ts';
 
 export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boolean; canRefund: boolean }) {
   const { notify, settings, refreshSettings } = useApp();
-  const { isBootstrapAdmin, syncStoreContactToCloud } = useFirebase();
-  const [data, setData] = useState<{
+  const {
+    isBootstrapAdmin,
+    syncStoreContactToCloud,
+    cloudPayments,
+    updateCloudPaymentStatus,
+  } = useFirebase();
+  const [sqlData, setSqlData] = useState<{
     transactions: Record<string, unknown>[];
     refunds: Record<string, unknown>[];
     methodBreakdown: { payment_method: string; tx_count: number; paid_centavos: number }[];
     paymongoConfigured: boolean;
   } | null>(null);
+  const [sqlLoaded, setSqlLoaded] = useState(false);
   const [selectedTx, setSelectedTx] = useState<Record<string, unknown> | null>(null);
   const [refundTarget, setRefundTarget] = useState<Record<string, unknown> | null>(null);
   const [refundReason, setRefundReason] = useState('');
   const [refundAmountPeso, setRefundAmountPeso] = useState('');
-  const [verifyingId, setVerifyingId] = useState<number | null>(null);
+  const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
 
   // Online Payment & QR Code Editor Modal State
   const [editModalOpen, setEditModalOpen] = useState(false);
@@ -94,7 +106,14 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
   const [cashPaymentEnabled, setCashPaymentEnabled] = useState(true);
 
   const load = () => {
-    apiFetch<typeof data>('/api/admin/payments').then(setData).catch(() => {});
+    apiFetch<typeof sqlData>('/api/admin/payments')
+      .then((res) => {
+        setSqlData(res);
+        setSqlLoaded(true);
+      })
+      .catch(() => {
+        setSqlLoaded(true);
+      });
   };
 
   useEffect(() => {
@@ -105,6 +124,76 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     load();
     void refreshSettings();
   });
+
+  const data = useMemo(() => {
+    if (!sqlLoaded && cloudPayments.length === 0) return null;
+    const byKey = new Map<string, Record<string, unknown>>();
+    for (const tx of sqlData?.transactions || []) {
+      const k = String(tx.transaction_ref || `${String(tx.order_number || '')}::${String(tx.payment_method || '')}`);
+      byKey.set(k, tx);
+    }
+    for (const cp of cloudPayments as CloudPaymentRecord[]) {
+      const k = cp.transactionRef || `${cp.orderNumber}::${cp.paymentMethod}`;
+      const existing = byKey.get(k);
+      if (existing) {
+        byKey.set(k, {
+          ...existing,
+          cloud_payment_id: cp.paymentId,
+        });
+      } else {
+        byKey.set(k, {
+          id: 0,
+          cloud_payment_id: cp.paymentId,
+          transaction_ref: cp.transactionRef,
+          order_number: cp.orderNumber,
+          customer_name: cp.customerName,
+          customer_email: cp.customerEmail,
+          payment_method: cp.paymentMethod,
+          provider: cp.provider,
+          checkout_session_id: cp.checkoutSessionId,
+          amount_centavos: cp.amountCentavos,
+          status: cp.status,
+          is_simulated: cp.isSimulated ? 1 : 0,
+          raw_metadata_json: cp.rawMetadataJson,
+          created_at: cp.createdAtIso,
+        });
+      }
+    }
+    const transactions = Array.from(byKey.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+
+    const breakdownMap = new Map<
+      string,
+      { payment_method: string; tx_count: number; paid_centavos: number }
+    >();
+    for (const t of transactions) {
+      const method = String(t.payment_method || 'Other');
+      const cur = breakdownMap.get(method) || {
+        payment_method: method,
+        tx_count: 0,
+        paid_centavos: 0,
+      };
+      cur.tx_count += 1;
+      if (t.status === 'Paid') {
+        cur.paid_centavos += Number(t.amount_centavos || 0);
+      }
+      breakdownMap.set(method, cur);
+    }
+
+    const useSqlBreakdown =
+      Boolean(sqlData?.methodBreakdown?.length) &&
+      transactions.length <= (sqlData?.transactions?.length || 0);
+
+    return {
+      transactions,
+      refunds: sqlData?.refunds || [],
+      methodBreakdown: useSqlBreakdown
+        ? sqlData!.methodBreakdown
+        : Array.from(breakdownMap.values()),
+      paymongoConfigured: Boolean(sqlData?.paymongoConfigured),
+    };
+  }, [sqlLoaded, sqlData, cloudPayments]);
 
   const openPaymentEditor = (initialTab: 'gcash' | 'bpi' | 'cash' = 'gcash') => {
     setGcashEnabled(settings.gcash_enabled !== '0');
@@ -229,42 +318,89 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     (t) => t.status === 'Refunded' || t.status === 'Partially Refunded'
   ).length;
 
-  const handleVerify = async (pid: number) => {
-    setVerifyingId(pid);
+  const handleVerify = async (tx: Record<string, unknown>) => {
+    const pid = Number(tx.id || 0);
+    const key = String(tx.cloud_payment_id || tx.transaction_ref || pid);
+    setVerifyingKey(key);
+    let sqlMsg = '';
+    let sqlOk = false;
     try {
-      const res = await apiFetch<{ message: string }>(`/api/admin/payments/${pid}/verify`, {
-        method: 'POST',
-      });
-      notify(res.message, 'success');
+      if (Number.isFinite(pid) && pid > 0) {
+        const res = await apiFetch<{ message: string }>(`/api/admin/payments/${pid}/verify`, {
+          method: 'POST',
+        });
+        sqlMsg = res.message;
+        sqlOk = true;
+      }
+    } catch {
+      sqlOk = false;
+    }
+
+    const cloudOk = await updateCloudPaymentStatus({
+      paymentId: tx.cloud_payment_id ? String(tx.cloud_payment_id) : undefined,
+      orderNumber: String(tx.order_number || ''),
+      status: 'Paid',
+      alsoUpdateOrderStatus: 'Processing',
+    }).catch(() => false);
+
+    setVerifyingKey(null);
+    if (sqlOk || cloudOk) {
+      notify(sqlMsg || `Payment ${String(tx.transaction_ref || '')} confirmed Paid.`, 'success');
       load();
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Verification failed.', 'error');
-    } finally {
-      setVerifyingId(null);
+    } else {
+      notify('Verification failed.', 'error');
     }
   };
 
   const handleRefundSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!refundTarget) return;
+    const pid = Number(refundTarget.id || 0);
+    const totalCentavos = Number(refundTarget.amount_centavos || 0);
+    const refundCentavos = refundAmountPeso
+      ? Math.round(Number(refundAmountPeso) * 100)
+      : totalCentavos;
+    const isPartial = refundCentavos > 0 && refundCentavos < totalCentavos;
+
+    let sqlMsg = '';
+    let sqlOk = false;
     try {
-      const res = await apiFetch<{ message: string; refundRef: string }>(
-        `/api/admin/payments/${String(refundTarget.id)}/refund`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            reason: refundReason,
-            amountPeso: refundAmountPeso ? Number(refundAmountPeso) : undefined,
-          }),
-        }
+      if (Number.isFinite(pid) && pid > 0) {
+        const res = await apiFetch<{ message: string; refundRef: string }>(
+          `/api/admin/payments/${pid}/refund`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              reason: refundReason,
+              amountPeso: refundAmountPeso ? Number(refundAmountPeso) : undefined,
+            }),
+          }
+        );
+        sqlMsg = `${res.message} (${res.refundRef})`;
+        sqlOk = true;
+      }
+    } catch {
+      sqlOk = false;
+    }
+
+    const cloudOk = await updateCloudPaymentStatus({
+      paymentId: refundTarget.cloud_payment_id ? String(refundTarget.cloud_payment_id) : undefined,
+      orderNumber: String(refundTarget.order_number || ''),
+      status: isPartial ? 'Partially Refunded' : 'Refunded',
+      alsoUpdateOrderStatus: isPartial ? undefined : 'Refunded',
+    }).catch(() => false);
+
+    if (sqlOk || cloudOk) {
+      notify(
+        sqlMsg || `Refund recorded for ${String(refundTarget.order_number || '')}.`,
+        'success'
       );
-      notify(`${res.message} (${res.refundRef})`, 'success');
       setRefundTarget(null);
       setRefundReason('');
       setRefundAmountPeso('');
       load();
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Refund failed.', 'error');
+    } else {
+      notify('Refund failed.', 'error');
     }
   };
 
@@ -301,7 +437,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('gcash')}
             className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
           >
-            <QrCode className="w-3 h-3" />
+            <QrCode className="w-2.5 h-2.5" />
             Edit GCash Payment (QR)
           </button>
           <button
@@ -309,21 +445,21 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('bpi')}
             className="px-3.5 py-2 rounded-lg border border-[#0088FF]/50 text-[#0088FF] hover:bg-[#0088FF]/10 text-xs font-semibold inline-flex items-center gap-1.5"
           >
-            <Edit3 className="w-3 h-3" />
+            <Edit3 className="w-2.5 h-2.5" />
             Edit Online Payments & QR
           </button>
           <button
             onClick={() => exportReportToExcel('Store_Transactions', exportRows, 'csv')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-2.5 h-2.5" />
             Export CSV
           </button>
           <button
             onClick={() => exportReportToPDF('Store Transactions Ledger', exportRows)}
             className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-2.5 h-2.5" />
             Export PDF
           </button>
         </div>
@@ -335,7 +471,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2">
-                <Smartphone className="w-3.5 h-3.5 text-[#0088FF]" />
+                <Smartphone className="w-3 h-3 text-[#0088FF]" />
                 <span className="text-sm font-semibold text-white">GCash (Admin Direct)</span>
               </div>
               <p className={`text-[11px] font-medium ${settings.gcash_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -352,7 +488,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 {settings.gcash_account_number || 'No GCash number set'}
               </p>
             </div>
-            <div className="w-16 h-16 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
+            <div className="w-12 h-12 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
               {settings.gcash_qr_url ? (
                 <ProductImage
                   src={settings.gcash_qr_url}
@@ -360,7 +496,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                   className="w-full h-full object-contain"
                 />
               ) : (
-                <QrCode className="w-5 h-5 text-slate-400" />
+                <QrCode className="w-4 h-4 text-slate-400" />
               )}
             </div>
           </div>
@@ -369,7 +505,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('gcash')}
             className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10 inline-flex items-center justify-center gap-1.5"
           >
-            <Edit3 className="w-3 h-3" />
+            <Edit3 className="w-2.5 h-2.5" />
             Edit GCash QR & Account
           </button>
         </div>
@@ -378,7 +514,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2">
-                <Landmark className="w-3.5 h-3.5 text-rose-400" />
+                <Landmark className="w-3 h-3 text-rose-400" />
                 <span className="text-sm font-semibold text-white">BPI Online / QR</span>
               </div>
               <p className={`text-[11px] font-medium ${settings.bpi_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -391,7 +527,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 {settings.bpi_account_number || 'No BPI account # set'}
               </p>
             </div>
-            <div className="w-16 h-16 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
+            <div className="w-12 h-12 rounded-lg bg-white p-1 shrink-0 flex items-center justify-center overflow-hidden border border-white/15">
               {settings.bpi_qr_url ? (
                 <ProductImage
                   src={settings.bpi_qr_url}
@@ -399,7 +535,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                   className="w-full h-full object-contain"
                 />
               ) : (
-                <QrCode className="w-5 h-5 text-slate-400" />
+                <QrCode className="w-4 h-4 text-slate-400" />
               )}
             </div>
           </div>
@@ -408,7 +544,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('bpi')}
             className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10 inline-flex items-center justify-center gap-1.5"
           >
-            <Edit3 className="w-3 h-3" />
+            <Edit3 className="w-2.5 h-2.5" />
             Edit BPI QR & Account
           </button>
         </div>
@@ -416,7 +552,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Truck className="w-3.5 h-3.5 text-emerald-400" />
+              <Truck className="w-3 h-3 text-emerald-400" />
               <span className="text-sm font-semibold text-white">Cash on Delivery</span>
             </div>
             <p className={`text-[11px] font-medium ${settings.cod_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -431,7 +567,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('cash')}
             className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-1.5"
           >
-            <Edit3 className="w-3 h-3" />
+            <Edit3 className="w-2.5 h-2.5" />
             Configure COD
           </button>
         </div>
@@ -439,7 +575,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Banknote className="w-3.5 h-3.5 text-amber-400" />
+              <Banknote className="w-3 h-3 text-amber-400" />
               <span className="text-sm font-semibold text-white">Cash Payment</span>
             </div>
             <p className={`text-[11px] font-medium ${settings.cash_payment_enabled !== '0' ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -454,7 +590,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             onClick={() => openPaymentEditor('cash')}
             className="w-full py-1.5 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-1.5"
           >
-            <Edit3 className="w-3 h-3" />
+            <Edit3 className="w-2.5 h-2.5" />
             Configure Cash Payment
           </button>
         </div>
@@ -517,8 +653,8 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         </div>
       </div>
 
-      {/* Mobile Stacked Transactions Cards */}
-      <div className="md:hidden space-y-2.5">
+      {/* Mobile, Tablet & Compact Laptop Stacked Transactions Cards */}
+      <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {data.transactions.map((t) => {
           let meta: { paymentReference?: string } = {};
           try {
@@ -569,11 +705,11 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 {canVerify && t.status === 'Pending' && (
                   <button
                     type="button"
-                    onClick={() => handleVerify(Number(t.id))}
-                    disabled={verifyingId === Number(t.id)}
+                    onClick={() => handleVerify(t)}
+                    disabled={verifyingKey === String(t.cloud_payment_id || t.transaction_ref || t.id)}
                     className="px-3 py-1.5 rounded border border-emerald-500/45 text-emerald-400 hover:bg-emerald-500/10 inline-flex items-center gap-1 font-medium"
                   >
-                    <RefreshCw className="w-3 h-3" />
+                    <RefreshCw className="w-2.5 h-2.5" />
                     {t.checkout_session_id ? 'Verify' : 'Confirm Paid'}
                   </button>
                 )}
@@ -586,7 +722,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                     }}
                     className="px-3 py-1.5 rounded border border-amber-500/45 text-amber-400 hover:bg-amber-500/10 inline-flex items-center gap-1 font-medium"
                   >
-                    <RotateCcw className="w-3 h-3" />
+                    <RotateCcw className="w-2.5 h-2.5" />
                     Refund
                   </button>
                 )}
@@ -597,7 +733,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
       </div>
 
       {/* Transactions Table */}
-      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -653,11 +789,11 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                     </button>
                     {canVerify && t.status === 'Pending' && (
                       <button
-                        onClick={() => handleVerify(Number(t.id))}
-                        disabled={verifyingId === Number(t.id)}
+                        onClick={() => handleVerify(t)}
+                        disabled={verifyingKey === String(t.cloud_payment_id || t.transaction_ref || t.id)}
                         className="text-emerald-400 hover:underline inline-flex items-center gap-1 font-medium"
                       >
-                        <RefreshCw className="w-3 h-3" />
+                        <RefreshCw className="w-2.5 h-2.5" />
                         {t.checkout_session_id ? 'Verify' : 'Confirm Paid'}
                       </button>
                     )}
@@ -669,7 +805,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                         }}
                         className="text-amber-400 hover:underline inline-flex items-center gap-1"
                       >
-                        <RotateCcw className="w-3 h-3" />
+                        <RotateCcw className="w-2.5 h-2.5" />
                         Refund
                       </button>
                     )}
@@ -700,9 +836,11 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
               <button
                 type="button"
                 onClick={() => setEditModalOpen(false)}
-                className="p-2 text-slate-400 hover:text-white"
+                aria-label="Close payment settings modal"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3 h-3" />
+                <span>Close</span>
               </button>
             </div>
 
@@ -798,7 +936,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                       </p>
                     </div>
                     <label className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
-                      <Upload className="w-3 h-3" />
+                      <Upload className="w-2.5 h-2.5" />
                       {uploadingQrFor === 'gcash' ? 'Uploading QR...' : 'Insert GCash QR Image'}
                       <input
                         type="file"
@@ -819,7 +957,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                         />
                       ) : (
                         <div className="text-center text-slate-500">
-                          <QrCode className="w-5 h-5 mx-auto mb-1" />
+                          <QrCode className="w-4 h-4 mx-auto mb-1" />
                           <span className="text-[10px] block">No QR Code</span>
                         </div>
                       )}
@@ -905,7 +1043,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                       </p>
                     </div>
                     <label className="px-3.5 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
-                      <Upload className="w-3 h-3" />
+                      <Upload className="w-2.5 h-2.5" />
                       {uploadingQrFor === 'bpi' ? 'Uploading QR...' : 'Insert BPI QR Image'}
                       <input
                         type="file"
@@ -926,7 +1064,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                         />
                       ) : (
                         <div className="text-center text-slate-500">
-                          <QrCode className="w-5 h-5 mx-auto mb-1" />
+                          <QrCode className="w-4 h-4 mx-auto mb-1" />
                           <span className="text-[10px] block">No QR Code</span>
                         </div>
                       )}
@@ -1026,11 +1164,22 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
 
       {/* Transaction Details Modal */}
       {selectedTx && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-          <div className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4">
-            <h3 className="font-display text-lg font-bold text-white">
-              Transaction {String(selectedTx.transaction_ref)}
-            </h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
+          <div className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-6 space-y-4 max-h-[92dvh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="font-display text-base sm:text-lg font-bold text-white break-all">
+                Transaction {String(selectedTx.transaction_ref)}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSelectedTx(null)}
+                aria-label="Close transaction details"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
+              >
+                <X className="w-3 h-3" />
+                <span>Close</span>
+              </button>
+            </div>
             {(() => {
               let meta: { paymentReference?: string } = {};
               try {
@@ -1039,20 +1188,20 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 meta = {};
               }
               return (
-                <div className="space-y-2 text-xs text-slate-300">
-                  <p>Order Number: <span className="font-mono text-white">{String(selectedTx.order_number)}</span></p>
+                <div className="space-y-2 text-xs text-slate-300 break-words">
+                  <p>Order Number: <span className="font-mono text-white break-all">{String(selectedTx.order_number)}</span></p>
                   <p>Method: <span className="text-white font-medium">{String(selectedTx.payment_method)}</span></p>
                   {meta.paymentReference && (
-                    <p>Customer Reference #: <span className="font-mono text-emerald-400">{meta.paymentReference}</span></p>
+                    <p>Customer Reference #: <span className="font-mono text-emerald-400 break-all">{meta.paymentReference}</span></p>
                   )}
-                  <p>Session ID: <span className="font-mono text-white">{String(selectedTx.checkout_session_id || 'Direct / Cash')}</span></p>
+                  <p>Session ID: <span className="font-mono text-white break-all">{String(selectedTx.checkout_session_id || 'Direct / Cash')}</span></p>
                   <p>Amount: <span className="font-mono text-white">{formatPHP(Number(selectedTx.amount_centavos))}</span></p>
                   <p>Status: <span className="text-white">{String(selectedTx.status)}</span></p>
                   <p>Mode: <span className="text-white">{String(selectedTx.provider || (Number(selectedTx.is_simulated) === 1 ? 'Simulated Sandbox' : 'PayMongo API'))}</span></p>
                 </div>
               );
             })()}
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button
                 onClick={() =>
                   exportReportToPDF(`Receipt_${String(selectedTx.transaction_ref)}`, [
@@ -1083,15 +1232,26 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
 
       {/* Refund Modal */}
       {refundTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
           <form
             onSubmit={handleRefundSubmit}
-            className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4"
+            className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-6 space-y-4 max-h-[92dvh] overflow-y-auto"
           >
-            <h3 className="font-display text-lg font-bold text-white">
-              Process Refund
-            </h3>
-            <p className="text-xs text-slate-400">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold text-white">
+                Process Refund
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRefundTarget(null)}
+                aria-label="Close refund modal"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
+              >
+                <X className="w-3 h-3" />
+                <span>Close</span>
+              </button>
+            </div>
+            <p className="text-xs text-slate-400 break-words">
               Order {String(refundTarget.order_number)} · Max {formatPHP(Number(refundTarget.amount_centavos))}
             </p>
             <div>
@@ -1116,7 +1276,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
               />
             </div>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRefundTarget(null)}
@@ -1140,7 +1300,8 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
 
 export function AdminCustomersModule() {
   const { notify } = useApp();
-  const [customers, setCustomers] = useState<Record<string, unknown>[]>([]);
+  const { cloudOrders, cloudPayments } = useFirebase();
+  const [sqlCustomers, setSqlCustomers] = useState<Record<string, unknown>[]>([]);
   const [q, setQ] = useState('');
   const [history, setHistory] = useState<{
     customer: Record<string, unknown>;
@@ -1149,7 +1310,7 @@ export function AdminCustomersModule() {
   } | null>(null);
 
   const load = () => {
-    apiFetch<Record<string, unknown>[]>('/api/admin/customers').then(setCustomers).catch(() => {});
+    apiFetch<Record<string, unknown>[]>('/api/admin/customers').then(setSqlCustomers).catch(() => {});
   };
 
   useEffect(() => {
@@ -1157,6 +1318,108 @@ export function AdminCustomersModule() {
   }, []);
 
   useLiveSync(['orders', 'payments'], load);
+
+  const customers = useMemo(() => {
+    const byEmail = new Map<string, Record<string, unknown>>();
+    for (const c of sqlCustomers) {
+      const email = String(c.email || '').trim().toLowerCase();
+      if (email) byEmail.set(email, c);
+    }
+    const cloudAgg = new Map<
+      string,
+      { full_name: string; email: string; phone: string; order_count: number; total_spent_centavos: number }
+    >();
+    for (const o of cloudOrders as CloudOrderRecord[]) {
+      const email = String(o.customerEmail || '').trim().toLowerCase();
+      if (!email) continue;
+      const prev = cloudAgg.get(email) || {
+        full_name: o.customerName || email,
+        email,
+        phone: o.customerPhone || '',
+        order_count: 0,
+        total_spent_centavos: 0,
+      };
+      prev.order_count += 1;
+      if (o.orderStatus !== 'Cancelled' && o.orderStatus !== 'Refunded') {
+        prev.total_spent_centavos += Number(o.totalCentavos || 0);
+      }
+      cloudAgg.set(email, prev);
+    }
+    for (const [email, agg] of cloudAgg.entries()) {
+      const existing = byEmail.get(email);
+      if (existing) {
+        byEmail.set(email, {
+          ...existing,
+          order_count: Math.max(Number(existing.order_count || 0), agg.order_count),
+          total_spent_centavos: Math.max(
+            Number(existing.total_spent_centavos || 0),
+            agg.total_spent_centavos
+          ),
+        });
+      } else {
+        byEmail.set(email, {
+          id: 0,
+          full_name: agg.full_name,
+          email: agg.email,
+          phone: agg.phone,
+          order_count: agg.order_count,
+          total_spent_centavos: agg.total_spent_centavos,
+          status: 'active',
+        });
+      }
+    }
+    return Array.from(byEmail.values());
+  }, [sqlCustomers, cloudOrders]);
+
+  const openCustomerHistory = async (c: Record<string, unknown>) => {
+    const email = String(c.email || '').trim().toLowerCase();
+    const cid = Number(c.id || 0);
+    let sqlRes: typeof history = null;
+    if (Number.isFinite(cid) && cid > 0) {
+      sqlRes = await apiFetch<typeof history>(`/api/admin/customers/${cid}/history`).catch(() => null);
+    }
+    const matchingCloudOrders = (cloudOrders as CloudOrderRecord[])
+      .filter((o) => String(o.customerEmail || '').trim().toLowerCase() === email)
+      .map((o) => ({
+        id: o.orderNumber,
+        order_number: o.orderNumber,
+        order_status: o.orderStatus,
+        total_centavos: o.totalCentavos,
+        created_at: o.createdAtIso,
+      }));
+    const orderByNum = new Map<string, Record<string, unknown>>();
+    for (const o of sqlRes?.orders || []) {
+      orderByNum.set(String(o.order_number || ''), o);
+    }
+    for (const co of matchingCloudOrders) {
+      const num = String(co.order_number || '');
+      if (!orderByNum.has(num)) orderByNum.set(num, co);
+    }
+
+    const matchingCloudPayments = (cloudPayments as CloudPaymentRecord[])
+      .filter((p) => String(p.customerEmail || '').trim().toLowerCase() === email)
+      .map((p) => ({
+        id: p.paymentId,
+        transaction_ref: p.transactionRef,
+        order_number: p.orderNumber,
+        amount_centavos: p.amountCentavos,
+        status: p.status,
+      }));
+    const payByRef = new Map<string, Record<string, unknown>>();
+    for (const p of sqlRes?.payments || []) {
+      payByRef.set(String(p.transaction_ref || p.id || ''), p);
+    }
+    for (const cp of matchingCloudPayments) {
+      const ref = String(cp.transaction_ref || cp.id || '');
+      if (!payByRef.has(ref)) payByRef.set(ref, cp);
+    }
+
+    setHistory({
+      customer: sqlRes?.customer || c,
+      orders: Array.from(orderByNum.values()),
+      payments: Array.from(payByRef.values()),
+    });
+  };
 
   const filtered = customers.filter(
     (c) =>
@@ -1177,11 +1440,11 @@ export function AdminCustomersModule() {
         />
       </div>
 
-      {/* Mobile Stacked Customer Cards */}
-      <div className="md:hidden space-y-2.5">
+      {/* Mobile, Tablet & Compact Laptop Stacked Customer Cards */}
+      <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.map((c) => (
           <div
-            key={String(c.id)}
+            key={String(c.email || c.id)}
             className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
           >
             <div className="flex items-start justify-between gap-2">
@@ -1203,37 +1466,35 @@ export function AdminCustomersModule() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    apiFetch<typeof history>(`/api/admin/customers/${String(c.id)}/history`).then(
-                      setHistory
-                    )
-                  }
+                  onClick={() => void openCustomerHistory(c)}
                   className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
                 >
                   History
                 </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const next = c.status === 'active' ? 'suspended' : 'active';
-                    await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
-                      method: 'PUT',
-                      body: JSON.stringify({ status: next }),
-                    });
-                    notify(`Customer account ${next}.`, 'info');
-                    load();
-                  }}
-                  className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 font-medium"
-                >
-                  {c.status === 'active' ? 'Suspend' : 'Activate'}
-                </button>
+                {Number(c.id || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = c.status === 'active' ? 'suspended' : 'active';
+                      await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
+                        method: 'PUT',
+                        body: JSON.stringify({ status: next }),
+                      });
+                      notify(`Customer account ${next}.`, 'info');
+                      load();
+                    }}
+                    className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 font-medium"
+                  >
+                    {c.status === 'active' ? 'Suspend' : 'Activate'}
+                  </button>
+                )}
               </div>
             </div>
           </div>
         ))}
       </div>
 
-      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -1247,7 +1508,7 @@ export function AdminCustomersModule() {
           </thead>
           <tbody className="divide-y divide-white/8">
             {filtered.map((c) => (
-              <tr key={String(c.id)}>
+              <tr key={String(c.email || c.id)}>
                 <td className="py-3 px-4 font-medium text-white">{String(c.full_name)}</td>
                 <td className="py-3 px-4 text-slate-300">{String(c.email)}</td>
                 <td className="py-3 px-4 font-mono tabular-nums text-slate-300">
@@ -1263,29 +1524,27 @@ export function AdminCustomersModule() {
                 </td>
                 <td className="py-3 px-4 text-right space-x-3">
                   <button
-                    onClick={() =>
-                      apiFetch<typeof history>(`/api/admin/customers/${String(c.id)}/history`).then(
-                        setHistory
-                      )
-                    }
+                    onClick={() => void openCustomerHistory(c)}
                     className="text-[#0088FF] hover:underline"
                   >
                     History
                   </button>
-                  <button
-                    onClick={async () => {
-                      const next = c.status === 'active' ? 'suspended' : 'active';
-                      await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
-                        method: 'PUT',
-                        body: JSON.stringify({ status: next }),
-                      });
-                      notify(`Customer account ${next}.`, 'info');
-                      load();
-                    }}
-                    className="text-slate-300 hover:text-white"
-                  >
-                    {c.status === 'active' ? 'Suspend' : 'Activate'}
-                  </button>
+                  {Number(c.id || 0) > 0 && (
+                    <button
+                      onClick={async () => {
+                        const next = c.status === 'active' ? 'suspended' : 'active';
+                        await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
+                          method: 'PUT',
+                          body: JSON.stringify({ status: next }),
+                        });
+                        notify(`Customer account ${next}.`, 'info');
+                        load();
+                      }}
+                      className="text-slate-300 hover:text-white"
+                    >
+                      {c.status === 'active' ? 'Suspend' : 'Activate'}
+                    </button>
+                  )}
                 </td>
               </tr>
             ))}
@@ -1294,17 +1553,23 @@ export function AdminCustomersModule() {
       </div>
 
       {history && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-          <div className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex justify-between items-center">
-              <h3 className="font-display text-lg font-bold text-white">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
+          <div className="w-full max-w-2xl bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-6 space-y-4 max-h-[92dvh] overflow-y-auto">
+            <div className="flex justify-between items-center gap-2">
+              <h3 className="font-display text-base sm:text-lg font-bold text-white break-words">
                 {String(history.customer.full_name)} — Purchase History
               </h3>
-              <button onClick={() => setHistory(null)} className="text-xs text-slate-400 hover:text-white">
-                Close
+              <button
+                type="button"
+                onClick={() => setHistory(null)}
+                aria-label="Close customer history"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
+              >
+                <X className="w-3 h-3" />
+                <span>Close</span>
               </button>
             </div>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-slate-400 break-words">
               {String(history.customer.email)} · {history.orders.length} Orders ·{' '}
               {history.payments.length} Payments
             </p>
@@ -1312,9 +1577,9 @@ export function AdminCustomersModule() {
               {history.orders.map((o) => (
                 <div
                   key={String(o.id)}
-                  className="p-3 rounded-lg bg-[#07090E] border border-white/10 flex justify-between text-xs"
+                  className="p-3 rounded-lg bg-[#07090E] border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <span className="font-mono text-white">{String(o.order_number)}</span>
+                  <span className="font-mono text-white break-all">{String(o.order_number)}</span>
                   <span className="text-slate-300">{String(o.order_status)}</span>
                   <span className="font-mono text-[#0088FF]">
                     {formatPHP(Number(o.total_centavos))}
@@ -1330,8 +1595,9 @@ export function AdminCustomersModule() {
 }
 
 export function AdminReportsModule() {
+  const { cloudOrders, cloudCatalog, cloudPayments } = useFirebase();
   const [reportType, setReportType] = useState('daily');
-  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
+  const [sqlRows, setSqlRows] = useState<Record<string, unknown>[]>([]);
 
   const reportTypes = [
     { id: 'daily', label: 'Daily Sales' },
@@ -1348,8 +1614,8 @@ export function AdminReportsModule() {
 
   const loadReport = () => {
     apiFetch<{ rows: Record<string, unknown>[] }>(`/api/admin/reports?type=${reportType}`)
-      .then((res) => setRows(res.rows))
-      .catch(() => setRows([]));
+      .then((res) => setSqlRows(res.rows))
+      .catch(() => setSqlRows([]));
   };
 
   useEffect(() => {
@@ -1357,6 +1623,142 @@ export function AdminReportsModule() {
   }, [reportType]);
 
   useLiveSync(['orders', 'payments', 'inventory', 'products'], loadReport);
+
+  const rows = useMemo<Record<string, unknown>[]>(() => {
+    if (sqlRows.length > 0) return sqlRows;
+
+    const orders = cloudOrders as CloudOrderRecord[];
+    const catalog = cloudCatalog as CloudCatalogProduct[];
+    const payments = cloudPayments as CloudPaymentRecord[];
+
+    const aggregateSales = (periodFn: (iso: string) => string) => {
+      const map = new Map<string, { period: string; orders: number; revenue_php: string }>();
+      const totals = new Map<string, { orders: number; centavos: number }>();
+      for (const o of orders) {
+        if (o.orderStatus === 'Cancelled' || o.orderStatus === 'Refunded') continue;
+        const p = periodFn(o.createdAtIso || new Date().toISOString());
+        const prev = totals.get(p) || { orders: 0, centavos: 0 };
+        prev.orders += 1;
+        prev.centavos += Number(o.totalCentavos || 0);
+        totals.set(p, prev);
+      }
+      for (const [p, v] of totals.entries()) {
+        map.set(p, { period: p, orders: v.orders, revenue_php: (v.centavos / 100).toFixed(2) });
+      }
+      return Array.from(map.values()).sort((a, b) => b.period.localeCompare(a.period));
+    };
+
+    switch (reportType) {
+      case 'daily':
+        return aggregateSales((iso) => iso.slice(0, 10));
+      case 'weekly':
+        return aggregateSales((iso) => {
+          const d = new Date(iso);
+          if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+          const jan1 = new Date(d.getFullYear(), 0, 1);
+          const wk = Math.ceil((((d.getTime() - jan1.getTime()) / 86400000) + jan1.getDay() + 1) / 7);
+          return `${d.getFullYear()}-W${String(wk).padStart(2, '0')}`;
+        });
+      case 'monthly':
+        return aggregateSales((iso) => iso.slice(0, 7));
+      case 'annual':
+        return aggregateSales((iso) => iso.slice(0, 4));
+      case 'product_sales': {
+        const prodMap = new Map<string, { sku: string; product: string; units: number; centavos: number }>();
+        for (const o of orders) {
+          if (o.orderStatus === 'Cancelled') continue;
+          let items: Array<Record<string, unknown>> = [];
+          try {
+            const parsed = JSON.parse(o.itemsJson || '[]');
+            if (Array.isArray(parsed)) items = parsed;
+          } catch {
+            items = [];
+          }
+          for (const it of items) {
+            const sku = String(it.sku || it.product_name || '');
+            if (!sku) continue;
+            const prev = prodMap.get(sku) || {
+              sku,
+              product: String(it.product_name || sku),
+              units: 0,
+              centavos: 0,
+            };
+            prev.units += Number(it.quantity || 1);
+            prev.centavos += Number(it.line_total_centavos || 0);
+            prodMap.set(sku, prev);
+          }
+        }
+        return Array.from(prodMap.values()).map((v) => ({
+          sku: v.sku,
+          product: v.product,
+          units_sold: v.units,
+          revenue_php: (v.centavos / 100).toFixed(2),
+        }));
+      }
+      case 'inventory':
+        return catalog.map((c) => ({
+          sku: c.sku,
+          product: c.name,
+          category: c.categoryName,
+          stock_qty: c.stockQty,
+          price_php: ((c.salePriceCentavos || c.priceCentavos) / 100).toFixed(2),
+          status: c.status,
+        }));
+      case 'customer_purchases': {
+        const custMap = new Map<string, { name: string; email: string; orders: number; centavos: number }>();
+        for (const o of orders) {
+          const email = String(o.customerEmail || '').toLowerCase();
+          if (!email) continue;
+          const prev = custMap.get(email) || {
+            name: o.customerName,
+            email,
+            orders: 0,
+            centavos: 0,
+          };
+          prev.orders += 1;
+          prev.centavos += Number(o.totalCentavos || 0);
+          custMap.set(email, prev);
+        }
+        return Array.from(custMap.values()).map((c) => ({
+          customer: c.name,
+          email: c.email,
+          orders: c.orders,
+          total_spent_php: (c.centavos / 100).toFixed(2),
+        }));
+      }
+      case 'payments':
+        return payments.map((p) => ({
+          transaction_ref: p.transactionRef,
+          order_number: p.orderNumber,
+          customer: p.customerName,
+          method: p.paymentMethod,
+          amount_php: (p.amountCentavos / 100).toFixed(2),
+          status: p.status,
+          date: p.createdAtIso,
+        }));
+      case 'refunds':
+        return payments
+          .filter((p) => p.status === 'Refunded' || p.status === 'Partially Refunded')
+          .map((p) => ({
+            transaction_ref: p.transactionRef,
+            order_number: p.orderNumber,
+            customer: p.customerName,
+            amount_php: (p.amountCentavos / 100).toFixed(2),
+            status: p.status,
+            date: p.createdAtIso,
+          }));
+      case 'orders':
+      default:
+        return orders.map((o) => ({
+          order_number: o.orderNumber,
+          customer: o.customerName,
+          status: o.orderStatus,
+          payment_status: o.paymentStatus,
+          total_php: (o.totalCentavos / 100).toFixed(2),
+          created_at: o.createdAtIso,
+        }));
+    }
+  }, [sqlRows, reportType, cloudOrders, cloudCatalog, cloudPayments]);
 
   const activeLabel = reportTypes.find((r) => r.id === reportType)?.label || reportType;
   const cols = rows.length > 0 ? Object.keys(rows[0]) : [];
@@ -1370,21 +1772,21 @@ export function AdminReportsModule() {
             onClick={() => exportReportToExcel(activeLabel, rows, 'csv')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-2.5 h-2.5" />
             Export CSV
           </button>
           <button
             onClick={() => exportReportToExcel(activeLabel, rows, 'xlsx')}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-2.5 h-2.5" />
             Export Excel (.xlsx)
           </button>
           <button
             onClick={() => exportReportToPDF(`${activeLabel} Report`, rows)}
             className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
           >
-            <Download className="w-3 h-3" />
+            <Download className="w-2.5 h-2.5" />
             Export PDF
           </button>
         </div>
@@ -1406,36 +1808,50 @@ export function AdminReportsModule() {
         ))}
       </div>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
-        {rows.length === 0 ? (
-          <p className="p-8 text-center text-sm text-slate-400">
-            No records available for {activeLabel}.
-          </p>
-        ) : (
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-white/10 text-slate-400">
-              <tr>
+      {rows.length === 0 ? (
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-8 text-center text-sm text-slate-400">
+          No records available for {activeLabel}.
+        </div>
+      ) : (
+        <>
+          <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
+            {rows.slice(0, 50).map((row, idx) => (
+              <div key={idx} className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-1.5 text-xs">
                 {cols.map((c) => (
-                  <th key={c} className="py-3 px-4">
-                    {c.replace(/_/g, ' ')}
-                  </th>
+                  <div key={c} className="flex items-start justify-between gap-3">
+                    <span className="text-[11px] text-slate-400 capitalize shrink-0">{c.replace(/_/g, ' ')}</span>
+                    <span className="font-mono text-slate-200 text-right break-all">{String(row[c] ?? '')}</span>
+                  </div>
                 ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/8">
-              {rows.map((row, idx) => (
-                <tr key={idx}>
+              </div>
+            ))}
+          </div>
+          <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-white/10 text-slate-400">
+                <tr>
                   {cols.map((c) => (
-                    <td key={c} className="py-3 px-4 font-mono tabular-nums text-slate-200">
-                      {String(row[c] ?? '')}
-                    </td>
+                    <th key={c} className="py-3 px-3">
+                      {c.replace(/_/g, ' ')}
+                    </th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+              </thead>
+              <tbody className="divide-y divide-white/8">
+                {rows.map((row, idx) => (
+                  <tr key={idx}>
+                    {cols.map((c) => (
+                      <td key={c} className="py-3 px-3 font-mono tabular-nums text-slate-200 break-words">
+                        {String(row[c] ?? '')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -1747,7 +2163,7 @@ export function AdminStaffModule() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
           <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#0088FF]" />
+            <ShieldCheck className="w-3 h-3 text-[#0088FF]" />
             Active Sole Administrator
           </h3>
           {primaryAdmin ? (
@@ -1849,7 +2265,7 @@ export function AdminStaffModule() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-                <UserPlus className="w-3.5 h-3.5 text-emerald-400" />
+                <UserPlus className="w-3 h-3 text-emerald-400" />
                 Create Staff Account (Inventory, Sales & Payments)
               </h3>
             </div>
@@ -1885,7 +2301,7 @@ export function AdminStaffModule() {
                     onClick={handleVerifyStaffGoogle}
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-[#70BEFF] hover:text-white disabled:opacity-50"
                   >
-                    <MailCheck className="w-3 h-3" />
+                    <MailCheck className="w-2.5 h-2.5" />
                     {verifyingStaffGoogle
                       ? 'Connecting Google...'
                       : staffGoogleProof
@@ -1924,15 +2340,16 @@ export function AdminStaffModule() {
                     value={staffPassword}
                     onChange={(e) => setStaffPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-white"
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3 pr-16 py-2 text-white"
                   />
                   <button
                     type="button"
                     onClick={() => setShowStaffPassword((v) => !v)}
                     aria-label={showStaffPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                   >
-                    {showStaffPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showStaffPassword ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{showStaffPassword ? 'Hide' : 'Show'}</span>
                   </button>
                 </div>
               </div>
@@ -1946,15 +2363,16 @@ export function AdminStaffModule() {
                     value={staffConfirmPassword}
                     onChange={(e) => setStaffConfirmPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-white"
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3 pr-16 py-2 text-white"
                   />
                   <button
                     type="button"
                     onClick={() => setShowStaffConfirmPassword((v) => !v)}
                     aria-label={showStaffConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                   >
-                    {showStaffConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showStaffConfirmPassword ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{showStaffConfirmPassword ? 'Hide' : 'Show'}</span>
                   </button>
                 </div>
               </div>
@@ -1983,7 +2401,7 @@ export function AdminStaffModule() {
           <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-                <Users className="w-3.5 h-3.5 text-[#0088FF]" />
+                <Users className="w-3 h-3 text-[#0088FF]" />
                 Registered Staff Accounts ({staffMembers.length})
               </h3>
               {staffMembers.length > 0 && (
@@ -2014,7 +2432,7 @@ export function AdminStaffModule() {
                       onClick={() => setConfirmBulkDeleteStaff(true)}
                       className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-2.5 h-2.5" />
                       {allStaffSelected
                         ? `Delete All (${selectedStaffIds.length})`
                         : `Delete Selected (${selectedStaffIds.length})`}
@@ -2136,7 +2554,7 @@ export function AdminStaffModule() {
                             aria-label="Delete staff account"
                             className="px-2.5 py-1.5 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-xs inline-flex items-center gap-1"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 className="w-2.5 h-2.5" />
                             Delete
                           </button>
                         )}
@@ -2156,7 +2574,7 @@ export function AdminStaffModule() {
                   key={`${p.role}-${p.permission}`}
                   className="flex items-start gap-2 bg-[#07090E] border border-white/10 rounded-lg p-3"
                 >
-                  <CheckCircle2 className="w-3 h-3 text-[#0088FF] shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-2.5 h-2.5 text-[#0088FF] shrink-0 mt-0.5" />
                   <div>
                     <p className="font-mono text-white text-[11px]">
                       {p.role} · {p.permission}
@@ -2198,6 +2616,8 @@ export function AdminSettingsModule() {
     deleteAdminAccountFromCloud,
     cloudStoreContact,
     syncStoreContactToCloud,
+    cloudOperatorInquiries,
+    updateCloudInquiryStatus,
   } = useFirebase();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [paymongoMode, setPaymongoMode] = useState<'test' | 'live'>('test');
@@ -2208,7 +2628,7 @@ export function AdminSettingsModule() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState('');
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
-  const [inquiries, setInquiries] = useState<Record<string, unknown>[]>([]);
+  const [sqlInquiries, setSqlInquiries] = useState<Record<string, unknown>[]>([]);
   const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
   const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
   const [confirmDeleteStaffId, setConfirmDeleteStaffId] = useState<number | null>(null);
@@ -2283,7 +2703,7 @@ export function AdminSettingsModule() {
           String(Number(mergedAdminSettings.free_shipping_threshold_centavos ?? cloudStoreContact?.freeShippingThresholdCentavos ?? '0') / 100)
         );
         setAuditLogs(res.auditLogs);
-        setInquiries(res.inquiries);
+        setSqlInquiries(res.inquiries);
         if (Array.isArray(res.staffMembers)) {
           setStaffMembers(res.staffMembers);
           const validIds = new Set(res.staffMembers.map((m) => Number(m.id)));
@@ -2296,6 +2716,40 @@ export function AdminSettingsModule() {
       })
       .catch(() => {});
   };
+
+  const inquiries = useMemo(() => {
+    const byKey = new Map<string, Record<string, unknown>>();
+    for (const i of sqlInquiries) {
+      const k = `${String(i.email || '').toLowerCase()}::${String(i.subject || '')}::${String(i.message || '').slice(0, 40)}`;
+      byKey.set(k, i);
+    }
+    for (const ci of cloudOperatorInquiries as CloudSupportInquiry[]) {
+      const k = `${ci.authorEmail.toLowerCase()}::${ci.subject}::${ci.message.slice(0, 40)}`;
+      const existing = byKey.get(k);
+      if (existing) {
+        byKey.set(k, {
+          ...existing,
+          cloud_id: ci.id,
+          status: ci.status || existing.status,
+        });
+      } else {
+        byKey.set(k, {
+          id: 0,
+          cloud_id: ci.id,
+          name: ci.authorName,
+          email: ci.authorEmail,
+          inquiry_type: ci.inquiryType,
+          subject: ci.subject,
+          message: ci.message,
+          status: ci.status,
+          created_at: '',
+        });
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+  }, [sqlInquiries, cloudOperatorInquiries]);
 
   useEffect(() => {
     load();
@@ -2873,7 +3327,7 @@ export function AdminSettingsModule() {
                     }}
                     className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
-                    <RefreshCw className="w-3 h-3" />
+                    <RefreshCw className="w-2.5 h-2.5" />
                     {syncingCloud ? 'Syncing...' : 'Sync Catalog to Firestore'}
                   </button>
                 )}
@@ -2910,7 +3364,7 @@ export function AdminSettingsModule() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-white inline-flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+              <AlertTriangle className="w-3 h-3 text-red-400" />
               Account & Staff Account Deletion
             </h3>
             <p className="text-xs text-slate-400 mt-1">
@@ -2923,7 +3377,7 @@ export function AdminSettingsModule() {
         <div className="bg-[#07090E] border border-white/10 rounded-xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Users className="w-3.5 h-3.5 text-slate-300" />
+              <Users className="w-3 h-3 text-slate-300" />
               <span className="text-xs font-semibold text-white">
                 Staff Accounts ({staffMembers.length})
               </span>
@@ -2954,7 +3408,7 @@ export function AdminSettingsModule() {
                     onClick={() => setConfirmBulkDeleteStaff(true)}
                     className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
                   >
-                    <Trash2 className="w-3 h-3" />
+                    <Trash2 className="w-2.5 h-2.5" />
                     {allStaffSelected
                       ? `Delete All (${selectedStaffIds.length})`
                       : `Delete Selected (${selectedStaffIds.length})`}
@@ -3049,7 +3503,7 @@ export function AdminSettingsModule() {
                           onClick={() => setConfirmDeleteStaffId(sid)}
                           className="px-2.5 py-1 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-[11px] inline-flex items-center gap-1"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-2.5 h-2.5" />
                           Delete
                         </button>
                       )}
@@ -3066,7 +3520,7 @@ export function AdminSettingsModule() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-0.5">
               <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
-                <KeyRound className="w-3.5 h-3.5 text-[#0088FF]" />
+                <KeyRound className="w-3 h-3 text-[#0088FF]" />
                 Store Admin Password & Security
               </div>
               <p className="text-[11px] text-slate-400">
@@ -3079,7 +3533,7 @@ export function AdminSettingsModule() {
                 onClick={() => setShowAdminPasswordBox(true)}
                 className="px-3 py-1.5 rounded-lg border border-[#0088FF]/40 bg-[#0088FF]/10 text-xs font-semibold text-[#0088FF] hover:bg-[#0088FF]/20 inline-flex items-center gap-1.5 self-start sm:self-center shrink-0"
               >
-                <KeyRound className="w-3 h-3" />
+                <KeyRound className="w-2.5 h-2.5" />
                 Set / Change Admin Password
               </button>
             )}
@@ -3097,15 +3551,16 @@ export function AdminSettingsModule() {
                     value={newAdminPassword}
                     onChange={(e) => setNewAdminPassword(e.target.value)}
                     placeholder="Enter new strong password"
-                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-xs text-white focus:outline-none focus:border-[#0088FF]"
+                    className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-16 py-2 text-xs text-white focus:outline-none focus:border-[#0088FF]"
                   />
                   <button
                     type="button"
                     onClick={() => setShowNewAdminPw((v) => !v)}
                     aria-label={showNewAdminPw ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                   >
-                    {showNewAdminPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showNewAdminPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{showNewAdminPw ? 'Hide' : 'Show'}</span>
                   </button>
                 </div>
               </div>
@@ -3154,7 +3609,7 @@ export function AdminSettingsModule() {
                 onClick={() => setShowAdminDeleteBox(true)}
                 className="px-3.5 py-2 rounded-lg border border-red-500/45 bg-red-500/10 text-xs font-semibold text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5 self-start sm:self-center shrink-0"
               >
-                <Trash2 className="w-3 h-3" />
+                <Trash2 className="w-2.5 h-2.5" />
                 Delete My Admin Account
               </button>
             )}
@@ -3177,19 +3632,20 @@ export function AdminSettingsModule() {
                       value={adminDeletePassword}
                       onChange={(e) => setAdminDeletePassword(e.target.value)}
                       placeholder="Enter your password"
-                      className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-9 py-2 text-xs text-white"
+                      className="w-full bg-[#0F131C] border border-white/15 rounded-lg pl-3 pr-16 py-2 text-xs text-white"
                     />
                     <button
                       type="button"
                       onClick={() => setShowAdminDeletePw((v) => !v)}
                       aria-label={showAdminDeletePw ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                     >
                       {showAdminDeletePw ? (
-                        <EyeOff className="w-3.5 h-3.5" />
+                        <EyeOff className="w-3 h-3" />
                       ) : (
-                        <Eye className="w-3.5 h-3.5" />
+                        <Eye className="w-3 h-3" />
                       )}
+                      <span>{showAdminDeletePw ? 'Hide' : 'Show'}</span>
                     </button>
                   </div>
                 </div>
@@ -3217,7 +3673,7 @@ export function AdminSettingsModule() {
                   }
                   className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-500 disabled:opacity-50 inline-flex items-center gap-1.5"
                 >
-                  <Trash2 className="w-3 h-3" />
+                  <Trash2 className="w-2.5 h-2.5" />
                   {deletingAdminAccount
                     ? 'Deleting Admin Account...'
                     : 'Permanently Delete Admin Account'}
@@ -3246,7 +3702,7 @@ export function AdminSettingsModule() {
           <p className="text-xs text-slate-400">No inquiries submitted yet.</p>
         ) : (
           inquiries.map((inq) => (
-            <div key={String(inq.id)} className="border-t border-white/8 pt-3 flex flex-wrap justify-between gap-3 text-xs">
+            <div key={String(inq.cloud_id || inq.id)} className="border-t border-white/8 pt-3 flex flex-wrap justify-between gap-3 text-xs">
               <div>
                 <p className="font-semibold text-white">
                   [{String(inq.inquiry_type)}] {String(inq.subject)}
@@ -3258,10 +3714,20 @@ export function AdminSettingsModule() {
               <select
                 value={String(inq.status)}
                 onChange={async (e) => {
-                  await apiFetch(`/api/admin/inquiries/${String(inq.id)}`, {
-                    method: 'PUT',
-                    body: JSON.stringify({ status: e.target.value }),
-                  });
+                  const nextStatus = e.target.value as 'Open' | 'In Progress' | 'Resolved';
+                  const numericId = Number(inq.id || 0);
+                  if (Number.isFinite(numericId) && numericId > 0) {
+                    await apiFetch(`/api/admin/inquiries/${numericId}`, {
+                      method: 'PUT',
+                      body: JSON.stringify({ status: nextStatus }),
+                    }).catch(() => {});
+                  }
+                  if (inq.cloud_id) {
+                    await updateCloudInquiryStatus(String(inq.cloud_id), nextStatus).catch(
+                      () => false
+                    );
+                  }
+                  notify(`Inquiry status updated to ${nextStatus}.`, 'success');
                   load();
                 }}
                 className="bg-[#07090E] border border-white/15 rounded px-2.5 py-1 text-white self-start"
@@ -3276,9 +3742,27 @@ export function AdminSettingsModule() {
       </div>
 
       {/* Immutable Audit Logs */}
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-3">
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-6 space-y-3">
         <h3 className="text-sm font-semibold text-white">Security & Staff Audit Logs</h3>
-        <div className="overflow-x-auto max-h-72 overflow-y-auto">
+        <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {auditLogs.slice(0, 20).map((log) => (
+            <div key={String(log.id)} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[#0088FF] font-medium truncate">{String(log.action)}</span>
+                <span className="font-mono text-[11px] text-slate-300 shrink-0">
+                  {String(log.entity_type)} #{String(log.entity_id)}
+                </span>
+              </div>
+              <p className="text-slate-200 truncate">
+                {String(log.actor_email)} ({String(log.actor_role)})
+              </p>
+              <p className="font-mono text-[11px] text-slate-400">
+                {new Date(String(log.created_at)).toLocaleString('en-PH')}
+              </p>
+            </div>
+          ))}
+        </div>
+        <div className="hidden xl:block overflow-hidden">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-white/10 text-slate-400">
               <tr>
@@ -3290,7 +3774,7 @@ export function AdminSettingsModule() {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8">
-              {auditLogs.map((log) => (
+              {auditLogs.slice(0, 25).map((log) => (
                 <tr key={String(log.id)}>
                   <td className="py-2 pr-3 font-mono text-slate-400">
                     {new Date(String(log.created_at)).toLocaleString('en-PH')}

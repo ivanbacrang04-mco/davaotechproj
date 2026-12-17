@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,6 +25,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
+import {
+  useFirebase,
+  type CloudOrderRecord,
+  type CloudOrderTrackingRecord,
+} from '../../context/FirebaseContext.tsx';
 import { apiFetch, downloadOrderInvoicePDF, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
@@ -36,6 +41,7 @@ import {
 } from '../maps/DeliveryTrackingMap.tsx';
 import {
   calculateShippingQuote,
+  detectAddressLandmark,
   inferApproximateAddressFromCoords,
   POPULAR_CITY_SUGGESTIONS,
   POPULAR_PROVINCE_SUGGESTIONS,
@@ -165,9 +171,104 @@ function toTrackedOrderSummary(payload: TrackingRecordPayload): TrackedOrderSumm
   };
 }
 
+function cloudTrackingToPayload(
+  rec: CloudOrderTrackingRecord,
+  cached?: TrackingRecordPayload | null
+): TrackingRecordPayload {
+  let parsedItems: Record<string, unknown>[] = [];
+  try {
+    const raw = JSON.parse(rec.itemsJson || '[]');
+    if (Array.isArray(raw)) {
+      parsedItems = raw as Record<string, unknown>[];
+    }
+  } catch {
+    parsedItems = [];
+  }
+  if (parsedItems.length === 0 && cached?.items?.length) {
+    parsedItems = cached.items;
+  }
+
+  const cachedOrder = cached?.order || {};
+  const landmarkLabel =
+    rec.landmarkLabel ||
+    String(cachedOrder.landmark_label || '') ||
+    detectAddressLandmark({
+      shippingAddress: String(cachedOrder.shipping_address || ''),
+      city: String(cachedOrder.city || rec.cityProvinceLabel || ''),
+      province: String(cachedOrder.province || ''),
+      lat: rec.hasCustomerCoords ? rec.customerLat : null,
+      lng: rec.hasCustomerCoords ? rec.customerLng : null,
+    });
+
+  return {
+    order: {
+      ...cachedOrder,
+      id: Number(cachedOrder.id || 0),
+      order_number: rec.orderNumber,
+      customer_name: String(cachedOrder.customer_name || rec.customerFirstName || 'Customer'),
+      customer_email: String(cachedOrder.customer_email || ''),
+      customer_phone: String(cachedOrder.customer_phone || ''),
+      shipping_address: String(cachedOrder.shipping_address || rec.landmarkLabel || rec.cityProvinceLabel || ''),
+      city: String(cachedOrder.city || rec.cityProvinceLabel || ''),
+      province: String(cachedOrder.province || ''),
+      postal_code: String(cachedOrder.postal_code || ''),
+      landmark_label: landmarkLabel,
+      shipping_method: rec.shippingMethod || String(cachedOrder.shipping_method || 'Door-to-Door Delivery'),
+      order_status: rec.orderStatus || String(cachedOrder.order_status || 'Processing'),
+      payment_status: rec.paymentStatus || String(cachedOrder.payment_status || 'Pending'),
+      carrier: rec.carrier || String(cachedOrder.carrier || ''),
+      tracking_number: rec.trackingNumber || String(cachedOrder.tracking_number || ''),
+      estimated_delivery: rec.estimatedDelivery || String(cachedOrder.estimated_delivery || ''),
+      subtotal_centavos: rec.subtotalCentavos || Number(cachedOrder.subtotal_centavos || 0),
+      discount_centavos: rec.discountCentavos || Number(cachedOrder.discount_centavos || 0),
+      shipping_fee_centavos: rec.shippingFeeCentavos ?? Number(cachedOrder.shipping_fee_centavos || 0),
+      total_centavos: rec.totalCentavos || Number(cachedOrder.total_centavos || 0),
+      customer_lat: rec.hasCustomerCoords ? rec.customerLat : cachedOrder.customer_lat ?? null,
+      customer_lng: rec.hasCustomerCoords ? rec.customerLng : cachedOrder.customer_lng ?? null,
+      rider_lat: rec.hasRiderCoords ? rec.riderLat : cachedOrder.rider_lat ?? null,
+      rider_lng: rec.hasRiderCoords ? rec.riderLng : cachedOrder.rider_lng ?? null,
+      rider_heading: rec.riderHeading ?? cachedOrder.rider_heading ?? 0,
+      rider_name: rec.riderName || cachedOrder.rider_name || '',
+      rider_phone: rec.riderPhone || cachedOrder.rider_phone || '',
+      rider_status: rec.riderStatus || cachedOrder.rider_status || '',
+      rider_updated_at: rec.riderUpdatedAt || cachedOrder.rider_updated_at || null,
+      created_at: rec.createdAtIso || String(cachedOrder.created_at || new Date().toISOString()),
+    },
+    items: parsedItems,
+    payment: cached?.payment || {
+      payment_method: rec.paymentMethod || 'Direct',
+      status: rec.paymentStatus || 'Pending',
+    },
+    storeOrigin: cached?.storeOrigin || STORE_ORIGIN,
+    fallbackCustomerLocation:
+      cached?.fallbackCustomerLocation ||
+      resolveFallbackLocationPoint({
+        shippingAddress: String(cachedOrder.shipping_address || rec.landmarkLabel || ''),
+        city: String(cachedOrder.city || rec.cityProvinceLabel || ''),
+        province: String(cachedOrder.province || ''),
+        postalCode: String(cachedOrder.postal_code || ''),
+      }),
+  };
+}
+
+function cloudOrderToSummary(rec: CloudOrderTrackingRecord | CloudOrderRecord): TrackedOrderSummary {
+  return {
+    id: 0,
+    order_number: rec.orderNumber,
+    order_status: rec.orderStatus || 'Processing',
+    payment_status: rec.paymentStatus || 'Pending',
+    shipping_method: rec.shippingMethod || 'Door-to-Door Delivery',
+    total_centavos: rec.totalCentavos || 0,
+    created_at: rec.createdAtIso || new Date().toISOString(),
+    rider_status: rec.riderStatus || null,
+  };
+}
+
 export function CheckoutPage() {
   const { cart, updateCartQty, removeFromCart, clearCart, user, settings, navigate, notify } = useApp();
+  const { firebaseUser, loginWithGoogle, syncOrderToCloud, syncPaymentToCloud } = useFirebase();
   const [addresses, setAddresses] = useState<SavedAddress[]>([]);
+  const [googleSyncBusy, setGoogleSyncBusy] = useState(false);
 
   const [currentStep, setCurrentStep] = useState<CheckoutStep>(1);
   const [fulfillmentMethod, setFulfillmentMethod] = useState<'pickup' | 'delivery' | null>(null);
@@ -185,6 +286,10 @@ export function CheckoutPage() {
   const [customerLng, setCustomerLng] = useState<number | null>(null);
   const [locatingGps, setLocatingGps] = useState(false);
   const [gpsMatchedLabel, setGpsMatchedLabel] = useState('');
+  const [detectedLandmark, setDetectedLandmark] = useState('');
+  const [autoGeocoding, setAutoGeocoding] = useState(false);
+  const skipNextAutoGeocodeRef = useRef<string | null>(null);
+  const lastAutoGeocodeQueryRef = useRef('');
   const [stepError, setStepError] = useState('');
   const [attemptedNext, setAttemptedNext] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -206,6 +311,14 @@ export function CheckoutPage() {
               setCity(def.city);
               setProvince(def.province);
               setPostalCode(def.postal_code);
+              setDetectedLandmark(
+                detectAddressLandmark({
+                  shippingAddress: def.street_address,
+                  city: def.city,
+                  province: def.province,
+                  postalCode: def.postal_code,
+                })
+              );
             }
           })
           .catch(() => {});
@@ -325,6 +438,7 @@ export function CheckoutPage() {
         city: string;
         province: string;
         postalCode: string;
+        landmark?: string;
       }>('/api/maps/reverse-geocode', {
         method: 'POST',
         body: JSON.stringify({ lat, lng }),
@@ -333,6 +447,20 @@ export function CheckoutPage() {
       const resolvedCity = geo.city?.trim() || fallback.city;
       const resolvedProvince = geo.province?.trim() || fallback.province;
       const resolvedPostal = geo.postalCode?.trim() || fallback.postalCode;
+      const resolvedLandmark =
+        geo.landmark?.trim() ||
+        detectAddressLandmark({
+          shippingAddress: resolvedStreet,
+          city: resolvedCity,
+          province: resolvedProvince,
+          postalCode: resolvedPostal,
+          lat,
+          lng,
+        });
+
+      const querySig = `${resolvedStreet.trim()}|${resolvedCity.trim()}|${resolvedProvince.trim()}|${resolvedPostal.trim()}`;
+      skipNextAutoGeocodeRef.current = querySig;
+      lastAutoGeocodeQueryRef.current = querySig;
 
       setShippingAddress(resolvedStreet);
       setCity(resolvedCity);
@@ -341,6 +469,7 @@ export function CheckoutPage() {
       setGpsMatchedLabel(
         geo.formattedAddress || [resolvedCity, resolvedProvince].filter(Boolean).join(', ')
       );
+      setDetectedLandmark(resolvedLandmark);
       setStepError('');
       if (announce) {
         notify(
@@ -352,11 +481,26 @@ export function CheckoutPage() {
       if (isQuotaExceededError(err)) {
         dispatchGmpQuotaExceeded();
       }
+      const nextStreet = shippingAddress.trim() || fallback.streetAddress;
+      const nextCity = city.trim() || fallback.city;
+      const nextProv = province.trim() || fallback.province;
+      const nextPostal = postalCode.trim() || fallback.postalCode;
+      skipNextAutoGeocodeRef.current = `${nextStreet}|${nextCity}|${nextProv}|${nextPostal}`;
       setShippingAddress((prev) => prev.trim() || fallback.streetAddress);
       setCity((prev) => prev.trim() || fallback.city);
       setProvince((prev) => prev.trim() || fallback.province);
       setPostalCode((prev) => prev.trim() || fallback.postalCode);
       setGpsMatchedLabel(fallback.formattedAddress);
+      setDetectedLandmark(
+        detectAddressLandmark({
+          shippingAddress: nextStreet,
+          city: nextCity,
+          province: nextProv,
+          postalCode: nextPostal,
+          lat,
+          lng,
+        })
+      );
       setStepError('');
       if (announce) {
         notify(
@@ -366,6 +510,106 @@ export function CheckoutPage() {
       }
     }
   };
+
+  // Automatically geocode typed/selected address, auto-pin delivery map, and detect landmark
+  useEffect(() => {
+    if (fulfillmentMethod !== 'delivery' || currentStep !== 2) return;
+    const street = shippingAddress.trim();
+    const cityStr = city.trim();
+    const provStr = province.trim();
+    const postalStr = postalCode.trim();
+    const combinedQuery = [street, cityStr, provStr, postalStr].filter(Boolean).join(', ');
+    if (street.length < 4 && cityStr.length < 3) return;
+
+    const sig = `${street}|${cityStr}|${provStr}|${postalStr}`;
+    if (skipNextAutoGeocodeRef.current === sig) {
+      skipNextAutoGeocodeRef.current = null;
+      return;
+    }
+    if (lastAutoGeocodeQueryRef.current === sig && customerLat !== null && customerLng !== null) {
+      return;
+    }
+
+    // Immediate local landmark preview while waiting for server geocode
+    const instantLandmark = detectAddressLandmark({
+      shippingAddress: street,
+      city: cityStr,
+      province: provStr,
+      postalCode: postalStr,
+    });
+    if (instantLandmark) {
+      setDetectedLandmark(instantLandmark);
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setAutoGeocoding(true);
+      try {
+        const res = await apiFetch<{
+          formattedAddress?: string;
+          lat?: number;
+          lng?: number;
+          landmark?: string;
+          city?: string;
+          province?: string;
+          postalCode?: string;
+        }>('/api/maps/geocode', {
+          method: 'POST',
+          body: JSON.stringify({
+            address: combinedQuery,
+            city: cityStr,
+            province: provStr,
+            postalCode: postalStr,
+          }),
+        });
+        if (cancelled) return;
+        lastAutoGeocodeQueryRef.current = sig;
+        const rLat = Number(res.lat);
+        const rLng = Number(res.lng);
+        if (Number.isFinite(rLat) && Number.isFinite(rLng)) {
+          setCustomerLat(rLat);
+          setCustomerLng(rLng);
+        }
+        if (res.formattedAddress) {
+          setGpsMatchedLabel(res.formattedAddress);
+        }
+        const resolvedLandmark =
+          res.landmark?.trim() ||
+          detectAddressLandmark({
+            shippingAddress: street,
+            city: cityStr || res.city || '',
+            province: provStr || res.province || '',
+            postalCode: postalStr || res.postalCode || '',
+            lat: Number.isFinite(rLat) ? rLat : null,
+            lng: Number.isFinite(rLng) ? rLng : null,
+          });
+        if (resolvedLandmark) {
+          setDetectedLandmark(resolvedLandmark);
+        }
+      } catch {
+        if (cancelled) return;
+        const fb = resolveFallbackLocationPoint({
+          shippingAddress: street,
+          city: cityStr,
+          province: provStr,
+          postalCode: postalStr,
+        });
+        setCustomerLat(fb.lat);
+        setCustomerLng(fb.lng);
+        setGpsMatchedLabel(fb.label);
+        if (fb.landmark) {
+          setDetectedLandmark(fb.landmark);
+        }
+      } finally {
+        if (!cancelled) setAutoGeocoding(false);
+      }
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fulfillmentMethod, currentStep, shippingAddress, city, province, postalCode]);
 
   const handlePickMapLocation = async (
     coords: { lat: number; lng: number },
@@ -548,7 +792,20 @@ export function CheckoutPage() {
 
       const resolvedShippingMethod =
         fulfillmentMethod === 'pickup' ? 'Store Pick Up' : 'Door-to-Door Delivery';
-      saveTrackedOrderSnapshot({
+      const resolvedLandmark =
+        fulfillmentMethod === 'delivery'
+          ? detectedLandmark ||
+            detectAddressLandmark({
+              shippingAddress: shippingAddress.trim(),
+              city: city.trim(),
+              province: province.trim(),
+              postalCode: postalCode.trim(),
+              lat: customerLat,
+              lng: customerLng,
+            })
+          : 'DAVAO TECH BARGAIN Store Hub';
+
+      const snapshotPayload: TrackingRecordPayload = {
         order: {
           id: Date.now(),
           order_number: res.orderNumber,
@@ -559,6 +816,8 @@ export function CheckoutPage() {
           city: fulfillmentMethod === 'delivery' ? city.trim() : 'Davao City',
           province: fulfillmentMethod === 'delivery' ? province.trim() : 'Davao del Sur',
           postal_code: fulfillmentMethod === 'delivery' ? postalCode.trim() : '8000',
+          landmark_label: resolvedLandmark,
+          order_notes: orderNotes.trim(),
           shipping_method: resolvedShippingMethod,
           order_status:
             paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
@@ -578,6 +837,7 @@ export function CheckoutPage() {
           id: idx + 1,
           product_id: item.product_id,
           product_name: item.product_name,
+          sku: item.sku,
           quantity: item.quantity,
           unit_price_centavos: item.unit_price_centavos,
           line_total_centavos: item.unit_price_centavos * item.quantity,
@@ -587,7 +847,31 @@ export function CheckoutPage() {
           provider: usePayMongoGcash ? 'PayMongo' : 'Store Direct QR',
         },
         storeOrigin: STORE_ORIGIN,
-      });
+      };
+      saveTrackedOrderSnapshot(snapshotPayload);
+
+      if (firebaseUser?.emailVerified) {
+        void syncOrderToCloud({
+          ...snapshotPayload.order,
+          payment_method: paymentMethod,
+          items: snapshotPayload.items,
+        });
+        void syncPaymentToCloud({
+          order_number: res.orderNumber,
+          payment_method: paymentMethod,
+          provider: usePayMongoGcash ? 'PayMongo' : 'Store Direct QR',
+          checkout_session_id: res.checkoutSessionId,
+          amount_centavos: totalCentavos,
+          status: 'Pending',
+          is_simulated: res.isSimulated ? 1 : 0,
+          customer_name: customerName.trim(),
+          customer_email: customerEmail.trim(),
+          raw_metadata_json: JSON.stringify(
+            paymentReference.trim() ? { paymentReference: paymentReference.trim() } : {}
+          ),
+        });
+      }
+
       clearCart();
       if (res.checkoutUrl.startsWith('http')) {
         window.location.href = res.checkoutUrl;
@@ -639,7 +923,7 @@ export function CheckoutPage() {
 
       {/* Stepper Header */}
       <nav aria-label="Checkout progress" className="mb-8">
-        <ol className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <ol className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-2.5">
           {wizardSteps.map((st) => {
             const isActive = currentStep === st.num;
             const isCompleted = currentStep > st.num;
@@ -652,7 +936,7 @@ export function CheckoutPage() {
                   onClick={() => {
                     if (canClickBack) goToStep(st.num);
                   }}
-                  className={`w-full px-3.5 py-2.5 rounded-lg border text-left transition-colors flex items-center gap-2.5 ${
+                  className={`w-full px-3 py-2.5 rounded-lg border text-left transition-colors flex items-center gap-2 ${
                     isActive
                       ? 'border-[#0088FF] bg-[#0088FF]/12 text-white'
                       : isCompleted
@@ -661,7 +945,7 @@ export function CheckoutPage() {
                   }`}
                 >
                   <span
-                    className={`w-6 h-6 rounded-md text-xs font-mono font-semibold flex items-center justify-center shrink-0 ${
+                    className={`w-5 h-5 rounded-md text-[10px] font-mono font-semibold flex items-center justify-center shrink-0 ${
                       isActive
                         ? 'bg-[#0088FF] text-white'
                         : isCompleted
@@ -669,9 +953,9 @@ export function CheckoutPage() {
                         : 'bg-[#0B0E14] text-slate-500'
                     }`}
                   >
-                    {isCompleted ? <Check className="w-3.5 h-3.5" /> : st.num}
+                    {isCompleted ? <Check className="w-2.5 h-2.5" /> : st.num}
                   </span>
-                  <span className="text-xs font-semibold truncate">{st.title}</span>
+                  <span className="text-xs font-semibold leading-tight">{st.title}</span>
                 </button>
               </li>
             );
@@ -685,14 +969,14 @@ export function CheckoutPage() {
             role="alert"
             className="p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-sm text-red-200 flex items-start gap-2.5"
           >
-            <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <ShieldAlert className="w-3 h-3 text-red-400 shrink-0 mt-0.5" />
             <span>{stepError}</span>
           </div>
         )}
 
         {/* STEP 1: Choose Fulfillment Option */}
         {currentStep === 1 && (
-          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-6">
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-4 sm:p-8 space-y-6">
             <div>
               <h2 className="font-display text-xl font-semibold text-white">
                 1. Choose Fulfillment Option
@@ -720,7 +1004,7 @@ export function CheckoutPage() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Store className="w-4 h-4 text-[#0088FF]" />
+                    <Store className="w-3 h-3 text-[#0088FF]" />
                     Store Pick Up
                   </span>
                   <span className="text-xs font-mono text-emerald-400">Free (₱0.00)</span>
@@ -751,7 +1035,7 @@ export function CheckoutPage() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                    <Truck className="w-4 h-4 text-[#0088FF]" />
+                    <Truck className="w-3 h-3 text-[#0088FF]" />
                     Door-to-Door Delivery
                   </span>
                   <span className="text-xs font-mono tabular-nums text-slate-300">
@@ -797,14 +1081,14 @@ export function CheckoutPage() {
                 type="button"
                 aria-disabled={!step1Valid}
                 onClick={handleNextStep}
-                className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                className={`w-full sm:w-auto px-5 sm:px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 text-center transition-colors ${
                   step1Valid
                     ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
                     : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
                 }`}
               >
-                Next: {fulfillmentMethod === 'pickup' ? 'Pick-Up Details' : 'Delivery & Contact Details'}
-                <ArrowRight className="w-3.5 h-3.5" />
+                <span>Next: {fulfillmentMethod === 'pickup' ? 'Pick-Up Details' : 'Delivery & Contact Details'}</span>
+                <ArrowRight className="w-2.5 h-2.5 shrink-0" />
               </button>
             </div>
           </section>
@@ -828,9 +1112,17 @@ export function CheckoutPage() {
                         setCity(addr.city);
                         setProvince(addr.province);
                         setPostalCode(addr.postal_code);
-                        setCustomerLat(null);
-                        setCustomerLng(null);
+                        lastAutoGeocodeQueryRef.current = '';
+                        skipNextAutoGeocodeRef.current = null;
                         setGpsMatchedLabel('');
+                        setDetectedLandmark(
+                          detectAddressLandmark({
+                            shippingAddress: addr.street_address,
+                            city: addr.city,
+                            province: addr.province,
+                            postalCode: addr.postal_code,
+                          })
+                        );
                         setStepError('');
                       }}
                       className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-white/15 text-xs text-slate-200 hover:border-[#0088FF]"
@@ -869,7 +1161,7 @@ export function CheckoutPage() {
 
               {fulfillmentMethod === 'pickup' && (
                 <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex items-start gap-2.5 text-xs text-slate-300">
-                  <MapPin className="w-3.5 h-3.5 text-[#0088FF] shrink-0 mt-0.5" />
+                  <MapPin className="w-2.5 h-2.5 text-[#0088FF] shrink-0 mt-0.5" />
                   <div>
                     <p className="font-semibold text-white">DAVAO TECH BARGAIN Pick-Up Counter</p>
                     <p className="text-slate-400 mt-0.5">
@@ -1024,7 +1316,33 @@ export function CheckoutPage() {
                     lng={customerLng}
                     onPickLocation={handlePickMapLocation}
                     matchedLabel={gpsMatchedLabel}
+                    landmarkLabel={detectedLandmark}
+                    autoGeocoding={autoGeocoding}
                   />
+
+                  {(detectedLandmark || autoGeocoding) && (
+                    <div className="p-3.5 rounded-lg bg-[#0B1612] border border-[#00B14F]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Landmark className="w-3 h-3 text-[#00B14F] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="font-semibold text-[#4ADE80]">
+                            {autoGeocoding
+                              ? 'Pinning Address & Detecting Nearest Landmark...'
+                              : `Auto-Detected Landmark: ${detectedLandmark}`}
+                          </p>
+                          <p className="text-slate-300 text-[11px] truncate">
+                            {gpsMatchedLabel ||
+                              [shippingAddress, city, province, postalCode].filter(Boolean).join(', ')}
+                          </p>
+                        </div>
+                      </div>
+                      {customerLat !== null && customerLng !== null && (
+                        <span className="font-mono text-[11px] text-slate-300 shrink-0">
+                          {customerLat.toFixed(5)}, {customerLng.toFixed(5)}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {shippingMode === 'distance' && (
                     <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
@@ -1086,23 +1404,23 @@ export function CheckoutPage() {
                 <button
                   type="button"
                   onClick={() => goToStep(1)}
-                  className="px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 text-center"
                 >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  Back to Fulfillment
+                  <ArrowLeft className="w-2.5 h-2.5 shrink-0" />
+                  <span>Back to Fulfillment</span>
                 </button>
                 <button
                   type="button"
                   aria-disabled={!step2Valid}
                   onClick={handleNextStep}
-                  className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                  className={`w-full sm:w-auto px-5 sm:px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 text-center transition-colors ${
                     step2Valid
                       ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
                       : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
                   }`}
                 >
-                  Next: Choose Payment Method
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>Next: Choose Payment Method</span>
+                  <ArrowRight className="w-2.5 h-2.5 shrink-0" />
                 </button>
               </div>
             </div>
@@ -1111,7 +1429,7 @@ export function CheckoutPage() {
 
         {/* STEP 3: Choose Payment Method */}
         {currentStep === 3 && (
-          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-5">
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-4 sm:p-8 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="font-display text-xl font-semibold text-white">
@@ -1150,10 +1468,10 @@ export function CheckoutPage() {
                     }`}
                   >
                     <div className="flex items-center gap-2">
-                      {m.id === 'GCash' && <Smartphone className="w-4 h-4 text-[#0088FF]" />}
-                      {m.id === 'BPI' && <Landmark className="w-4 h-4 text-rose-400" />}
-                      {m.id === 'Cash on Delivery' && <Truck className="w-4 h-4 text-emerald-400" />}
-                      {m.id === 'Cash Payment' && <Banknote className="w-4 h-4 text-amber-400" />}
+                      {m.id === 'GCash' && <Smartphone className="w-3 h-3 text-[#0088FF]" />}
+                      {m.id === 'BPI' && <Landmark className="w-3 h-3 text-rose-400" />}
+                      {m.id === 'Cash on Delivery' && <Truck className="w-3 h-3 text-emerald-400" />}
+                      {m.id === 'Cash Payment' && <Banknote className="w-3 h-3 text-amber-400" />}
                       <p className="text-sm font-semibold text-white">{m.label}</p>
                     </div>
                     <p className="text-xs text-slate-400 mt-1.5">{m.detail}</p>
@@ -1174,7 +1492,7 @@ export function CheckoutPage() {
                     />
                   ) : (
                     <div className="text-center text-slate-500 px-2">
-                      <QrCode className="w-7 h-7 mx-auto mb-1 text-slate-400" />
+                      <QrCode className="w-5 h-5 mx-auto mb-1 text-slate-400" />
                       <span className="text-[11px] block">GCash QR Ready via Store</span>
                     </div>
                   )}
@@ -1229,7 +1547,7 @@ export function CheckoutPage() {
                     />
                   ) : (
                     <div className="text-center text-slate-500 px-2">
-                      <QrCode className="w-7 h-7 mx-auto mb-1 text-slate-400" />
+                      <QrCode className="w-5 h-5 mx-auto mb-1 text-slate-400" />
                       <span className="text-[11px] block">BPI QR Ready via Store</span>
                     </div>
                   )}
@@ -1275,7 +1593,7 @@ export function CheckoutPage() {
             {/* Cash on Delivery Info */}
             {paymentMethod === 'Cash on Delivery' && (
               <div className="p-4 rounded-xl bg-[#0B0E14] border border-emerald-500/35 flex items-start gap-3 text-xs">
-                <Truck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <Truck className="w-3 h-3 text-emerald-400 shrink-0 mt-0.5" />
                 <div>
                   <p className="text-sm font-semibold text-white">Cash on Delivery (COD)</p>
                   <p className="text-slate-400 mt-0.5">
@@ -1288,7 +1606,7 @@ export function CheckoutPage() {
             {/* Cash Payment Info */}
             {paymentMethod === 'Cash Payment' && (
               <div className="p-4 rounded-xl bg-[#0B0E14] border border-amber-500/35 flex items-start gap-3 text-xs">
-                <Banknote className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <Banknote className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
                 <div>
                   <p className="text-sm font-semibold text-white">Cash Payment</p>
                   <p className="text-slate-400 mt-0.5">
@@ -1308,23 +1626,23 @@ export function CheckoutPage() {
               <button
                 type="button"
                 onClick={() => goToStep(2)}
-                className="px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                className="w-full sm:w-auto px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 text-center"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Back to Details
+                <ArrowLeft className="w-2.5 h-2.5 shrink-0" />
+                <span>Back to Details</span>
               </button>
               <button
                 type="button"
                 aria-disabled={!step3Valid}
                 onClick={handleNextStep}
-                className={`px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors ${
+                className={`w-full sm:w-auto px-5 sm:px-6 py-2.5 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 text-center transition-colors ${
                   step3Valid
                     ? 'bg-[#0088FF] text-white hover:bg-[#0073DB]'
                     : 'bg-white/10 text-slate-400 hover:bg-white/15 cursor-not-allowed'
                 }`}
               >
-                Next: Review Order Summary
-                <ArrowRight className="w-3.5 h-3.5" />
+                <span>Next: Review Order Summary</span>
+                <ArrowRight className="w-2.5 h-2.5 shrink-0" />
               </button>
             </div>
           </section>
@@ -1332,7 +1650,7 @@ export function CheckoutPage() {
 
         {/* STEP 4: Final Order Summary & Confirm */}
         {currentStep === 4 && (
-          <section className="bg-[#12161E] border border-white/10 rounded-xl p-6 sm:p-8 space-y-6">
+          <section className="bg-[#12161E] border border-white/10 rounded-xl p-4 sm:p-8 space-y-6">
             <div className="flex items-center justify-between gap-2 pb-4 border-b border-white/10">
               <div>
                 <h2 className="font-display text-xl font-semibold text-white">
@@ -1363,9 +1681,9 @@ export function CheckoutPage() {
                 </div>
                 <p className="text-sm font-semibold text-white inline-flex items-center gap-1.5">
                   {fulfillmentMethod === 'pickup' ? (
-                    <Store className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Store className="w-2.5 h-2.5 text-[#0088FF]" />
                   ) : (
-                    <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <Truck className="w-2.5 h-2.5 text-[#0088FF]" />
                   )}
                   {fulfillmentMethod === 'pickup' ? 'Store Pick Up' : 'Door-to-Door Delivery'}
                 </p>
@@ -1397,9 +1715,17 @@ export function CheckoutPage() {
                   {customerPhone} · {customerEmail}
                 </p>
                 {fulfillmentMethod === 'delivery' && (
-                  <p className="text-xs text-slate-300 leading-relaxed">
-                    {shippingAddress}, {city}, {province} {postalCode}
-                  </p>
+                  <>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      {shippingAddress}, {city}, {province} {postalCode}
+                    </p>
+                    {detectedLandmark && (
+                      <p className="text-[11px] text-[#4ADE80] inline-flex items-center gap-1">
+                        <Landmark className="w-3 h-3 shrink-0" />
+                        {detectedLandmark}
+                      </p>
+                    )}
+                  </>
                 )}
                 {orderNotes.trim() && (
                   <p className="text-[11px] text-slate-400 italic">Note: {orderNotes.trim()}</p>
@@ -1563,36 +1889,75 @@ export function CheckoutPage() {
                   {deliveryQuote.courierName} · Est. {deliveryQuote.etaText}
                 </p>
               )}
-              <div className="flex justify-between text-base font-bold text-white pt-3 border-t border-white/10">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-base font-bold text-white pt-3 border-t border-white/10">
                 <span>Total Amount</span>
-                <span className="font-mono tabular-nums text-[#0088FF] text-2xl">
+                <span className="font-mono tabular-nums text-[#0088FF] text-xl sm:text-2xl">
                   {formatPHP(totalCentavos)}
                 </span>
               </div>
+            </div>
+
+            <div className="rounded-lg border border-white/10 bg-[#0B0E14] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              {firebaseUser?.emailVerified ? (
+                <span className="text-emerald-300">
+                  Cloud Sync active ({firebaseUser.email}) — order & live map sync across devices.
+                </span>
+              ) : (
+                <>
+                  <span className="text-slate-300">
+                    Optional: Connect Google to save this order & live tracking to your Cloud Account.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={googleSyncBusy}
+                    onClick={async () => {
+                      setGoogleSyncBusy(true);
+                      try {
+                        const u = await loginWithGoogle();
+                        if (!customerEmail.trim() && u.email) setCustomerEmail(u.email);
+                        if (!customerName.trim() && u.displayName) setCustomerName(u.displayName);
+                        notify('Google Cloud Sync connected for this order.', 'success');
+                      } catch (err: unknown) {
+                        notify(
+                          err instanceof Error ? err.message : 'Google sign-in cancelled.',
+                          'info'
+                        );
+                      } finally {
+                        setGoogleSyncBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1 rounded-md border border-[#0088FF]/50 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium whitespace-nowrap disabled:opacity-50"
+                  >
+                    {googleSyncBusy ? 'Connecting...' : 'Connect Google Sync'}
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="pt-4 border-t border-white/10 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => goToStep(3)}
-                className="px-4 py-3 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                className="w-full sm:w-auto px-4 py-3 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2 text-center"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Back to Payment
+                <ArrowLeft className="w-2.5 h-2.5 shrink-0" />
+                <span>Back to Payment</span>
               </button>
               <button
                 type="submit"
                 disabled={submitting || methods.length === 0 || !step2Valid || !step3Valid}
-                className="px-8 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                className="w-full sm:w-auto px-5 sm:px-8 py-3 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2 text-center"
               >
-                <CreditCard className="w-4 h-4" />
-                {submitting
-                  ? 'Processing Order...'
-                  : usePayMongoGcash
-                  ? 'Proceed to PayMongo (GCash)'
-                  : paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
-                  ? `Confirm & Place Order (${paymentMethod})`
-                  : `Confirm Order (${paymentMethod})`}
+                <CreditCard className="w-3 h-3 shrink-0" />
+                <span>
+                  {submitting
+                    ? 'Processing Order...'
+                    : usePayMongoGcash
+                    ? 'Proceed to PayMongo (GCash)'
+                    : paymentMethod === 'Cash on Delivery' || paymentMethod === 'Cash Payment'
+                    ? `Confirm & Place Order (${paymentMethod})`
+                    : `Confirm Order (${paymentMethod})`}
+                </span>
               </button>
             </div>
           </section>
@@ -1744,7 +2109,9 @@ export function PayMongoSandboxPage({ sessionId }: { sessionId: string }) {
 }
 
 export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) {
-  const { navigate, settings } = useApp();
+  const { navigate, settings, notify } = useApp();
+  const { firebaseUser, loginWithGoogle, syncOrderToCloud, fetchCloudOrderTrackingOnce } =
+    useFirebase();
   const [data, setData] = useState<{
     order: Record<string, unknown>;
     items: Record<string, unknown>[];
@@ -1755,31 +2122,79 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
   useEffect(() => {
     rememberTrackedOrderNumber(orderNumber);
     setVerifying(true);
-    // Always perform a trusted backend verification check rather than trusting URL redirect
-    apiFetch(`/api/payments/verify-order/${encodeURIComponent(orderNumber)}`, {
-      method: 'POST',
-    })
-      .catch(() => {})
-      .finally(() => {
-        apiFetch<TrackingRecordPayload>(`/api/orders/track/${encodeURIComponent(orderNumber)}`)
-          .then((res) => {
-            saveTrackedOrderSnapshot(res);
-            setData(res);
-          })
-          .catch(() => {
-            const cached = getCachedTrackedOrder(orderNumber);
-            if (cached) {
-              setData(cached);
-            }
-          })
-          .finally(() => setVerifying(false));
-      });
-  }, [orderNumber]);
+    let cancelled = false;
 
-  if (verifying || !data) {
+    const loadOrder = async () => {
+      try {
+        await apiFetch(`/api/payments/verify-order/${encodeURIComponent(orderNumber)}?soft=1`, {
+          method: 'POST',
+        }).catch(() => {});
+
+        const res = await apiFetch<TrackingRecordPayload & { found?: boolean }>(
+          `/api/orders/track/${encodeURIComponent(orderNumber)}?soft=1`
+        );
+        if (!cancelled && res && res.found !== false && res.order) {
+          saveTrackedOrderSnapshot(res);
+          setData(res);
+          return;
+        }
+      } catch {
+        // Fall through to Firestore / local cache
+      }
+
+      const cached = getCachedTrackedOrder(orderNumber);
+      const cloudRec = await fetchCloudOrderTrackingOnce(orderNumber).catch(() => null);
+      if (cancelled) return;
+
+      if (cloudRec) {
+        const merged = cloudTrackingToPayload(cloudRec, cached);
+        saveTrackedOrderSnapshot(merged);
+        setData(merged);
+      } else if (cached) {
+        setData(cached);
+      } else {
+        setData(null);
+      }
+    };
+
+    void loadOrder().finally(() => {
+      if (!cancelled) setVerifying(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [orderNumber, fetchCloudOrderTrackingOnce]);
+
+  if (verifying) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-20 text-center text-slate-300">
         Loading order & payment status...
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-16 text-center space-y-4">
+        <h1 className="font-display text-2xl font-bold text-white">Order Reference Recorded</h1>
+        <p className="text-sm text-slate-400">
+          Reference <strong className="font-mono text-white">{orderNumber}</strong> is queued. Open Live Order Tracking to check delivery updates.
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            onClick={() => navigate(`/track/${encodeURIComponent(orderNumber)}`)}
+            className="px-5 py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold"
+          >
+            Open Live Order Tracking
+          </button>
+          <button
+            onClick={() => navigate('/shop')}
+            className="px-5 py-2.5 rounded-lg border border-white/15 text-slate-200 text-sm"
+          >
+            Back to Shop
+          </button>
+        </div>
       </div>
     );
   }
@@ -1801,11 +2216,11 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
       <div className="bg-[#12161E] border border-white/12 rounded-xl p-8 space-y-6">
         <div className="flex items-start gap-4">
           {isPaid || isCashOrder ? (
-            <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
           ) : order.payment_status === 'Pending' ? (
-            <Clock className="w-5 h-5 text-amber-400 shrink-0" />
+            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           ) : (
-            <XCircle className="w-5 h-5 text-red-400 shrink-0" />
+            <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
           )}
           <div>
             <p className="text-xs font-mono text-slate-400">
@@ -1926,6 +2341,38 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
           variant="banner"
         />
 
+        {!firebaseUser?.emailVerified && (
+          <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-[#0088FF]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <p className="text-slate-300">
+              Connect Google to sync this order to Cloud DB so you can track it live from any phone or device.
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const u = await loginWithGoogle();
+                  if (u.emailVerified) {
+                    await syncOrderToCloud(
+                      {
+                        ...order,
+                        payment_method: paymentMethod,
+                        items: data.items,
+                      },
+                      u
+                    );
+                    notify('Order synced to Cloud DB for live tracking!', 'success');
+                  }
+                } catch {
+                  notify('Google sync cancelled.', 'info');
+                }
+              }}
+              className="px-3.5 py-2 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/45 text-[#60A5FA] hover:bg-[#0088FF]/25 font-semibold shrink-0"
+            >
+              Sync Order to Google Cloud
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-col sm:flex-row flex-wrap gap-3 pt-2">
           <button
             onClick={() => navigate(`/track/${encodeURIComponent(String(order.order_number))}`)}
@@ -1943,7 +2390,7 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
             }
             className="w-full sm:w-auto px-4 py-2.5 rounded-lg border border-white/15 text-sm font-medium text-slate-200 hover:bg-white/5 inline-flex items-center justify-center gap-2"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-2.5 h-2.5" />
             Download Invoice PDF
           </button>
         </div>
@@ -1965,6 +2412,10 @@ const TIMELINE_STEPS: OrderStatus[] = [
 
 export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?: string }) {
   const { navigate, user } = useApp();
+  const {
+    subscribeCloudOrderTracking,
+    fetchCloudOrderTrackingOnce,
+  } = useFirebase();
   const [lookupInput, setLookupInput] = useState(initialOrderNumber || '');
   const [myOrders, setMyOrders] = useState<TrackedOrderSummary[]>([]);
   const [record, setRecord] = useState<TrackingRecordPayload | null>(null);
@@ -1972,79 +2423,123 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
   const [showManualLookup, setShowManualLookup] = useState(false);
   const [error, setError] = useState('');
 
-  const fetchOrder = async (num: string) => {
-    const clean = num.trim().toUpperCase();
-    if (!clean) return;
-    setError('');
-    try {
-      const res = await apiFetch<TrackingRecordPayload>(
-        `/api/orders/track/${encodeURIComponent(clean)}`
-      );
-      saveTrackedOrderSnapshot(res);
-      setRecord(res);
-      setLookupInput(clean);
-    } catch (err: unknown) {
+  const fetchOrder = useCallback(
+    async (num: string) => {
+      const clean = num.trim().toUpperCase();
+      if (!clean) return;
+      setError('');
       const cached = getCachedTrackedOrder(clean);
+      try {
+        const res = await apiFetch<TrackingRecordPayload & { found?: boolean }>(
+          `/api/orders/track/${encodeURIComponent(clean)}?soft=1`
+        );
+        if (res && res.found !== false && res.order) {
+          saveTrackedOrderSnapshot(res);
+          setRecord(res);
+          setLookupInput(clean);
+          return;
+        }
+      } catch {
+        // Fall through to Firestore / cache
+      }
+
+      const cloudRec = await fetchCloudOrderTrackingOnce(clean).catch(() => null);
+      if (cloudRec) {
+        const merged = cloudTrackingToPayload(cloudRec, cached);
+        saveTrackedOrderSnapshot(merged);
+        setRecord(merged);
+        setLookupInput(clean);
+        setError('');
+        return;
+      }
+
       if (cached) {
         setRecord(cached);
         setLookupInput(clean);
         setError('');
         return;
       }
+
       setRecord(null);
-      setError(err instanceof Error ? err.message : 'Order not found.');
-    }
-  };
+      setError('Order not found. Check your order reference number.');
+    },
+    [fetchCloudOrderTrackingOnce]
+  );
 
-  const loadAutoTracking = async (silent = false) => {
-    if (!silent) setLoadingAuto(true);
-    const cachedList = getTrackedOrdersCache();
-    try {
-      const auto = await apiFetch<{
-        orders: TrackedOrderSummary[];
-        activeTracking: TrackingRecordPayload | null;
-      }>('/api/orders/track-auto', {
-        method: 'POST',
-        body: JSON.stringify({ recentOrderNumbers: getTrackedOrderNumbers() }),
-      });
+  const loadAutoTracking = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingAuto(true);
+      const cachedList = getTrackedOrdersCache();
+      try {
+        const auto = await apiFetch<{
+          orders: TrackedOrderSummary[];
+          activeTracking: TrackingRecordPayload | null;
+        }>('/api/orders/track-auto', {
+          method: 'POST',
+          body: JSON.stringify({ recentOrderNumbers: getTrackedOrderNumbers() }),
+        });
 
-      const serverOrders = Array.isArray(auto.orders) ? auto.orders : [];
-      if (auto.activeTracking) {
-        saveTrackedOrderSnapshot(auto.activeTracking);
-      }
-
-      const mergedOrders = [...serverOrders];
-      for (const cachedEntry of cachedList) {
-        const num = String(cachedEntry.order?.order_number || '').trim().toUpperCase();
-        if (num && !mergedOrders.some((o) => o.order_number.toUpperCase() === num)) {
-          mergedOrders.push(toTrackedOrderSummary(cachedEntry));
+        const serverOrders = Array.isArray(auto.orders) ? auto.orders : [];
+        if (auto.activeTracking) {
+          saveTrackedOrderSnapshot(auto.activeTracking);
         }
-      }
 
-      setMyOrders(mergedOrders);
-      if (!initialOrderNumber) {
-        const resolvedTracking = auto.activeTracking || cachedList[0] || null;
-        if (resolvedTracking) {
-          setRecord(resolvedTracking);
-          setLookupInput(String(resolvedTracking.order?.order_number || ''));
-          setError('');
-        } else {
-          setRecord(null);
+        const mergedOrders = [...serverOrders];
+        for (const cachedEntry of cachedList) {
+          const num = String(cachedEntry.order?.order_number || '').trim().toUpperCase();
+          if (num && !mergedOrders.some((o) => o.order_number.toUpperCase() === num)) {
+            mergedOrders.push(toTrackedOrderSummary(cachedEntry));
+          }
         }
-      }
-    } catch {
-      if (cachedList.length > 0) {
-        setMyOrders(cachedList.map(toTrackedOrderSummary));
+
+        // Also refresh any locally cached order numbers from Firestore orderTracking
+        const cloudChecks = await Promise.all(
+          mergedOrders.slice(0, 6).map((o) =>
+            fetchCloudOrderTrackingOnce(o.order_number).catch(() => null)
+          )
+        );
+        for (const cr of cloudChecks) {
+          if (!cr) continue;
+          const idx = mergedOrders.findIndex(
+            (o) => o.order_number.toUpperCase() === cr.orderNumber.toUpperCase()
+          );
+          const summary = cloudOrderToSummary(cr);
+          if (idx >= 0) mergedOrders[idx] = summary;
+          else mergedOrders.push(summary);
+        }
+
+        setMyOrders(mergedOrders);
         if (!initialOrderNumber) {
-          setRecord(cachedList[0]);
-          setLookupInput(String(cachedList[0].order?.order_number || ''));
-          setError('');
+          const resolvedTracking =
+            auto.activeTracking ||
+            (cloudChecks.find(Boolean)
+              ? cloudTrackingToPayload(cloudChecks.find(Boolean)!, cachedList[0])
+              : null) ||
+            cachedList[0] ||
+            null;
+          if (resolvedTracking) {
+            setRecord(resolvedTracking);
+            setLookupInput(String(resolvedTracking.order?.order_number || ''));
+            setError('');
+          } else {
+            setRecord(null);
+          }
         }
+      } catch {
+        if (cachedList.length > 0) {
+          setMyOrders(cachedList.map(toTrackedOrderSummary));
+          if (!initialOrderNumber) {
+            setRecord(cachedList[0]);
+            setLookupInput(String(cachedList[0].order?.order_number || ''));
+            setError('');
+          }
+        }
+      } finally {
+        if (!silent) setLoadingAuto(false);
       }
-    } finally {
-      if (!silent) setLoadingAuto(false);
-    }
-  };
+    },
+    [initialOrderNumber, fetchCloudOrderTrackingOnce]
+  );
 
   useEffect(() => {
     if (initialOrderNumber) {
@@ -2055,18 +2550,49 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     } else {
       void loadAutoTracking(false);
     }
-  }, [initialOrderNumber, user?.id]);
+  }, [initialOrderNumber, user?.id, fetchOrder, loadAutoTracking]);
+
+  // Real-time Firestore live telemetry listener (Grab-style live movement across devices!)
+  const trackedOrderNumber = String(record?.order?.order_number || initialOrderNumber || '')
+    .trim()
+    .toUpperCase();
+
+  useEffect(() => {
+    if (!trackedOrderNumber || trackedOrderNumber.length < 4) return;
+    const unsubscribe = subscribeCloudOrderTracking(trackedOrderNumber, (cloudTrack) => {
+      if (!cloudTrack) return;
+      setRecord((prev) => {
+        const cached = getCachedTrackedOrder(trackedOrderNumber);
+        const merged = cloudTrackingToPayload(cloudTrack, prev || cached);
+        saveTrackedOrderSnapshot(merged);
+        return merged;
+      });
+      setMyOrders((prev) => {
+        const summary = cloudOrderToSummary(cloudTrack);
+        const idx = prev.findIndex(
+          (o) => o.order_number.toUpperCase() === cloudTrack.orderNumber.toUpperCase()
+        );
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = summary;
+          return next;
+        }
+        return [summary, ...prev];
+      });
+      setError('');
+    });
+    return () => unsubscribe();
+  }, [trackedOrderNumber, subscribeCloudOrderTracking]);
 
   useLiveSync(['orders', 'payments'], () => {
-    const targetNum = String(record?.order?.order_number || initialOrderNumber || '').trim();
-    if (targetNum) {
-      void fetchOrder(targetNum);
+    if (trackedOrderNumber) {
+      void fetchOrder(trackedOrderNumber);
     } else {
       void loadAutoTracking(true);
     }
   });
 
-  // Fallback polling while order is actively out for delivery on mobile networks
+  // Fallback polling while order is actively out for delivery
   useEffect(() => {
     const activeNum = String(record?.order?.order_number || '').trim();
     const status = String(record?.order?.order_status || '');
@@ -2080,9 +2606,9 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
     }
     const timer = window.setInterval(() => {
       void fetchOrder(activeNum);
-    }, 6000);
+    }, 8000);
     return () => window.clearInterval(timer);
-  }, [record?.order?.order_number, record?.order?.order_status]);
+  }, [record?.order?.order_number, record?.order?.order_status, fetchOrder]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2178,7 +2704,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
       {(showManualLookup || Boolean(error)) && (
         <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <Search className="w-2.5 h-2.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={lookupInput}
@@ -2224,10 +2750,10 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
                       : 'bg-[#12161E] border-white/10 hover:border-white/25'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-bold text-white">{ord.order_number}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-white break-all">{ord.order_number}</span>
                     <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
                         ord.order_status === 'Delivered'
                           ? 'bg-emerald-500/15 text-emerald-300'
                           : ord.order_status === 'Out for Delivery'
@@ -2238,9 +2764,9 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
                       {ord.rider_status || ord.order_status}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between text-slate-400 pt-0.5">
-                    <span className="truncate">{ord.shipping_method}</span>
-                    <span className="font-mono font-semibold text-slate-200 tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 pt-0.5">
+                    <span className="break-words">{ord.shipping_method}</span>
+                    <span className="font-mono font-semibold text-slate-200 tabular-nums shrink-0">
                       {formatPHP(Number(ord.total_centavos))}
                     </span>
                   </div>
@@ -2253,7 +2779,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
 
       {error && (
         <div className="p-4 rounded-xl border border-red-500/30 bg-red-500/10 text-sm text-red-300 flex items-center gap-2">
-          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+          <ShieldAlert className="w-2.5 h-2.5 shrink-0" />
           {error}
         </div>
       )}
@@ -2361,6 +2887,17 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
               customerName={String(record.order.customer_name || 'Customer')}
               customerAddress={`${String(record.order.shipping_address || '')}, ${String(record.order.city || '')}, ${String(record.order.province || '')} ${String(record.order.postal_code || '')}`}
               customerPhone={String(record.order.customer_phone || '')}
+              landmarkLabel={
+                record.order.landmark_label
+                  ? String(record.order.landmark_label)
+                  : detectAddressLandmark({
+                      shippingAddress: String(record.order.shipping_address || ''),
+                      city: String(record.order.city || ''),
+                      province: String(record.order.province || ''),
+                      lat: customerCoords.lat,
+                      lng: customerCoords.lng,
+                    })
+              }
               storeOrigin={record.storeOrigin || STORE_ORIGIN}
               customerCoords={customerCoords}
               riderCoords={riderCoords}
@@ -2408,9 +2945,9 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
             <div className="space-y-2 text-sm">
               <h3 className="font-semibold text-white inline-flex items-center gap-2">
                 {record.order.shipping_method === 'Store Pick Up' ? (
-                  <Store className="w-3.5 h-3.5 text-[#0088FF]" />
+                  <Store className="w-2.5 h-2.5 text-[#0088FF]" />
                 ) : (
-                  <Truck className="w-3.5 h-3.5 text-[#0088FF]" />
+                  <Truck className="w-2.5 h-2.5 text-[#0088FF]" />
                 )}
                 {record.order.shipping_method === 'Store Pick Up'
                   ? 'Store Pick-Up Details'
@@ -2426,6 +2963,12 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
                 {String(record.order.shipping_address)}, {String(record.order.city)},{' '}
                 {String(record.order.province)} {String(record.order.postal_code)}
               </p>
+              {Boolean(record.order.landmark_label) && record.order.shipping_method !== 'Store Pick Up' && (
+                <p className="text-xs text-[#4ADE80] inline-flex items-center gap-1.5">
+                  <Landmark className="w-2.5 h-2.5 shrink-0" />
+                  Landmark: {String(record.order.landmark_label)}
+                </p>
+              )}
               {record.order.shipping_method !== 'Store Pick Up' && (
                 <p className="text-xs font-mono text-slate-300 pt-1">
                   Carrier: {String(record.order.carrier || 'Pending assignment')} · Tracking:{' '}
@@ -2439,7 +2982,7 @@ export function OrderTrackingPage({ initialOrderNumber }: { initialOrderNumber?:
 
             <div className="space-y-2 text-sm">
               <h3 className="font-semibold text-white inline-flex items-center gap-2">
-                <Package className="w-3.5 h-3.5 text-[#0088FF]" />
+                <Package className="w-2.5 h-2.5 text-[#0088FF]" />
                 Items Ordered
               </h3>
               {record.items.map((item) => (

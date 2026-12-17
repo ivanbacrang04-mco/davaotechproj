@@ -130,6 +130,30 @@ export const BLUEPRINT_LIMITS = {
   descriptionMax: 2000,
   warrantyMax: 200,
   catalogImageUrlMax: 500000,
+  orderNumberMax: 64,
+  landmarkMax: 200,
+  orderNotesMax: 600,
+  itemsSummaryMax: 500,
+  itemsJsonMax: 12000,
+  shippingAddressMax: 300,
+  carrierMax: 80,
+  trackingNumberMax: 120,
+  estimatedDeliveryMax: 80,
+  riderStatusMax: 120,
+  riderNameMax: 120,
+  cityProvinceLabelMax: 140,
+  isoTimestampMax: 60,
+  parentGroupMax: 60,
+  slugMax: 100,
+  countryMax: 80,
+  paymentIdMax: 64,
+  transactionRefMax: 80,
+  providerMax: 60,
+  checkoutSessionIdMax: 120,
+  rawMetadataJsonMax: 2000,
+  paymentMethodMax: 60,
+  logIdMax: 64,
+  reasonMax: 300,
 } as const;
 
 export function sanitizeBlueprintString(raw: string, maxLen: number): string {
@@ -141,6 +165,10 @@ export function sanitizeBlueprintId(raw: string, maxLen = 128): string {
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, maxLen);
+}
+
+export function deriveEmailKey(email: string): string {
+  return sanitizeBlueprintId(String(email || '').trim().toLowerCase(), 128);
 }
 
 export const firebaseProjectInfo = {

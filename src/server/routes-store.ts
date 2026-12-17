@@ -27,6 +27,7 @@ import {
 } from './push.ts';
 import {
   calculateShippingQuote,
+  detectAddressLandmark,
   inferApproximateAddressFromCoords,
   inferPhilippinePostalCode,
   resolveFallbackLocationPoint,
@@ -60,6 +61,18 @@ interface GoogleAddressComponent {
   types: string[];
 }
 
+interface GoogleAddressDescriptor {
+  landmarks?: {
+    display_name?: { text?: string };
+    types?: string[];
+    spatial_relationship?: string;
+    straight_line_distance_meters?: number;
+  }[];
+  areas?: {
+    display_name?: { text?: string };
+  }[];
+}
+
 interface GoogleGeocodeEntry {
   formatted_address?: string;
   types?: string[];
@@ -83,11 +96,39 @@ function normalizePhProvince(city: string, rawProvince: string): string {
   return p;
 }
 
-function parseGeocodeResult(result: GoogleGeocodeEntry) {
-  return parseGoogleGeocodeResults([result]);
+function parseGeocodeResult(
+  result: GoogleGeocodeEntry,
+  addressDescriptor?: GoogleAddressDescriptor
+) {
+  return parseGoogleGeocodeResults([result], addressDescriptor);
 }
 
-function parseGoogleGeocodeResults(results: GoogleGeocodeEntry[]) {
+function formatGoogleDescriptorLandmark(
+  addressDescriptor?: GoogleAddressDescriptor,
+  fallbackPoi?: string,
+  fallbackSublocality?: string
+): string {
+  const firstLandmark = addressDescriptor?.landmarks?.[0]?.display_name?.text?.trim();
+  if (firstLandmark) {
+    return `Near ${firstLandmark}`;
+  }
+  if (fallbackPoi) {
+    return `Near ${fallbackPoi}`;
+  }
+  const firstArea = addressDescriptor?.areas?.[0]?.display_name?.text?.trim();
+  if (firstArea) {
+    return `Near ${firstArea}`;
+  }
+  if (fallbackSublocality) {
+    return `Near ${fallbackSublocality}`;
+  }
+  return '';
+}
+
+function parseGoogleGeocodeResults(
+  results: GoogleGeocodeEntry[],
+  addressDescriptor?: GoogleAddressDescriptor
+) {
   const allComps = results.flatMap((r) => r.address_components || []);
   const pick = (...types: string[]) => {
     for (const r of results) {
@@ -105,6 +146,7 @@ function parseGoogleGeocodeResults(results: GoogleGeocodeEntry[]) {
   const streetNumber = pick('street_number');
   const route = pick('route');
   const premise = pick('premise', 'subpremise', 'establishment', 'point_of_interest');
+  const poiOnly = pick('point_of_interest', 'establishment', 'premise');
   const sublocality = pick(
     'sublocality_level_2',
     'sublocality_level_1',
@@ -141,14 +183,33 @@ function parseGoogleGeocodeResults(results: GoogleGeocodeEntry[]) {
     rawProvince || (cleanedFormatted.includes('Davao') ? 'Davao del Sur' : '')
   );
 
+  const lat = Number(results[0]?.geometry?.location?.lat);
+  const lng = Number(results[0]?.geometry?.location?.lng);
+  const descriptorLandmark = formatGoogleDescriptorLandmark(
+    addressDescriptor,
+    poiOnly,
+    sublocality
+  );
+  const landmark =
+    descriptorLandmark ||
+    detectAddressLandmark({
+      shippingAddress: streetAddress || cleanedFormatted,
+      city: resolvedCity,
+      province: resolvedProvince,
+      postalCode,
+      lat: Number.isFinite(lat) ? lat : null,
+      lng: Number.isFinite(lng) ? lng : null,
+    });
+
   return {
     formattedAddress: cleanedFormatted || nonPlusFormatted,
     streetAddress,
     city: resolvedCity,
     province: resolvedProvince,
     postalCode: postalCode || (resolvedCity ? inferPhilippinePostalCode(resolvedCity, resolvedProvince) : ''),
-    lat: Number(results[0]?.geometry?.location?.lat),
-    lng: Number(results[0]?.geometry?.location?.lng),
+    lat,
+    lng,
+    landmark,
   };
 }
 
@@ -163,6 +224,7 @@ async function reverseGeocodeViaNominatim(lat: number, lng: number) {
   });
   if (!resp.ok) return null;
   const data = (await resp.json()) as {
+    name?: string;
     display_name?: string;
     address?: Record<string, string | undefined>;
   };
@@ -177,7 +239,13 @@ async function reverseGeocodeViaNominatim(lat: number, lng: number) {
     addr.hamlet ||
     addr.city_district ||
     '';
-  const poi = addr.building || addr.amenity || addr.shop || '';
+  const poi =
+    addr.amenity ||
+    addr.shop ||
+    addr.mall ||
+    addr.building ||
+    (data.name && data.name !== road ? data.name : '') ||
+    '';
   const line = [houseNumber, road].filter(Boolean).join(' ');
   const streetParts = Array.from(new Set([line || poi, area].filter(Boolean)));
   const city =
@@ -199,12 +267,25 @@ async function reverseGeocodeViaNominatim(lat: number, lng: number) {
     streetParts.join(', ') ||
     (data.display_name ? data.display_name.split(',').slice(0, 2).join(',').trim() : '');
 
+  const landmark =
+    (poi ? `Near ${poi}` : '') ||
+    (area ? `Near ${area}${city ? `, ${city}` : ''}` : '') ||
+    detectAddressLandmark({
+      shippingAddress: streetAddress,
+      city,
+      province,
+      postalCode,
+      lat,
+      lng,
+    });
+
   return {
     formattedAddress: data.display_name || [streetAddress, city, province].filter(Boolean).join(', '),
     streetAddress,
     city,
     province,
     postalCode,
+    landmark,
   };
 }
 
@@ -576,15 +657,17 @@ storeRouter.post('/maps/reverse-geocode', async (req, res) => {
   let city = '';
   let province = '';
   let postalCode = '';
+  let landmark = '';
 
   if (apiKey) {
     try {
-      const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${coords.lat},${coords.lng}&extra_computations=ADDRESS_DESCRIPTORS&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
       const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
       const data = (await response.json()) as {
         status?: string;
         error_message?: string;
         results?: GoogleGeocodeEntry[];
+        address_descriptor?: GoogleAddressDescriptor;
       };
 
       if (
@@ -599,19 +682,20 @@ storeRouter.post('/maps/reverse-geocode', async (req, res) => {
       }
 
       if (data.status === 'OK' && data.results && data.results.length > 0) {
-        const parsed = parseGoogleGeocodeResults(data.results);
+        const parsed = parseGoogleGeocodeResults(data.results, data.address_descriptor);
         formattedAddress = parsed.formattedAddress;
         streetAddress = parsed.streetAddress;
         city = parsed.city;
         province = parsed.province;
         postalCode = parsed.postalCode;
+        landmark = parsed.landmark;
       }
     } catch {
       // Fall through to Nominatim / local PH coordinate lookup
     }
   }
 
-  if (!streetAddress || !city || !province || !postalCode) {
+  if (!streetAddress || !city || !province || !postalCode || !landmark) {
     try {
       const nom = await reverseGeocodeViaNominatim(coords.lat, coords.lng);
       if (nom) {
@@ -620,6 +704,7 @@ storeRouter.post('/maps/reverse-geocode', async (req, res) => {
         city = city || nom.city;
         province = province || nom.province;
         postalCode = postalCode || nom.postalCode;
+        landmark = landmark || nom.landmark;
       }
     } catch {
       // Fall through to local PH coordinate lookup
@@ -635,6 +720,16 @@ storeRouter.post('/maps/reverse-geocode', async (req, res) => {
   const finalFormatted =
     formattedAddress ||
     [finalStreetAddress, finalCity, finalProvince, finalPostalCode].filter(Boolean).join(', ');
+  const finalLandmark =
+    landmark ||
+    detectAddressLandmark({
+      shippingAddress: finalStreetAddress,
+      city: finalCity,
+      province: finalProvince,
+      postalCode: finalPostalCode,
+      lat: coords.lat,
+      lng: coords.lng,
+    });
 
   return res.json({
     lat: coords.lat,
@@ -644,10 +739,11 @@ storeRouter.post('/maps/reverse-geocode', async (req, res) => {
     city: finalCity,
     province: finalProvince,
     postalCode: finalPostalCode,
+    landmark: finalLandmark,
   });
 });
 
-async function geocodeViaNominatim(address: string) {
+async function geocodeViaNominatim(address: string, cityHint = '', provinceHint = '') {
   const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(address)}&addressdetails=1&limit=1&countrycodes=ph&accept-language=en`;
   const resp = await fetch(url, {
     headers: {
@@ -660,6 +756,7 @@ async function geocodeViaNominatim(address: string) {
   const rows = (await resp.json()) as {
     lat?: string;
     lon?: string;
+    name?: string;
     display_name?: string;
     address?: Record<string, string | undefined>;
   }[];
@@ -669,22 +766,41 @@ async function geocodeViaNominatim(address: string) {
   const lng = Number(hit.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
   const addr = hit.address || {};
-  const city = addr.city || addr.town || addr.municipality || '';
-  const province = normalizePhProvince(city, addr.province || addr.state || '');
+  const city = addr.city || addr.town || addr.municipality || cityHint || '';
+  const province = normalizePhProvince(city, addr.province || addr.state || provinceHint || '');
+  const poi = addr.amenity || addr.shop || addr.mall || addr.building || hit.name || '';
+  const area = addr.neighbourhood || addr.quarter || addr.suburb || addr.village || '';
+  const streetAddress =
+    [addr.house_number, addr.road, area].filter(Boolean).join(', ') || address;
+  const landmark =
+    (poi && poi.toLowerCase() !== city.toLowerCase() ? `Near ${poi}` : '') ||
+    (area ? `Near ${area}${city ? `, ${city}` : ''}` : '') ||
+    detectAddressLandmark({
+      shippingAddress: streetAddress || address,
+      city,
+      province,
+      postalCode: addr.postcode || '',
+      lat,
+      lng,
+    });
   return {
     formattedAddress: hit.display_name || address,
-    streetAddress: [addr.house_number, addr.road, addr.suburb || addr.neighbourhood].filter(Boolean).join(', ') || address,
+    streetAddress,
     city,
     province,
     postalCode: addr.postcode || '',
     lat,
     lng,
+    landmark,
     isApproximate: false,
   };
 }
 
 storeRouter.post('/maps/geocode', async (req, res) => {
   const address = sanitizeText(req.body?.address, 300);
+  const cityHint = sanitizeText(req.body?.city, 80);
+  const provinceHint = sanitizeText(req.body?.province, 80);
+  const postalHint = sanitizeText(req.body?.postalCode, 20);
   if (!address) {
     return res.status(400).json({ error: 'Delivery address query is required.' });
   }
@@ -692,16 +808,13 @@ storeRouter.post('/maps/geocode', async (req, res) => {
 
   try {
     if (apiKey) {
-      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&extra_computations=ADDRESS_DESCRIPTORS&language=en&region=ph&key=${encodeURIComponent(apiKey)}`;
       const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
       const data = (await response.json()) as {
         status?: string;
         error_message?: string;
-        results?: {
-          formatted_address?: string;
-          geometry?: { location?: { lat?: number; lng?: number } };
-          address_components?: GoogleAddressComponent[];
-        }[];
+        results?: GoogleGeocodeEntry[];
+        address_descriptor?: GoogleAddressDescriptor;
       };
 
       if (
@@ -709,50 +822,52 @@ storeRouter.post('/maps/geocode', async (req, res) => {
         data.status === 'OVER_QUERY_LIMIT' ||
         data.status === 'OVER_DAILY_LIMIT'
       ) {
-        // Fall through to Nominatim / local hub fallback rather than failing staff pin
+        // Fall through to Nominatim / local hub fallback rather than failing pin
       } else if (data.status === 'OK' && data.results && data.results.length > 0) {
-        const parsed = parseGeocodeResult(data.results[0]);
+        const parsed = parseGeocodeResult(data.results[0], data.address_descriptor);
         return res.json(parsed);
       }
     }
 
-    const nom = await geocodeViaNominatim(address).catch(() => null);
+    const nom = await geocodeViaNominatim(address, cityHint, provinceHint).catch(() => null);
     if (nom) {
       return res.json(nom);
     }
 
-    // Fallback to known Philippine city/province hub coordinates
+    // Fallback to known Philippine city/province/landmark hub coordinates
     const fallback = resolveFallbackLocationPoint({
       shippingAddress: address,
-      city: address,
-      province: address,
-      postalCode: '',
+      city: cityHint || address,
+      province: provinceHint || address,
+      postalCode: postalHint,
     });
     return res.json({
       formattedAddress: `${fallback.label}, Philippines`,
       streetAddress: address,
-      city: fallback.label,
-      province: '',
-      postalCode: '',
+      city: cityHint || fallback.label,
+      province: provinceHint || '',
+      postalCode: postalHint || '',
       lat: fallback.lat,
       lng: fallback.lng,
+      landmark: fallback.landmark,
       isApproximate: fallback.isEstimated,
     });
-  } catch (err: unknown) {
+  } catch {
     const fallback = resolveFallbackLocationPoint({
       shippingAddress: address,
-      city: address,
-      province: address,
-      postalCode: '',
+      city: cityHint || address,
+      province: provinceHint || address,
+      postalCode: postalHint,
     });
     return res.json({
       formattedAddress: `${fallback.label}, Philippines`,
       streetAddress: address,
-      city: fallback.label,
-      province: '',
-      postalCode: '',
+      city: cityHint || fallback.label,
+      province: provinceHint || '',
+      postalCode: postalHint || '',
       lat: fallback.lat,
       lng: fallback.lng,
+      landmark: fallback.landmark,
       isApproximate: true,
     });
   }
@@ -1512,6 +1627,7 @@ storeRouter.post('/payments/sandbox/:sessionId/complete', (req, res) => {
 // Trusted backend status check when customer returns from PayMongo hosted page
 storeRouter.post('/payments/verify-order/:orderNumber', async (req, res) => {
   const orderNumber = sanitizeText(req.params.orderNumber, 60);
+  const softMode = req.query.soft === '1';
   const payment = db
     .prepare(
       `SELECT p.*, o.order_number, o.total_centavos
@@ -1522,7 +1638,12 @@ storeRouter.post('/payments/verify-order/:orderNumber', async (req, res) => {
     | { id: number; checkout_session_id: string | null; status: string; total_centavos: number }
     | undefined;
 
-  if (!payment) return res.status(404).json({ error: 'Order payment not found.' });
+  if (!payment) {
+    if (softMode) {
+      return res.json({ found: false, payment_status: null, order_status: null });
+    }
+    return res.status(404).json({ error: 'Order payment not found.' });
+  }
   if (!payment.checkout_session_id) {
     const currentOrder = db
       .prepare('SELECT payment_status, order_status FROM orders WHERE order_number = ?')
@@ -1572,8 +1693,21 @@ function hydrateTrackingRecord(order: Record<string, unknown>) {
     postalCode: String(order.postal_code || ''),
   });
 
+  const landmarkLabel = detectAddressLandmark({
+    shippingAddress: String(order.shipping_address || ''),
+    city: String(order.city || ''),
+    province: String(order.province || ''),
+    postalCode: String(order.postal_code || ''),
+    lat: order.customer_lat !== null && order.customer_lat !== undefined ? Number(order.customer_lat) : null,
+    lng: order.customer_lng !== null && order.customer_lng !== undefined ? Number(order.customer_lng) : null,
+  });
+
   return {
-    order,
+    found: true,
+    order: {
+      ...order,
+      landmark_label: landmarkLabel,
+    },
     items,
     payment,
     storeOrigin: STORE_ORIGIN,
@@ -1584,6 +1718,7 @@ function hydrateTrackingRecord(order: Record<string, unknown>) {
 // Order Tracking (public by exact order number or authenticated customer)
 storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
   const orderNumber = sanitizeText(req.params.orderNumber, 60).toUpperCase();
+  const softMode = req.query.soft === '1';
   const order = db
     .prepare(
       `SELECT o.*, s.carrier, s.tracking_number, s.shipping_method, s.estimated_delivery, s.shipped_at, s.delivered_at,
@@ -1596,6 +1731,9 @@ storeRouter.get('/orders/track/:orderNumber', (req: AuthedRequest, res) => {
     .get(orderNumber) as Record<string, unknown> | undefined;
 
   if (!order) {
+    if (softMode) {
+      return res.json({ found: false, order: null, items: [], payment: null });
+    }
     return res.status(404).json({ error: 'Order not found. Check your order reference number.' });
   }
 

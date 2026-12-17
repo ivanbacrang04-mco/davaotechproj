@@ -31,6 +31,10 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
+    function staffDirectoryIdForCaller() {
+      return request.auth.token.email.lower().replace('[^a-z0-9_-]', '_');
+    }
+
     function isBootstrapAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email in ['ivanbacrang04@gmail.com', 'bacrangwendelivan@gmail.com'] ||
@@ -41,6 +45,16 @@ service cloud.firestore {
     function isAdmin() {
       return isBootstrapAdmin() ||
         (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isActiveStaff() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/staffDirectory/$(staffDirectoryIdForCaller())) &&
+        get(/databases/$(database)/documents/staffDirectory/$(staffDirectoryIdForCaller())).data.status == 'active';
+    }
+
+    function isStoreOperator() {
+      return isAdmin() || isActiveStaff();
     }
 
     // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
@@ -81,6 +95,23 @@ service cloud.firestore {
         data.status in ['active', 'suspended'] &&
         data.credentialToken is string && data.credentialToken.size() >= 16 && data.credentialToken.size() <= 1200 &&
         data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffDirectoryEntry(data, emailKey) {
+      return data.keys().hasAll([
+          'emailKey', 'email', 'staffKey', 'fullName', 'role', 'status', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'emailKey', 'email', 'staffKey', 'fullName', 'role', 'status', 'updatedAt'
+        ]) &&
+        isValidId(data.emailKey) &&
+        data.emailKey == emailKey &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        isValidId(data.staffKey) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        data.role in ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'] &&
+        data.status in ['active', 'suspended'] &&
         data.updatedAt is timestamp;
     }
 
@@ -257,6 +288,229 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidStoreCategoryItem(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'numericId', 'parentGroup', 'name', 'slug', 'productCount', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'categoryId', 'numericId', 'parentGroup', 'name', 'slug', 'productCount', 'updatedAt'
+        ]) &&
+        data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 64 &&
+        data.categoryId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.categoryId == categoryId &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.parentGroup is string && data.parentGroup.size() >= 1 && data.parentGroup.size() <= 60 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 100 &&
+        data.productCount is int && data.productCount >= 0 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreBrandItem(data, brandId) {
+      return data.keys().hasAll([
+          'brandId', 'numericId', 'name', 'slug', 'country', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'brandId', 'numericId', 'name', 'slug', 'country', 'updatedAt'
+        ]) &&
+        data.brandId is string && data.brandId.size() >= 1 && data.brandId.size() <= 64 &&
+        data.brandId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.brandId == brandId &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 100 &&
+        data.country is string && data.country.size() <= 80 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudOrder(data, orderNumber) {
+      return data.keys().hasAll([
+          'orderNumber', 'customerUid', 'customerName', 'customerEmail', 'customerPhone',
+          'shippingAddress', 'city', 'province', 'postalCode', 'landmarkLabel', 'orderNotes',
+          'itemsSummary', 'itemsJson', 'subtotalCentavos', 'discountCentavos', 'shippingFeeCentavos',
+          'totalCentavos', 'orderStatus', 'paymentStatus', 'paymentMethod', 'shippingMethod',
+          'carrier', 'trackingNumber', 'estimatedDelivery', 'customerLat', 'customerLng',
+          'hasCustomerCoords', 'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderEmail', 'riderStatus', 'riderUpdatedAt',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orderNumber', 'customerUid', 'customerName', 'customerEmail', 'customerPhone',
+          'shippingAddress', 'city', 'province', 'postalCode', 'landmarkLabel', 'orderNotes',
+          'itemsSummary', 'itemsJson', 'subtotalCentavos', 'discountCentavos', 'shippingFeeCentavos',
+          'totalCentavos', 'orderStatus', 'paymentStatus', 'paymentMethod', 'shippingMethod',
+          'carrier', 'trackingNumber', 'estimatedDelivery', 'customerLat', 'customerLng',
+          'hasCustomerCoords', 'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderEmail', 'riderStatus', 'riderUpdatedAt',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 64 &&
+        data.orderNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.orderNumber == orderNumber &&
+        data.customerUid is string && data.customerUid.size() <= 128 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() <= 160 &&
+        data.customerPhone is string && data.customerPhone.size() <= 40 &&
+        data.shippingAddress is string && data.shippingAddress.size() <= 300 &&
+        data.city is string && data.city.size() <= 80 &&
+        data.province is string && data.province.size() <= 80 &&
+        data.postalCode is string && data.postalCode.size() <= 20 &&
+        data.landmarkLabel is string && data.landmarkLabel.size() <= 200 &&
+        data.orderNotes is string && data.orderNotes.size() <= 600 &&
+        data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 500 &&
+        data.itemsJson is string && data.itemsJson.size() >= 2 && data.itemsJson.size() <= 12000 &&
+        data.subtotalCentavos is int && data.subtotalCentavos >= 0 &&
+        data.discountCentavos is int && data.discountCentavos >= 0 &&
+        data.shippingFeeCentavos is int && data.shippingFeeCentavos >= 0 &&
+        data.totalCentavos is int && data.totalCentavos >= 0 &&
+        data.orderStatus in [
+          'Pending Payment', 'Paid', 'Processing', 'Preparing Order', 'Ready for Pickup',
+          'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Refunded'
+        ] &&
+        data.paymentStatus in ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'] &&
+        data.paymentMethod is string && data.paymentMethod.size() >= 1 && data.paymentMethod.size() <= 60 &&
+        data.shippingMethod is string && data.shippingMethod.size() >= 1 && data.shippingMethod.size() <= 80 &&
+        data.carrier is string && data.carrier.size() <= 80 &&
+        data.trackingNumber is string && data.trackingNumber.size() <= 120 &&
+        data.estimatedDelivery is string && data.estimatedDelivery.size() <= 80 &&
+        data.customerLat is number && data.customerLat >= -90 && data.customerLat <= 90 &&
+        data.customerLng is number && data.customerLng >= -180 && data.customerLng <= 180 &&
+        data.hasCustomerCoords is bool &&
+        data.riderLat is number && data.riderLat >= -90 && data.riderLat <= 90 &&
+        data.riderLng is number && data.riderLng >= -180 && data.riderLng <= 180 &&
+        data.riderHeading is number && data.riderHeading >= 0 && data.riderHeading <= 360 &&
+        data.hasRiderCoords is bool &&
+        data.riderName is string && data.riderName.size() <= 120 &&
+        data.riderPhone is string && data.riderPhone.size() <= 40 &&
+        data.riderEmail is string && data.riderEmail.size() <= 160 &&
+        data.riderStatus is string && data.riderStatus.size() <= 120 &&
+        data.riderUpdatedAt is string && data.riderUpdatedAt.size() <= 60 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderTrackingTelemetry(data, orderNumber) {
+      return data.keys().hasAll([
+          'orderNumber', 'customerUid', 'customerFirstName', 'cityProvinceLabel', 'landmarkLabel',
+          'itemsSummary', 'itemsJson', 'subtotalCentavos', 'discountCentavos', 'shippingFeeCentavos',
+          'totalCentavos', 'orderStatus', 'paymentStatus', 'paymentMethod', 'shippingMethod',
+          'carrier', 'trackingNumber', 'estimatedDelivery', 'customerLat', 'customerLng',
+          'hasCustomerCoords', 'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderStatus', 'riderUpdatedAt',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orderNumber', 'customerUid', 'customerFirstName', 'cityProvinceLabel', 'landmarkLabel',
+          'itemsSummary', 'itemsJson', 'subtotalCentavos', 'discountCentavos', 'shippingFeeCentavos',
+          'totalCentavos', 'orderStatus', 'paymentStatus', 'paymentMethod', 'shippingMethod',
+          'carrier', 'trackingNumber', 'estimatedDelivery', 'customerLat', 'customerLng',
+          'hasCustomerCoords', 'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderStatus', 'riderUpdatedAt',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 64 &&
+        data.orderNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.orderNumber == orderNumber &&
+        data.customerUid is string && data.customerUid.size() <= 128 &&
+        data.customerFirstName is string && data.customerFirstName.size() >= 1 && data.customerFirstName.size() <= 60 &&
+        data.cityProvinceLabel is string && data.cityProvinceLabel.size() <= 140 &&
+        data.landmarkLabel is string && data.landmarkLabel.size() <= 200 &&
+        data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 500 &&
+        data.itemsJson is string && data.itemsJson.size() >= 2 && data.itemsJson.size() <= 12000 &&
+        data.subtotalCentavos is int && data.subtotalCentavos >= 0 &&
+        data.discountCentavos is int && data.discountCentavos >= 0 &&
+        data.shippingFeeCentavos is int && data.shippingFeeCentavos >= 0 &&
+        data.totalCentavos is int && data.totalCentavos >= 0 &&
+        data.orderStatus in [
+          'Pending Payment', 'Paid', 'Processing', 'Preparing Order', 'Ready for Pickup',
+          'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Refunded'
+        ] &&
+        data.paymentStatus in ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'] &&
+        data.paymentMethod is string && data.paymentMethod.size() >= 1 && data.paymentMethod.size() <= 60 &&
+        data.shippingMethod is string && data.shippingMethod.size() >= 1 && data.shippingMethod.size() <= 80 &&
+        data.carrier is string && data.carrier.size() <= 80 &&
+        data.trackingNumber is string && data.trackingNumber.size() <= 120 &&
+        data.estimatedDelivery is string && data.estimatedDelivery.size() <= 80 &&
+        data.customerLat is number && data.customerLat >= -90 && data.customerLat <= 90 &&
+        data.customerLng is number && data.customerLng >= -180 && data.customerLng <= 180 &&
+        data.hasCustomerCoords is bool &&
+        data.riderLat is number && data.riderLat >= -90 && data.riderLat <= 90 &&
+        data.riderLng is number && data.riderLng >= -180 && data.riderLng <= 180 &&
+        data.riderHeading is number && data.riderHeading >= 0 && data.riderHeading <= 360 &&
+        data.hasRiderCoords is bool &&
+        data.riderName is string && data.riderName.size() <= 120 &&
+        data.riderPhone is string && data.riderPhone.size() <= 40 &&
+        data.riderStatus is string && data.riderStatus.size() <= 120 &&
+        data.riderUpdatedAt is string && data.riderUpdatedAt.size() <= 60 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudPaymentRecord(data, paymentId) {
+      return data.keys().hasAll([
+          'paymentId', 'orderNumber', 'transactionRef', 'customerUid', 'customerName',
+          'customerEmail', 'paymentMethod', 'provider', 'checkoutSessionId',
+          'amountCentavos', 'status', 'isSimulated', 'rawMetadataJson',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'paymentId', 'orderNumber', 'transactionRef', 'customerUid', 'customerName',
+          'customerEmail', 'paymentMethod', 'provider', 'checkoutSessionId',
+          'amountCentavos', 'status', 'isSimulated', 'rawMetadataJson',
+          'createdAtIso', 'createdAt', 'updatedAt'
+        ]) &&
+        data.paymentId is string && data.paymentId.size() >= 4 && data.paymentId.size() <= 64 &&
+        data.paymentId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.paymentId == paymentId &&
+        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 64 &&
+        data.orderNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.transactionRef is string && data.transactionRef.size() >= 2 && data.transactionRef.size() <= 80 &&
+        data.customerUid is string && data.customerUid.size() <= 128 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.customerEmail is string && data.customerEmail.size() <= 160 &&
+        data.paymentMethod is string && data.paymentMethod.size() >= 1 && data.paymentMethod.size() <= 60 &&
+        data.provider is string && data.provider.size() <= 60 &&
+        data.checkoutSessionId is string && data.checkoutSessionId.size() <= 120 &&
+        data.amountCentavos is int && data.amountCentavos >= 0 &&
+        data.status in ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'] &&
+        data.isSimulated is bool &&
+        data.rawMetadataJson is string && data.rawMetadataJson.size() <= 2000 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryMovementLog(data, logId) {
+      return data.keys().hasAll([
+          'logId', 'productId', 'productName', 'sku', 'changeType',
+          'quantityChange', 'previousStock', 'newStock', 'reason',
+          'actorName', 'actorEmail', 'createdAtIso', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'logId', 'productId', 'productName', 'sku', 'changeType',
+          'quantityChange', 'previousStock', 'newStock', 'reason',
+          'actorName', 'actorEmail', 'createdAtIso', 'createdAt'
+        ]) &&
+        data.logId is string && data.logId.size() >= 4 && data.logId.size() <= 64 &&
+        data.logId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.logId == logId &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 64 &&
+        data.productId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 180 &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64 &&
+        data.changeType in ['Restock', 'Sale', 'Adjustment', 'Return', 'Damaged', 'Reserve'] &&
+        data.quantityChange is int &&
+        data.previousStock is int && data.previousStock >= 0 &&
+        data.newStock is int && data.newStock >= 0 &&
+        data.reason is string && data.reason.size() <= 300 &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+        data.actorEmail is string && data.actorEmail.size() <= 160 &&
+        data.createdAtIso is string && data.createdAtIso.size() <= 60 &&
+        data.createdAt is timestamp;
+    }
+
     // Bootstrapped connectivity check path (strictly single-doc read, no writes)
     match /test/connection {
       allow get: if request.time != null;
@@ -333,6 +587,30 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(staffKey) && isAdmin();
+    }
+
+    // Email-indexed Staff Authorization Directory
+    match /staffDirectory/{emailKey} {
+      allow get: if isValidId(emailKey) && (
+        isAdmin() ||
+        (isVerifiedUser() && emailKey == staffDirectoryIdForCaller())
+      );
+      allow list: if isAdmin();
+      allow create, update: if isValidId(emailKey) &&
+        isValidStaffDirectoryEntry(incoming(), emailKey) &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isVerifiedUser() &&
+            emailKey == staffDirectoryIdForCaller() &&
+            incoming().email == request.auth.token.email.lower() &&
+            incoming().role == 'Staff' &&
+            incoming().status == 'active' &&
+            exists(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey))
+          )
+        );
+      allow delete: if isValidId(emailKey) && isAdmin();
     }
 
     // Public Store Contact, Shipping & Non-Secret Gateway Settings (read-only single doc for customers; strictly Store Admin editable)
@@ -438,12 +716,12 @@ service cloud.firestore {
       }
     }
 
-    // Authenticated Customer Support & Trade-In Inquiries
+    // Authenticated Customer Support & Trade-In Inquiries (Owner + Admin + active Staff)
     match /inquiries/{inquiryId} {
       allow get: if isValidId(inquiryId) && isVerifiedUser() &&
-        (existing().authorId == request.auth.uid || isAdmin());
+        (existing().authorId == request.auth.uid || isStoreOperator());
       allow list: if isVerifiedUser() &&
-        (resource.data.authorId == request.auth.uid || isAdmin());
+        (resource.data.authorId == request.auth.uid || isStoreOperator());
       allow create: if isValidId(inquiryId) &&
         isVerifiedUser() &&
         isValidSupportInquiry(incoming()) &&
@@ -459,7 +737,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            isStoreOperator() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
           (
@@ -472,26 +750,213 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Public Active Store Catalog Mirror (Admin-managed with persistent product image)
+    // Public Active Store Catalog Mirror (Admin full CRUD; active Staff stock/status updates)
     match /storeCatalog/{productId} {
-      allow get: if isValidId(productId) && (existing().status == 'Active' || isAdmin());
-      allow list: if resource.data.status == 'Active' || isAdmin();
+      allow get: if isValidId(productId) && (existing().status == 'Active' || isStoreOperator());
+      allow list: if resource.data.status == 'Active' || isStoreOperator();
       allow create: if isValidId(productId) &&
         isAdmin() &&
         isValidStoreCatalogItem(incoming(), productId) &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(productId) &&
-        isAdmin() &&
+        isStoreOperator() &&
         isValidStoreCatalogItem(incoming(), productId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'sku', 'name', 'slug', 'brandId', 'brandName',
-          'categoryId', 'categoryIdsCsv', 'categoryName', 'model',
-          'description', 'warrantyInfo', 'priceCentavos', 'salePriceCentavos',
-          'stockQty', 'status', 'isFeatured', 'primaryImageUrl', 'updatedAt'
-        ]) &&
         incoming().productId == existing().productId &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sku', 'name', 'slug', 'brandId', 'brandName',
+              'categoryId', 'categoryIdsCsv', 'categoryName', 'model',
+              'description', 'warrantyInfo', 'priceCentavos', 'salePriceCentavos',
+              'stockQty', 'status', 'isFeatured', 'primaryImageUrl', 'updatedAt'
+            ])
+          ) ||
+          (
+            isActiveStaff() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stockQty', 'status', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // Public Store Categories (Read-only public filter metadata; strictly Admin managed)
+    match /storeCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && request.time != null;
+      allow list: if resource.data.numericId >= 1;
+      allow create: if isValidId(categoryId) &&
+        isAdmin() &&
+        isValidStoreCategoryItem(incoming(), categoryId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId) &&
+        isAdmin() &&
+        isValidStoreCategoryItem(incoming(), categoryId) &&
+        incoming().categoryId == existing().categoryId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'numericId', 'parentGroup', 'name', 'slug', 'productCount', 'updatedAt'
+        ]);
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // Public Store Brands (Read-only public filter metadata; strictly Admin managed)
+    match /storeBrands/{brandId} {
+      allow get: if isValidId(brandId) && request.time != null;
+      allow list: if resource.data.numericId >= 1;
+      allow create: if isValidId(brandId) &&
+        isAdmin() &&
+        isValidStoreBrandItem(incoming(), brandId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(brandId) &&
+        isAdmin() &&
+        isValidStoreBrandItem(incoming(), brandId) &&
+        incoming().brandId == existing().brandId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'numericId', 'name', 'slug', 'country', 'updatedAt'
+        ]);
+      allow delete: if isValidId(brandId) && isAdmin();
+    }
+
+    // Full Order Records (PII restricted to Store Admin, active Staff, or owner)
+    match /orders/{orderNumber} {
+      allow get: if isValidId(orderNumber) && (
+        isStoreOperator() ||
+        (isVerifiedUser() && (
+          existing().customerUid == request.auth.uid ||
+          existing().customerEmail == request.auth.token.email.lower()
+        ))
+      );
+      allow list: if isStoreOperator() ||
+        (isVerifiedUser() && (
+          resource.data.customerUid == request.auth.uid ||
+          resource.data.customerEmail == request.auth.token.email.lower()
+        ));
+      allow create: if isValidId(orderNumber) &&
+        isValidCloudOrder(incoming(), orderNumber) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isStoreOperator() ||
+          (
+            isVerifiedUser() &&
+            incoming().customerUid == request.auth.uid &&
+            incoming().orderStatus in ['Pending Payment', 'Processing', 'Paid']
+          )
+        );
+      allow update: if isValidId(orderNumber) &&
+        isStoreOperator() &&
+        isValidCloudOrder(incoming(), orderNumber) &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'orderStatus', 'paymentStatus', 'carrier', 'trackingNumber', 'estimatedDelivery',
+          'landmarkLabel', 'customerLat', 'customerLng', 'hasCustomerCoords',
+          'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderEmail', 'riderStatus', 'riderUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(orderNumber) && isAdmin();
+    }
+
+    // Zero-PII Live Delivery Tracking Telemetry (single-doc get by orderNumber; store-operator updates)
+    match /orderTracking/{orderNumber} {
+      allow get: if isValidId(orderNumber) && request.time != null;
+      allow list: if isStoreOperator() ||
+        (isVerifiedUser() && resource.data.customerUid == request.auth.uid);
+      allow create: if isValidId(orderNumber) &&
+        isValidOrderTrackingTelemetry(incoming(), orderNumber) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isStoreOperator() ||
+          (
+            isVerifiedUser() &&
+            incoming().customerUid == request.auth.uid &&
+            incoming().orderStatus in ['Pending Payment', 'Processing', 'Paid']
+          )
+        );
+      allow update: if isValidId(orderNumber) &&
+        isStoreOperator() &&
+        isValidOrderTrackingTelemetry(incoming(), orderNumber) &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'orderStatus', 'paymentStatus', 'carrier', 'trackingNumber', 'estimatedDelivery',
+          'landmarkLabel', 'customerLat', 'customerLng', 'hasCustomerCoords',
+          'riderLat', 'riderLng', 'riderHeading', 'hasRiderCoords',
+          'riderName', 'riderPhone', 'riderStatus', 'riderUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(orderNumber) && isAdmin();
+    }
+
+    // Persistent Payment & Refund Ledger
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isStoreOperator() ||
+        (isVerifiedUser() && (
+          existing().customerUid == request.auth.uid ||
+          existing().customerEmail == request.auth.token.email.lower()
+        ))
+      );
+      allow list: if isStoreOperator() ||
+        (isVerifiedUser() && (
+          resource.data.customerUid == request.auth.uid ||
+          resource.data.customerEmail == request.auth.token.email.lower()
+        ));
+      allow create: if isValidId(paymentId) &&
+        isValidCloudPaymentRecord(incoming(), paymentId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isStoreOperator() ||
+          (
+            isVerifiedUser() &&
+            incoming().customerUid == request.auth.uid &&
+            incoming().status == 'Pending'
+          )
+        );
+      allow update: if isValidId(paymentId) &&
+        isStoreOperator() &&
+        isValidCloudPaymentRecord(incoming(), paymentId) &&
+        incoming().paymentId == existing().paymentId &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentMethod', 'provider', 'rawMetadataJson', 'updatedAt'
+            ])
+          ) ||
+          (
+            isActiveStaff() &&
+            existing().status == 'Pending' &&
+            incoming().status == 'Paid' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rawMetadataJson', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // Immutable Inventory Stock Movement Logs (Store Admin & active Staff only)
+    match /inventoryLogs/{logId} {
+      allow get: if isValidId(logId) && isStoreOperator();
+      allow list: if isStoreOperator();
+      allow create: if isValidId(logId) &&
+        isStoreOperator() &&
+        isValidInventoryMovementLog(incoming(), logId) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

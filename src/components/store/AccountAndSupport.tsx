@@ -29,6 +29,8 @@ export function CustomerAccountPage() {
     cloudWishlist,
     cloudAddresses,
     cloudInquiries,
+    customerCloudOrders,
+    customerCloudPayments,
     loginWithGoogle,
     logoutGoogle,
     saveCloudAddress,
@@ -57,6 +59,54 @@ export function CustomerAccountPage() {
   const [wishlist, setWishlist] = useState<Product[]>([]);
   const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
   const [pendingVerifyToken, setPendingVerifyToken] = useState<string | null>(null);
+
+  const mergedOrders = React.useMemo(() => {
+    const byNum = new Map<string, Record<string, unknown>>();
+    for (const o of orders) {
+      const num = String(o.order_number || '').trim().toUpperCase();
+      if (num) byNum.set(num, o);
+    }
+    for (const c of customerCloudOrders) {
+      const num = String(c.orderNumber || '').trim().toUpperCase();
+      if (!num || byNum.has(num)) continue;
+      byNum.set(num, {
+        id: num,
+        order_number: num,
+        order_status: c.orderStatus,
+        payment_status: c.paymentStatus,
+        total_centavos: c.totalCentavos,
+        created_at: c.createdAtIso,
+      });
+    }
+    return Array.from(byNum.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+  }, [orders, customerCloudOrders]);
+
+  const mergedPayments = React.useMemo(() => {
+    const byRef = new Map<string, Record<string, unknown>>();
+    for (const p of payments) {
+      const ref = String(p.transaction_ref || p.order_number || p.id || '').trim().toUpperCase();
+      if (ref) byRef.set(ref, p);
+    }
+    for (const cp of customerCloudPayments) {
+      const ref = String(cp.transactionRef || cp.orderNumber || cp.paymentId).trim().toUpperCase();
+      if (!ref || byRef.has(ref)) continue;
+      byRef.set(ref, {
+        id: cp.paymentId,
+        transaction_ref: cp.transactionRef,
+        order_number: cp.orderNumber,
+        payment_method: cp.paymentMethod,
+        amount_centavos: cp.amountCentavos,
+        status: cp.status,
+        is_simulated: cp.isSimulated ? 1 : 0,
+        created_at: cp.createdAtIso,
+      });
+    }
+    return Array.from(byRef.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+  }, [payments, customerCloudPayments]);
 
   const [editName, setEditName] = useState('');
   const [editUsername, setEditUsername] = useState('');
@@ -136,10 +186,10 @@ export function CustomerAccountPage() {
               if (!quickTrackOrder.trim()) return;
               navigate(`/track/${encodeURIComponent(quickTrackOrder.trim().toUpperCase())}`);
             }}
-            className="flex gap-2 w-full lg:w-auto"
+            className="flex flex-col sm:flex-row gap-2 w-full lg:w-auto"
           >
             <div className="relative flex-1 lg:w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3 h-3 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={quickTrackOrder}
@@ -150,7 +200,7 @@ export function CustomerAccountPage() {
             </div>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] whitespace-nowrap"
+              className="w-full sm:w-auto px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] whitespace-nowrap"
             >
               Track Order
             </button>
@@ -158,13 +208,13 @@ export function CustomerAccountPage() {
         </div>
 
         <div className="flex items-center gap-2 text-xs font-medium text-white">
-          <Heart className="w-3.5 h-3.5 text-[#0088FF]" />
+          <Heart className="w-3 h-3 text-[#0088FF]" />
           <span>Saved Wishlist ({guestWishlistProducts.length})</span>
         </div>
 
         {guestWishlistProducts.length === 0 ? (
           <div className="bg-[#12161E] border border-white/10 rounded-xl p-10 text-center space-y-4">
-            <Heart className="w-5 h-5 text-slate-500 mx-auto" />
+            <Heart className="w-3.5 h-3.5 text-slate-500 mx-auto" />
             <p className="text-sm text-slate-300">Your wishlist is currently empty.</p>
             <button
               onClick={() => navigate('/shop')}
@@ -186,7 +236,7 @@ export function CustomerAccountPage() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
-                <User className="w-3.5 h-3.5 text-[#0088FF]" />
+                <User className="w-3 h-3 text-[#0088FF]" />
                 <h2 className="font-display text-lg font-bold text-white">
                   {firebaseUser ? 'Google Cloud Sync Active' : 'Customer Cloud Account (Google Sign-In)'}
                 </h2>
@@ -208,7 +258,7 @@ export function CustomerAccountPage() {
                   }}
                   className="px-4 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-200 hover:bg-white/5 inline-flex items-center gap-2 shrink-0 self-start"
                 >
-                  <LogOut className="w-3 h-3" />
+                  <LogOut className="w-2.5 h-2.5" />
                   Sign Out Google
                 </button>
               ) : (
@@ -238,7 +288,7 @@ export function CustomerAccountPage() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-4 border-t border-white/10">
               <div className="space-y-3">
                 <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
-                  <MapPin className="w-3 h-3 text-[#0088FF]" />
+                  <MapPin className="w-2.5 h-2.5 text-[#0088FF]" />
                   Cloud Saved Delivery Addresses ({cloudAddresses.length})
                 </h3>
                 {cloudAddresses.map((addr) => (
@@ -259,9 +309,10 @@ export function CustomerAccountPage() {
                       type="button"
                       onClick={() => void removeCloudAddress(addr.id)}
                       aria-label="Remove address"
-                      className="p-1.5 text-slate-400 hover:text-red-400"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-500/25 text-xs font-medium text-red-300 hover:bg-red-500/10 shrink-0"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-3 h-3 shrink-0" />
+                      <span>Remove</span>
                     </button>
                   </div>
                 ))}
@@ -397,6 +448,41 @@ export function CustomerAccountPage() {
 
                 <div className="space-y-2 pt-2 border-t border-white/10">
                   <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
+                    <Package className="w-3 h-3 text-[#0088FF]" />
+                    My Cloud Orders ({customerCloudOrders.length})
+                  </h3>
+                  {customerCloudOrders.length === 0 ? (
+                    <p className="text-xs text-slate-400">
+                      Orders placed while signed in with Google appear here for cross-device tracking.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {customerCloudOrders.map((co) => (
+                        <div
+                          key={co.orderNumber}
+                          className="bg-[#0B0E14] border border-white/10 rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-mono text-white font-semibold truncate">{co.orderNumber}</p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {co.orderStatus} · {co.paymentStatus} · {formatPHP(co.totalCentavos)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/track/${encodeURIComponent(co.orderNumber)}`)}
+                            className="px-2.5 py-1 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 text-[11px] font-medium shrink-0"
+                          >
+                            Track
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-white/10">
+                  <h3 className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
                     <Bell className="w-3 h-3 text-[#0088FF]" />
                     My Cloud Support Inquiries ({cloudInquiries.length})
                   </h3>
@@ -445,16 +531,38 @@ export function CustomerAccountPage() {
             {user.username ? `@${user.username} · ` : ''}{user.email} · {user.emailVerified ? 'Email Verified' : 'Email Pending Verification'}
           </p>
         </div>
-        <button
-          onClick={() => {
-            logoutSession();
-            navigate('/');
-          }}
-          className="px-4 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-300 hover:text-white inline-flex items-center gap-2 self-start"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          Sign Out
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start">
+          {authReady && !firebaseUser?.emailVerified && (
+            <button
+              type="button"
+              disabled={googleBusy}
+              onClick={async () => {
+                setGoogleBusy(true);
+                try {
+                  await loginWithGoogle();
+                  notify('Google Cloud Sync connected.', 'success');
+                } catch (err: unknown) {
+                  notify(err instanceof Error ? err.message : 'Google sign-in cancelled.', 'info');
+                } finally {
+                  setGoogleBusy(false);
+                }
+              }}
+              className="px-3.5 py-2 rounded-lg border border-[#0088FF]/50 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10"
+            >
+              {googleBusy ? 'Connecting...' : 'Connect Google Sync'}
+            </button>
+          )}
+          <button
+            onClick={() => {
+              logoutSession();
+              navigate('/');
+            }}
+            className="px-4 py-2 rounded-lg border border-white/15 text-xs font-medium text-slate-300 hover:text-white inline-flex items-center gap-2"
+          >
+            <LogOut className="w-3 h-3" />
+            Sign Out
+          </button>
+        </div>
       </div>
 
       {!user.emailVerified && pendingVerifyToken && (
@@ -491,13 +599,13 @@ export function CustomerAccountPage() {
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id as typeof activeTab)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap ${
               activeTab === tab.id
                 ? 'bg-[#0088FF] text-white'
                 : 'bg-[#12161E] text-slate-300 hover:text-white border border-white/10'
             }`}
           >
-            <tab.icon className="w-3 h-3" />
+            <tab.icon className="w-2.5 h-2.5" />
             {tab.label}
           </button>
         ))}
@@ -519,7 +627,7 @@ export function CustomerAccountPage() {
                 notify(err instanceof Error ? err.message : 'Unable to save profile.', 'error');
               }
             }}
-            className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4"
+            className="bg-[#12161E] border border-white/10 rounded-xl p-4 sm:p-6 space-y-4"
           >
             <h2 className="font-display text-lg font-semibold text-white">Profile Information</h2>
             <input
@@ -566,7 +674,7 @@ export function CustomerAccountPage() {
                 notify(err instanceof Error ? err.message : 'Unable to change password.', 'error');
               }
             }}
-            className="bg-[#12161E] border border-white/10 rounded-xl p-6 space-y-4"
+            className="bg-[#12161E] border border-white/10 rounded-xl p-4 sm:p-6 space-y-4"
           >
             <h2 className="font-display text-lg font-semibold text-white">Change Password</h2>
             <input
@@ -598,12 +706,12 @@ export function CustomerAccountPage() {
 
       {activeTab === 'orders' && (
         <div className="space-y-4">
-          {orders.length === 0 ? (
+          {mergedOrders.length === 0 ? (
             <p className="text-sm text-slate-400">You have not placed any orders yet.</p>
           ) : (
-            orders.map((o) => (
+            mergedOrders.map((o) => (
               <div
-                key={String(o.id)}
+                key={String(o.order_number || o.id)}
                 className="bg-[#12161E] border border-white/10 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
               >
                 <div>
@@ -634,10 +742,10 @@ export function CustomerAccountPage() {
 
       {activeTab === 'payments' && (
         <div className="space-y-3">
-          <div className="md:hidden space-y-2.5">
-            {payments.map((p) => (
+          <div className="lg:hidden space-y-2.5">
+            {mergedPayments.map((p) => (
               <div
-                key={String(p.id)}
+                key={String(p.transaction_ref || p.id)}
                 className="bg-[#12161E] border border-white/10 rounded-xl p-4 space-y-1.5 text-xs"
               >
                 <div className="flex items-start justify-between gap-2">
@@ -666,7 +774,7 @@ export function CustomerAccountPage() {
             ))}
           </div>
 
-          <div className="hidden md:block bg-[#12161E] border border-white/10 rounded-xl overflow-x-auto">
+          <div className="hidden lg:block bg-[#12161E] border border-white/10 rounded-xl overflow-hidden">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-white/10 text-xs text-slate-400">
                 <tr>
@@ -679,8 +787,8 @@ export function CustomerAccountPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/8">
-                {payments.map((p) => (
-                  <tr key={String(p.id)}>
+                {mergedPayments.map((p) => (
+                  <tr key={String(p.transaction_ref || p.id)}>
                     <td className="py-3 px-4 font-mono text-xs text-white">
                       {String(p.transaction_ref)}
                       {Number(p.is_simulated) === 1 ? ' (Simulated)' : ''}
@@ -727,9 +835,11 @@ export function CustomerAccountPage() {
                     await apiFetch(`/api/customer/addresses/${String(a.id)}`, { method: 'DELETE' });
                     loadAccountData();
                   }}
-                  className="text-slate-400 hover:text-red-400 p-1.5"
+                  aria-label="Remove address"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-500/25 text-xs font-medium text-red-300 hover:bg-red-500/10 shrink-0"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3 h-3 shrink-0" />
+                  <span>Remove</span>
                 </button>
               </div>
             ))}
@@ -950,7 +1060,7 @@ export function SupportAndAboutPage({ mode }: { mode: 'support' | 'about' }) {
           <h2 className="font-display text-xl font-bold text-white mb-4">Send an Inquiry</h2>
           {sent ? (
             <div className="p-5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-sm text-emerald-200 flex items-center gap-3">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <CheckCircle2 className="w-3 h-3 shrink-0" />
               <span>Your message has been logged in our centralized support queue.</span>
             </div>
           ) : (

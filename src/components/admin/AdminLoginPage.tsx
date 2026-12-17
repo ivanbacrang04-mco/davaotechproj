@@ -526,7 +526,7 @@ export function AdminLoginPage() {
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <BrandLogoMark className="w-5 h-5" />
+            <BrandLogoMark className="w-4 h-4" />
             <span className="font-display text-sm sm:text-base font-bold tracking-tight">
               DAVAO TECH BARGAIN
             </span>
@@ -535,7 +535,7 @@ export function AdminLoginPage() {
             onClick={() => navigate('/')}
             className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1"
           >
-            <ArrowLeft className="w-3 h-3" />
+            <ArrowLeft className="w-2.5 h-2.5" />
             Storefront
           </button>
         </div>
@@ -543,14 +543,14 @@ export function AdminLoginPage() {
         <div className="bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-6">
           {checkingBootstrap ? (
             <div className="py-12 text-center space-y-2">
-              <div className="w-6 h-6 border-2 border-[#0088FF] border-t-transparent rounded-full animate-spin mx-auto" />
+              <div className="w-5 h-5 border-2 border-[#0088FF] border-t-transparent rounded-full animate-spin mx-auto" />
               <p className="text-xs text-slate-400">Checking Store Admin account status...</p>
             </div>
           ) : viewMode === 'register' && !bootstrapStatus?.superAdminExists && !bootstrapStatus?.envPasscodeConfigured ? (
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <ShieldCheck className="w-3 h-3" />
                   No Admin Account Yet · Real Gmail Required
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -571,12 +571,12 @@ export function AdminLoginPage() {
               <div className="p-3.5 rounded-xl bg-[#07090E] border border-[#0088FF]/30 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
-                    <MailCheck className="w-3.5 h-3.5 text-[#0088FF]" />
+                    <MailCheck className="w-3 h-3 text-[#0088FF]" />
                     Step 1: Verify Google Gmail
                   </span>
                   {googleProof && (
                     <span className="text-[11px] font-medium text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" />
+                      <CheckCircle2 className="w-2.5 h-2.5" />
                       Verified
                     </span>
                   )}
@@ -679,15 +679,16 @@ export function AdminLoginPage() {
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="Min. 8 characters"
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((v) => !v)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showPassword ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showPassword ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -703,15 +704,16 @@ export function AdminLoginPage() {
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Repeat password"
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-9 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                       />
                       <button
                         type="button"
                         onClick={() => setShowConfirmPassword((v) => !v)}
                         aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showConfirmPassword ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showConfirmPassword ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -732,7 +734,7 @@ export function AdminLoginPage() {
                   disabled={submitting}
                   className="w-full py-2.5 rounded-lg bg-[#0088FF] text-white text-sm font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-2"
                 >
-                  <UserPlus className="w-4 h-4" />
+                  <UserPlus className="w-3 h-3" />
                   {submitting ? 'Verifying & Creating...' : 'Create Admin Account'}
                 </button>
               </form>
@@ -761,7 +763,7 @@ export function AdminLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <KeyRound className="w-3.5 h-3.5" />
+                  <KeyRound className="w-3 h-3" />
                   Admin Password Recovery
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -831,15 +833,16 @@ export function AdminLoginPage() {
                         minLength={8}
                         value={newResetPw}
                         onChange={(e) => setNewResetPw(e.target.value)}
-                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                       />
                       <button
                         type="button"
                         onClick={() => setShowResetPw((v) => !v)}
                         aria-label={showResetPw ? 'Hide password' : 'Show password'}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                       >
-                        {showResetPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {showResetPw ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showResetPw ? 'Hide' : 'Show'}</span>
                       </button>
                     </div>
                   </div>
@@ -870,7 +873,7 @@ export function AdminLoginPage() {
             <>
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#0088FF]">
-                  <Lock className="w-3.5 h-3.5" />
+                  <Lock className="w-3 h-3" />
                   Single Store Admin · Connected Gmail Only
                 </div>
                 <h1 className="font-display text-2xl font-bold text-white">
@@ -895,7 +898,7 @@ export function AdminLoginPage() {
                         }}
                         className="flex-1 py-1.5 px-2.5 rounded bg-white text-[#07090E] font-semibold text-xs hover:bg-slate-200 inline-flex items-center justify-center gap-1.5"
                       >
-                        <MailCheck className="w-3.5 h-3.5 text-[#0088FF]" />
+                        <MailCheck className="w-3 h-3 text-[#0088FF]" />
                         Sign In with Google
                       </button>
                       <button
@@ -912,7 +915,7 @@ export function AdminLoginPage() {
                         }}
                         className="flex-1 py-1.5 px-2.5 rounded border border-white/20 bg-white/5 text-slate-200 font-semibold text-xs hover:bg-white/10 inline-flex items-center justify-center gap-1.5"
                       >
-                        <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                        <KeyRound className="w-3 h-3 text-amber-400" />
                         Set / Reset Password
                       </button>
                     </div>
@@ -927,7 +930,7 @@ export function AdminLoginPage() {
                   onClick={handleGooglePortalLogin}
                   className="w-full py-2.5 px-4 rounded-lg bg-white text-[#07090E] text-sm font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-2 shadow-sm"
                 >
-                  <MailCheck className="w-4 h-4 text-[#0088FF]" />
+                  <MailCheck className="w-3 h-3 text-[#0088FF]" />
                   {connectingGoogle ? 'Verifying Google Gmail...' : 'Continue with Connected Gmail (Google)'}
                 </button>
                 <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
@@ -991,15 +994,16 @@ export function AdminLoginPage() {
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Your store portal password"
-                      className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-10 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg pl-3.5 pr-16 py-2.5 text-sm text-white focus:outline-none focus:border-[#0088FF]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((v) => !v)}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white"
                     >
-                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      {showPassword ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showPassword ? 'Hide' : 'Show'}</span>
                     </button>
                   </div>
                   <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
@@ -1024,7 +1028,7 @@ export function AdminLoginPage() {
                   }}
                   className="w-full py-2.5 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-[#66B8FF] text-sm font-semibold hover:bg-[#0088FF]/20 inline-flex items-center justify-center gap-2"
                 >
-                  <UserPlus className="w-3.5 h-3.5" />
+                  <UserPlus className="w-3 h-3" />
                   Create Admin Account (Real Gmail Required)
                 </button>
               )}

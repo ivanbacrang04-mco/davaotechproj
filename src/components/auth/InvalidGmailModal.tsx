@@ -60,8 +60,8 @@ export function InvalidGmailModal({
       <div className="w-full max-w-md rounded-2xl border border-red-500/40 bg-[#0F131C] shadow-2xl overflow-hidden">
         <div className="px-5 py-4 bg-red-500/12 border-b border-red-500/25 flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-red-500/20 border border-red-500/40 flex items-center justify-center shrink-0">
-              <MailWarning className="w-4 h-4 text-red-400" />
+            <div className="w-7 h-7 rounded-lg bg-red-500/20 border border-red-500/40 flex items-center justify-center shrink-0">
+              <MailWarning className="w-3 h-3 text-red-400" />
             </div>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-wider text-red-300">
@@ -76,9 +76,10 @@ export function InvalidGmailModal({
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3 h-3" />
+            <span>Close</span>
           </button>
         </div>
 
@@ -91,14 +92,14 @@ export function InvalidGmailModal({
           )}
 
           <div className="p-3.5 rounded-xl bg-red-500/8 border border-red-500/25 text-slate-200 leading-relaxed flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="w-3 h-3 text-red-400 shrink-0 mt-0.5" />
             <span>{message}</span>
           </div>
 
           {allowDirectInput && onDirectGmailSubmit && (
             <form onSubmit={handleDirectSubmit} className="rounded-xl bg-[#07090E] border border-[#0088FF]/35 p-3.5 space-y-3">
               <div className="flex items-center gap-2 text-white font-semibold">
-                <MailCheck className="w-4 h-4 text-[#0088FF]" />
+                <MailCheck className="w-3 h-3 text-[#0088FF]" />
                 <span>Direct Verified Gmail Entry (Vercel Fallback)</span>
               </div>
               <p className="text-slate-400 leading-relaxed">
@@ -128,16 +129,16 @@ export function InvalidGmailModal({
 
           <div className="rounded-xl bg-[#07090E] border border-white/10 p-3.5 space-y-2">
             <p className="font-semibold text-white inline-flex items-center gap-1.5">
-              <ShieldAlert className="w-3.5 h-3.5 text-[#0088FF]" />
+              <ShieldAlert className="w-2.5 h-2.5 text-[#0088FF]" />
               Gmail Requirements for Admin &amp; Staff
             </p>
             <ul className="space-y-1.5 text-slate-300">
               <li className="flex items-center gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
                 Must be an active <span className="font-mono text-white">@gmail.com</span> account
               </li>
               <li className="flex items-center gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
                 No dummy, test, or placeholder names (e.g. test, fake, admin)
               </li>
             </ul>

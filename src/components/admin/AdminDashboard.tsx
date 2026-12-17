@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
+  Bike,
   Box,
   Check,
   ChevronDown,
@@ -9,18 +10,28 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  Landmark,
   LayoutDashboard,
+  LocateFixed,
   LogOut,
+  MapPin,
   Menu,
+  Navigation,
   PackageCheck,
   Pencil,
+  Play,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Shield,
   ShoppingBag,
+  Square,
+  Store,
   Trash2,
+  Truck,
   Upload,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -34,8 +45,20 @@ import {
   CartesianGrid,
 } from 'recharts';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
-import { useFirebase } from '../../context/FirebaseContext.tsx';
-import { apiFetch, downloadOrderInvoicePDF, formatPHP, getClientAuthEpoch } from '../../lib/api.ts';
+import {
+  useFirebase,
+  type CloudCatalogProduct,
+  type CloudInventoryLogRecord,
+  type CloudOrderRecord,
+  type CloudPaymentRecord,
+} from '../../context/FirebaseContext.tsx';
+import {
+  apiFetch,
+  downloadOrderInvoicePDF,
+  formatPHP,
+  getClientAuthEpoch,
+  isQuotaExceededError,
+} from '../../lib/api.ts';
 import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
 import {
   clearPendingCloudDeletes,
@@ -59,6 +82,16 @@ import {
 } from '../../lib/storeVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
+import {
+  dispatchGmpQuotaExceeded,
+  GrabStyleTrackingMap,
+  StoreHubLocationMap,
+} from '../maps/DeliveryTrackingMap.tsx';
+import {
+  detectAddressLandmark,
+  resolveFallbackLocationPoint,
+  STORE_ORIGIN,
+} from '../../shared/shipping.ts';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import {
   AdminCustomersModule,
@@ -75,15 +108,156 @@ type AdminTab =
   | 'products'
   | 'inventory'
   | 'orders'
+  | 'tracking'
   | 'payments'
   | 'customers'
   | 'reports'
   | 'staff'
   | 'settings';
 
+const ADMIN_RIDER_STAGES = [
+  'Preparing Dispatch',
+  'Picked Up from Store',
+  'Out for Delivery',
+  'Arriving Soon',
+  'Delivered',
+] as const;
+
+function parseAdminCloudItemsJson(itemsJson?: string): Record<string, unknown>[] {
+  if (!itemsJson) return [];
+  try {
+    const parsed = JSON.parse(itemsJson);
+    return Array.isArray(parsed) ? (parsed as Record<string, unknown>[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function getAdminOrderItemsPreview(o: Record<string, unknown>): string {
+  const items = Array.isArray(o.items) ? (o.items as Record<string, unknown>[]) : [];
+  if (items.length > 0) {
+    return items
+      .map((i) => `${Number(i.quantity || 1)}x ${String(i.product_name || 'Item')}`)
+      .join(', ');
+  }
+  return String(o.items_summary || o.itemsSummary || 'Hardware Order');
+}
+
+function mergeAdminOrdersWithCloud(
+  sqlOrders: Record<string, unknown>[],
+  cloudOrders: CloudOrderRecord[]
+): Record<string, unknown>[] {
+  const byNumber = new Map<string, Record<string, unknown>>();
+  for (const row of sqlOrders) {
+    const num = String(row.order_number || '').trim().toUpperCase();
+    if (!num) continue;
+    const cLat =
+      row.customer_lat !== null && row.customer_lat !== undefined && Number.isFinite(Number(row.customer_lat))
+        ? Number(row.customer_lat)
+        : null;
+    const cLng =
+      row.customer_lng !== null && row.customer_lng !== undefined && Number.isFinite(Number(row.customer_lng))
+        ? Number(row.customer_lng)
+        : null;
+    const landmark =
+      String(row.landmark_label || '').trim() ||
+      detectAddressLandmark({
+        shippingAddress: String(row.shipping_address || ''),
+        city: String(row.city || ''),
+        province: String(row.province || ''),
+        postalCode: String(row.postal_code || ''),
+        lat: cLat,
+        lng: cLng,
+      });
+    byNumber.set(num, { ...row, landmark_label: landmark });
+  }
+
+  for (const c of cloudOrders) {
+    const num = String(c.orderNumber || '').trim().toUpperCase();
+    if (!num) continue;
+    const existing = byNumber.get(num);
+    const parsedItems = parseAdminCloudItemsJson(c.itemsJson);
+    if (existing) {
+      const sqlUpdated = String(existing.rider_updated_at || '');
+      const cloudNewer = c.riderUpdatedAt && (!sqlUpdated || c.riderUpdatedAt > sqlUpdated);
+      byNumber.set(num, {
+        ...existing,
+        landmark_label: c.landmarkLabel || existing.landmark_label || '',
+        customer_lat: existing.customer_lat ?? (c.hasCustomerCoords ? c.customerLat : null),
+        customer_lng: existing.customer_lng ?? (c.hasCustomerCoords ? c.customerLng : null),
+        rider_lat: cloudNewer && c.hasRiderCoords ? c.riderLat : existing.rider_lat ?? (c.hasRiderCoords ? c.riderLat : null),
+        rider_lng: cloudNewer && c.hasRiderCoords ? c.riderLng : existing.rider_lng ?? (c.hasRiderCoords ? c.riderLng : null),
+        rider_name: cloudNewer && c.riderName ? c.riderName : existing.rider_name || c.riderName,
+        rider_phone: cloudNewer && c.riderPhone ? c.riderPhone : existing.rider_phone || c.riderPhone,
+        rider_status: cloudNewer && c.riderStatus ? c.riderStatus : existing.rider_status || c.riderStatus,
+        rider_updated_at: cloudNewer ? c.riderUpdatedAt : existing.rider_updated_at || c.riderUpdatedAt,
+        order_status: cloudNewer && c.orderStatus ? c.orderStatus : existing.order_status,
+        carrier: existing.carrier || c.carrier,
+        tracking_number: existing.tracking_number || c.trackingNumber,
+        items:
+          Array.isArray(existing.items) && existing.items.length > 0 ? existing.items : parsedItems,
+      });
+    } else {
+      byNumber.set(num, {
+        id: 0,
+        is_cloud_only: true,
+        order_number: num,
+        customer_name: c.customerName,
+        customer_email: c.customerEmail,
+        customer_phone: c.customerPhone,
+        shipping_address: c.shippingAddress,
+        city: c.city,
+        province: c.province,
+        postal_code: c.postalCode,
+        landmark_label:
+          c.landmarkLabel ||
+          detectAddressLandmark({
+            shippingAddress: c.shippingAddress,
+            city: c.city,
+            province: c.province,
+            postalCode: c.postalCode,
+            lat: c.hasCustomerCoords ? c.customerLat : null,
+            lng: c.hasCustomerCoords ? c.customerLng : null,
+          }),
+        order_notes: c.orderNotes,
+        items_summary: c.itemsSummary,
+        items: parsedItems,
+        subtotal_centavos: c.subtotalCentavos,
+        discount_centavos: c.discountCentavos,
+        shipping_fee_centavos: c.shippingFeeCentavos,
+        total_centavos: c.totalCentavos,
+        order_status: c.orderStatus,
+        payment_status: c.paymentStatus,
+        payment_method: c.paymentMethod,
+        shipping_method: c.shippingMethod,
+        carrier: c.carrier,
+        tracking_number: c.trackingNumber,
+        estimated_delivery: c.estimatedDelivery,
+        customer_lat: c.hasCustomerCoords ? c.customerLat : null,
+        customer_lng: c.hasCustomerCoords ? c.customerLng : null,
+        rider_lat: c.hasRiderCoords ? c.riderLat : null,
+        rider_lng: c.hasRiderCoords ? c.riderLng : null,
+        rider_heading: c.riderHeading,
+        rider_name: c.riderName,
+        rider_phone: c.riderPhone,
+        rider_status: c.riderStatus,
+        rider_updated_at: c.riderUpdatedAt,
+        created_at: c.createdAtIso,
+      });
+    }
+  }
+
+  return Array.from(byNumber.values()).sort((a, b) =>
+    String(b.created_at || '').localeCompare(String(a.created_at || ''))
+  );
+}
+
 export function AdminDashboard() {
   const { user, authRestoring, logoutSession, navigate, notify, refreshSettings } = useApp();
   const {
+    firebaseUser,
+    firestoreConnected,
+    loginWithGoogle,
     isBootstrapAdmin,
     cloudStaffAccounts,
     syncStaffAccountsToCloud,
@@ -97,12 +271,39 @@ export function AdminDashboard() {
     syncStoreContactToCloud,
   } = useFirebase();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [focusedTrackingOrderNumber, setFocusedTrackingOrderNumber] = useState<string | null>(null);
+  const [connectingCloudDb, setConnectingCloudDb] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
   const [selectedNotifIds, setSelectedNotifIds] = useState<number[]>([]);
   const [deletingNotifs, setDeletingNotifs] = useState(false);
+
+  const handleQuickConnectCloudDb = async () => {
+    if (connectingCloudDb) return;
+    setConnectingCloudDb(true);
+    try {
+      const fbUser = await loginWithGoogle();
+      const adminVault = getAdminVault();
+      if (adminVault?.adminSnapshot) {
+        await syncAdminAccountToCloud(
+          {
+            fullName: adminVault.fullName,
+            username: adminVault.username,
+            email: adminVault.email,
+            adminSnapshot: adminVault.adminSnapshot,
+          },
+          fbUser
+        ).catch(() => false);
+      }
+      notify(`Cloud Database connected (${fbUser.email || 'Google'}).`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Google Cloud DB sign-in cancelled.', 'error');
+    } finally {
+      setConnectingCloudDb(false);
+    }
+  };
 
   const loadNotifications = () => {
     if (!user || user.role === 'Customer') return;
@@ -449,7 +650,7 @@ export function AdminDashboard() {
     return (
       <div className="min-h-screen bg-[#07090E] text-[#F4F6FA] flex items-center justify-center px-4">
         <div className="max-w-md w-full bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-4 text-center">
-          <Shield className="w-5 h-5 text-emerald-400 mx-auto" />
+          <Shield className="w-4 h-4 text-emerald-400 mx-auto" />
           <h1 className="font-display text-xl font-bold text-white">Admin Console Restricted</h1>
           <p className="text-xs text-slate-400">
             Your account (<strong>{user.role}</strong>) uses the dedicated Staff Operations Portal instead of the Store Admin Console.
@@ -484,6 +685,7 @@ export function AdminDashboard() {
     { id: 'products', label: 'Products', icon: Box, perm: 'products.manage' },
     { id: 'inventory', label: 'Inventory', icon: PackageCheck, perm: 'inventory.manage' },
     { id: 'orders', label: 'Orders', icon: ShoppingBag, perm: 'orders.manage' },
+    { id: 'tracking', label: 'Live Tracking', icon: Navigation, perm: 'orders.manage' },
     { id: 'payments', label: 'Payments', icon: CreditCard, perm: 'payments.view' },
     { id: 'customers', label: 'Customers', icon: Users, perm: 'customers.manage' },
     { id: 'reports', label: 'Reports', icon: FileSpreadsheet, perm: 'reports.export' },
@@ -571,27 +773,28 @@ export function AdminDashboard() {
 
       {/* Sidebar (Sticky / Fixed Viewport Height - Non-Scrollable Menu) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 h-dvh w-64 bg-[#0B0E16] border-r border-white/10 flex flex-col shrink-0 transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 h-dvh w-60 bg-[#0B0E16] border-r border-white/10 flex flex-col shrink-0 transition-transform lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="h-14 px-5 border-b border-white/10 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2.5">
-            <BrandLogoMark className="w-5 h-5" />
-            <span className="font-display text-sm font-bold tracking-tight text-white">
+        <div className="h-11 px-4 border-b border-white/10 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2">
+            <BrandLogoMark className="w-4 h-4" />
+            <span className="font-display text-xs font-bold tracking-tight text-white">
               DTB ADMIN CONSOLE
             </span>
           </div>
           <button
             onClick={() => setSidebarOpen(false)}
             aria-label="Close admin menu"
-            className="lg:hidden text-slate-400 hover:text-white"
+            className="lg:hidden inline-flex items-center gap-1 px-2 py-1 rounded border border-white/10 text-[11px] font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-3 h-3" />
+            <span>Close</span>
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-2.5 flex flex-col justify-start gap-0.5 overflow-hidden">
+        <nav className="flex-1 min-h-0 overflow-y-auto px-2.5 py-2 flex flex-col justify-start gap-0.5">
           {allowedNav.map((item) => (
             <button
               key={item.id}
@@ -599,27 +802,27 @@ export function AdminDashboard() {
                 setActiveTab(item.id);
                 setSidebarOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === item.id
                   ? 'bg-[#0088FF] text-white'
                   : 'text-slate-300 hover:bg-white/5 hover:text-white'
               }`}
             >
-              <item.icon className="w-3.5 h-3.5 shrink-0" />
+              <item.icon className="w-3 h-3 shrink-0" />
               {item.label}
             </button>
           ))}
         </nav>
 
-        <div className="p-3 border-t border-white/10 space-y-1.5 shrink-0 bg-[#0B0E16]">
+        <div className="p-2.5 border-t border-white/10 space-y-1 shrink-0 bg-[#0B0E16]">
           <button
             onClick={() => {
               setSidebarOpen(false);
               navigate('/');
             }}
-            className="w-full px-3 py-2 rounded-lg border border-white/15 bg-[#12161E] text-xs font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 hover:bg-white/5 inline-flex items-center justify-center gap-2"
+            className="w-full px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#12161E] text-[11px] font-medium text-slate-200 hover:text-white hover:border-[#0088FF]/50 hover:bg-white/5 inline-flex items-center justify-center gap-1.5"
           >
-            <ExternalLink className="w-3 h-3 text-[#0088FF]" />
+            <ExternalLink className="w-2.5 h-2.5 text-[#0088FF]" />
             View Storefront
           </button>
           <button
@@ -627,9 +830,9 @@ export function AdminDashboard() {
               logoutSession();
               navigate('/admin/login');
             }}
-            className="w-full px-3 py-2 rounded-lg border border-red-500/25 bg-red-500/5 text-xs font-medium text-red-300 hover:bg-red-500/15 inline-flex items-center justify-center gap-2"
+            className="w-full px-2.5 py-1.5 rounded-lg border border-red-500/25 bg-red-500/5 text-[11px] font-medium text-red-300 hover:bg-red-500/15 inline-flex items-center justify-center gap-1.5"
           >
-            <LogOut className="w-3 h-3" />
+            <LogOut className="w-2.5 h-2.5" />
             Log Out
           </button>
         </div>
@@ -637,14 +840,15 @@ export function AdminDashboard() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="min-h-14 py-2 px-3 sm:px-8 border-b border-white/10 bg-[#0A0D14] flex flex-wrap items-center justify-between gap-2 sticky top-0 z-30">
+        <header className="min-h-11 py-1.5 px-3 sm:px-6 border-b border-white/10 bg-[#0A0D14] flex flex-wrap items-center justify-between gap-2 sticky top-0 z-30">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               onClick={() => setSidebarOpen(true)}
               aria-label="Open admin menu"
-              className="lg:hidden p-1.5 rounded-lg text-slate-300 hover:bg-white/5 shrink-0"
+              className="lg:hidden inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/15 bg-[#0F131C] text-xs font-medium text-slate-200 hover:text-white hover:bg-white/5 shrink-0 whitespace-nowrap"
             >
-              <Menu className="w-3.5 h-3.5" />
+              <Menu className="w-3 h-3 shrink-0" />
+              <span>Menu</span>
             </button>
             <div className="text-xs text-slate-400 truncate">
               Admin /{' '}
@@ -653,14 +857,34 @@ export function AdminDashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <div className="hidden md:block relative">
-              <Search className="w-3 h-3 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            {firebaseUser?.emailVerified && isBootstrapAdmin ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-[11px] font-medium text-emerald-300 whitespace-nowrap shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                <span className="hidden sm:inline">
+                  {firestoreConnected === false ? 'Cloud Connecting' : 'Cloud DB Synced'}
+                </span>
+                <span className="sm:hidden">Cloud</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={connectingCloudDb}
+                onClick={() => void handleQuickConnectCloudDb()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-[11px] font-semibold text-[#60B4FF] hover:bg-[#0088FF]/20 whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#0088FF]" />
+                <span>{connectingCloudDb ? 'Connecting...' : 'Connect Cloud DB'}</span>
+              </button>
+            )}
+
+            <div className="hidden lg:block relative">
+              <Search className="w-2.5 h-2.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={globalSearch}
                 onChange={(e) => setGlobalSearch(e.target.value)}
                 placeholder="Filter current table..."
-                className="bg-[#0F131C] border border-white/12 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white w-48 lg:w-52"
+                className="bg-[#0F131C] border border-white/12 rounded-lg pl-7 pr-3 py-1.5 text-xs text-white w-48 lg:w-52"
               />
             </div>
 
@@ -668,14 +892,12 @@ export function AdminDashboard() {
               <button
                 onClick={() => setNotifOpen((v) => !v)}
                 aria-label="Admin notifications"
-                className="p-2 rounded-lg text-slate-300 hover:bg-white/5 relative"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-white/15 bg-[#0F131C] text-xs font-medium text-slate-200 hover:text-white hover:bg-white/5 whitespace-nowrap shrink-0"
               >
-                <Bell className="w-3.5 h-3.5" />
-                {unreadCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 text-[10px] font-mono text-[#0088FF]">
-                    {unreadCount}
-                  </span>
-                )}
+                <Bell className="w-3 h-3 text-[#0088FF] shrink-0" />
+                <span className="tabular-nums">
+                  Alerts{unreadCount > 0 ? ` (${unreadCount})` : ''}
+                </span>
               </button>
               {notifOpen && (
                 <div className="fixed left-4 right-4 top-16 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-[#0F131C] border border-white/15 rounded-xl shadow-2xl p-3.5 sm:p-4 z-50 space-y-2.5">
@@ -707,7 +929,7 @@ export function AdminDashboard() {
                           onClick={handleDeleteSelectedNotifs}
                           className="px-2 py-1 rounded border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-2.5 h-2.5" />
                           {allNotifsSelected
                             ? 'Delete All'
                             : `Delete (${selectedNotifIds.length})`}
@@ -770,9 +992,10 @@ export function AdminDashboard() {
                               onClick={() => handleDeleteSingleNotif(nid)}
                               title="Delete notification"
                               aria-label={`Delete ${String(n.title)}`}
-                              className="p-1 rounded text-slate-400 hover:text-red-400 hover:bg-red-500/10 shrink-0 disabled:opacity-40"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-500/25 text-[11px] font-medium text-red-300 hover:bg-red-500/10 shrink-0 disabled:opacity-40 whitespace-nowrap"
                             >
-                              <Trash2 className="w-3 h-3" />
+                              <Trash2 className="w-2.5 h-2.5 shrink-0" />
+                              <span>Delete</span>
                             </button>
                           </div>
                         );
@@ -783,7 +1006,7 @@ export function AdminDashboard() {
               )}
             </div>
 
-            <div className="text-right hidden xl:block">
+            <div className="text-right hidden md:block">
               <p className="text-xs font-semibold text-white">{user.fullName}</p>
               <p className="text-[11px] text-[#0088FF]">{user.role}</p>
             </div>
@@ -791,24 +1014,38 @@ export function AdminDashboard() {
           </div>
         </header>
 
-        <div className="md:hidden px-3 py-2 border-b border-white/8 bg-[#0A0D14]">
+        <div className="lg:hidden px-3 py-1.5 border-b border-white/8 bg-[#0A0D14]">
           <div className="relative">
-            <Search className="w-3 h-3 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-2.5 h-2.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={globalSearch}
               onChange={(e) => setGlobalSearch(e.target.value)}
               placeholder="Search products, stock, or orders..."
-              className="w-full bg-[#0F131C] border border-white/12 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white"
+              className="w-full bg-[#0F131C] border border-white/12 rounded-lg pl-7 pr-3 py-1.5 text-xs text-white"
             />
           </div>
         </div>
 
-        <main className="flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto min-w-0">
+        <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto min-w-0">
           {activeTab === 'overview' && <AdminOverviewModule onNavigateTab={setActiveTab} />}
           {activeTab === 'products' && <AdminProductsModule searchFilter={globalSearch} />}
           {activeTab === 'inventory' && <AdminInventoryModule searchFilter={globalSearch} />}
-          {activeTab === 'orders' && <AdminOrdersModule searchFilter={globalSearch} />}
+          {activeTab === 'orders' && (
+            <AdminOrdersModule
+              searchFilter={globalSearch}
+              onOpenTracking={(orderNumber) => {
+                if (orderNumber) setFocusedTrackingOrderNumber(orderNumber);
+                setActiveTab('tracking');
+              }}
+            />
+          )}
+          {activeTab === 'tracking' && (
+            <AdminTrackingModule
+              searchFilter={globalSearch}
+              focusedOrderNumber={focusedTrackingOrderNumber}
+            />
+          )}
           {activeTab === 'payments' && (
             <AdminPaymentsModule
               canVerify={hasPerm('payments.verify')}
@@ -826,7 +1063,8 @@ export function AdminDashboard() {
 }
 
 function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) => void }) {
-  const [overview, setOverview] = useState<{
+  const { cloudOrders, cloudPayments, cloudCatalog } = useFirebase();
+  const [sqlOverview, setSqlOverview] = useState<{
     kpis: Record<string, number>;
     charts: {
       dailySales: { period: string; revenue_centavos: number; order_count: number }[];
@@ -839,10 +1077,18 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
     topProducts: Record<string, unknown>[];
     inventoryAlerts: Record<string, unknown>[];
   } | null>(null);
+  const [sqlLoaded, setSqlLoaded] = useState(false);
   const [chartHorizon, setChartHorizon] = useState<'dailySales' | 'weeklySales' | 'monthlySales' | 'yearlySales'>('dailySales');
 
   const loadOverview = () => {
-    apiFetch<typeof overview>('/api/admin/overview').then(setOverview).catch(() => {});
+    apiFetch<typeof sqlOverview>('/api/admin/overview')
+      .then((res) => {
+        setSqlOverview(res);
+        setSqlLoaded(true);
+      })
+      .catch(() => {
+        setSqlLoaded(true);
+      });
   };
 
   useEffect(() => {
@@ -850,6 +1096,177 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
   }, []);
 
   useLiveSync(['products', 'inventory', 'orders', 'payments'], loadOverview);
+
+  const overview = useMemo(() => {
+    if (!sqlLoaded && cloudOrders.length === 0 && cloudCatalog.length === 0 && cloudPayments.length === 0) {
+      return null;
+    }
+
+    const mergedOrders = mergeAdminOrdersWithCloud(sqlOverview?.recentOrders || [], cloudOrders);
+    const hasMoreCloudOrders = cloudOrders.length > Number(sqlOverview?.kpis?.totalOrders || 0);
+
+    const paymentMap = new Map<string, Record<string, unknown>>();
+    for (const p of sqlOverview?.recentPayments || []) {
+      const ref = String(p.transaction_ref || p.order_number || p.id || '');
+      if (ref) paymentMap.set(ref, p);
+    }
+    for (const cp of cloudPayments as CloudPaymentRecord[]) {
+      const ref = cp.transactionRef || cp.orderNumber || cp.paymentId;
+      if (!ref || paymentMap.has(ref)) continue;
+      paymentMap.set(ref, {
+        id: cp.paymentId,
+        transaction_ref: cp.transactionRef,
+        order_number: cp.orderNumber,
+        customer_name: cp.customerName,
+        payment_method: cp.paymentMethod,
+        amount_centavos: cp.amountCentavos,
+        status: cp.status,
+        created_at: cp.createdAtIso,
+      });
+    }
+    const mergedPaymentsList = Array.from(paymentMap.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+
+    const paidOrders = cloudOrders.filter(
+      (o) =>
+        o.paymentStatus === 'Paid' ||
+        o.orderStatus === 'Delivered' ||
+        o.orderStatus === 'Paid' ||
+        o.orderStatus === 'Processing'
+    );
+    const cloudRevenueCentavos = paidOrders.reduce((s, o) => s + Number(o.totalCentavos || 0), 0);
+    const cloudCustomerCount = new Set(
+      cloudOrders.map((o) => String(o.customerEmail || '').trim().toLowerCase()).filter(Boolean)
+    ).size;
+    const cloudUnitsSold = paidOrders.reduce((sum, o) => {
+      const items = parseAdminCloudItemsJson(o.itemsJson);
+      return sum + items.reduce((q, it) => q + Number(it.quantity || 1), 0);
+    }, 0);
+
+    const kpis: Record<string, number> =
+      sqlOverview && !hasMoreCloudOrders && Number(sqlOverview.kpis.totalProducts || 0) >= cloudCatalog.length
+        ? sqlOverview.kpis
+        : {
+            totalRevenueCentavos: Math.max(
+              Number(sqlOverview?.kpis?.totalRevenueCentavos || 0),
+              cloudRevenueCentavos
+            ),
+            totalOrders: Math.max(Number(sqlOverview?.kpis?.totalOrders || 0), cloudOrders.length),
+            totalCustomers: Math.max(
+              Number(sqlOverview?.kpis?.totalCustomers || 0),
+              cloudCustomerCount
+            ),
+            totalProducts: Math.max(
+              Number(sqlOverview?.kpis?.totalProducts || 0),
+              cloudCatalog.length
+            ),
+            totalUnitsSold: Math.max(
+              Number(sqlOverview?.kpis?.totalUnitsSold || 0),
+              cloudUnitsSold
+            ),
+            pendingOrders: Math.max(
+              Number(sqlOverview?.kpis?.pendingOrders || 0),
+              cloudOrders.filter(
+                (o) => !['Delivered', 'Cancelled', 'Refunded'].includes(o.orderStatus)
+              ).length
+            ),
+            pendingPayments: Math.max(
+              Number(sqlOverview?.kpis?.pendingPayments || 0),
+              cloudPayments.filter((p) => p.status === 'Pending').length
+            ),
+            successfulPayments: Math.max(
+              Number(sqlOverview?.kpis?.successfulPayments || 0),
+              cloudPayments.filter((p) => p.status === 'Paid').length
+            ),
+            failedPayments: Math.max(
+              Number(sqlOverview?.kpis?.failedPayments || 0),
+              cloudPayments.filter((p) => p.status === 'Failed').length
+            ),
+            lowStockProducts: Math.max(
+              Number(sqlOverview?.kpis?.lowStockProducts || 0),
+              cloudCatalog.filter((c) => Number(c.stockQty) <= 5).length
+            ),
+          };
+
+    const buildSeries = (keyFn: (iso: string) => string) => {
+      const map = new Map<string, { period: string; revenue_centavos: number; order_count: number }>();
+      for (const o of cloudOrders) {
+        if (o.orderStatus === 'Cancelled' || o.orderStatus === 'Refunded') continue;
+        const period = keyFn(o.createdAtIso || new Date().toISOString());
+        const existing = map.get(period) || { period, revenue_centavos: 0, order_count: 0 };
+        existing.revenue_centavos += Number(o.totalCentavos || 0);
+        existing.order_count += 1;
+        map.set(period, existing);
+      }
+      return Array.from(map.values()).sort((a, b) => a.period.localeCompare(b.period));
+    };
+
+    const useCloudCharts = !sqlOverview || hasMoreCloudOrders || (sqlOverview.charts.dailySales || []).length === 0;
+    const charts = useCloudCharts
+      ? {
+          dailySales: buildSeries((iso) => iso.slice(0, 10)),
+          weeklySales: buildSeries((iso) => {
+            const d = new Date(iso);
+            if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+            const jan1 = new Date(d.getFullYear(), 0, 1);
+            const wk = Math.ceil((((d.getTime() - jan1.getTime()) / 86400000) + jan1.getDay() + 1) / 7);
+            return `${d.getFullYear()}-W${String(wk).padStart(2, '0')}`;
+          }),
+          monthlySales: buildSeries((iso) => iso.slice(0, 7)),
+          yearlySales: buildSeries((iso) => iso.slice(0, 4)),
+        }
+      : sqlOverview.charts;
+
+    const topProductMap = new Map<string, Record<string, unknown>>();
+    for (const tp of sqlOverview?.topProducts || []) {
+      topProductMap.set(String(tp.sku || tp.product_name), tp);
+    }
+    if (topProductMap.size === 0) {
+      for (const o of paidOrders) {
+        for (const it of parseAdminCloudItemsJson(o.itemsJson)) {
+          const skuKey = String(it.sku || it.product_name || '');
+          if (!skuKey) continue;
+          const prev = topProductMap.get(skuKey) || {
+            sku: skuKey,
+            product_name: String(it.product_name || skuKey),
+            units_sold: 0,
+            revenue_centavos: 0,
+          };
+          prev.units_sold = Number(prev.units_sold || 0) + Number(it.quantity || 1);
+          prev.revenue_centavos =
+            Number(prev.revenue_centavos || 0) + Number(it.line_total_centavos || 0);
+          topProductMap.set(skuKey, prev);
+        }
+      }
+    }
+
+    const alertMap = new Map<string, Record<string, unknown>>();
+    for (const al of sqlOverview?.inventoryAlerts || []) {
+      alertMap.set(String(al.sku || al.id || al.name), al);
+    }
+    for (const c of cloudCatalog as CloudCatalogProduct[]) {
+      if (Number(c.stockQty) <= 5 && !alertMap.has(c.sku)) {
+        alertMap.set(c.sku, {
+          id: c.productId,
+          sku: c.sku,
+          name: c.name,
+          stock_qty: c.stockQty,
+        });
+      }
+    }
+
+    return {
+      kpis,
+      charts,
+      recentOrders: mergedOrders.slice(0, 8),
+      recentPayments: mergedPaymentsList.slice(0, 8),
+      topProducts: Array.from(topProductMap.values())
+        .sort((a, b) => Number(b.revenue_centavos || 0) - Number(a.revenue_centavos || 0))
+        .slice(0, 6),
+      inventoryAlerts: Array.from(alertMap.values()).slice(0, 8),
+    };
+  }, [sqlLoaded, sqlOverview, cloudOrders, cloudPayments, cloudCatalog]);
 
   if (!overview) {
     return <div className="text-sm text-slate-400">Loading real-time store metrics...</div>;
@@ -902,7 +1319,7 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
       <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <BarChart3 className="w-3.5 h-3.5 text-[#0088FF]" />
+            <BarChart3 className="w-3 h-3 text-[#0088FF]" />
             <h2 className="font-display text-base font-semibold text-white">
               Revenue Analytics (PHP)
             </h2>
@@ -951,11 +1368,19 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
       {/* Recent Orders & Payments + Top Products & Alerts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-3">
             <h3 className="text-sm font-semibold text-white">Recent Orders</h3>
-            <button onClick={() => onNavigateTab('orders')} className="text-xs text-[#0088FF] hover:underline">
-              Manage Orders
-            </button>
+            <div className="flex items-center gap-3">
+              <button
+                onClick={() => onNavigateTab('tracking')}
+                className="text-xs text-[#00B14F] hover:underline font-medium"
+              >
+                Live Tracking →
+              </button>
+              <button onClick={() => onNavigateTab('orders')} className="text-xs text-[#0088FF] hover:underline">
+                Manage Orders
+              </button>
+            </div>
           </div>
           {overview.recentOrders.map((o) => (
             <div key={String(o.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
@@ -1045,11 +1470,14 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     cloudCatalog,
     syncSingleProductToCloudCatalog,
     deleteProductsFromCloudCatalog,
+    syncCategoriesToCloud,
+    deleteCategoryFromCloud,
   } = useFirebase();
-  const [products, setProducts] = useState<Record<string, unknown>[]>([]);
+  const [sqlProducts, setSqlProducts] = useState<Record<string, unknown>[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [deletingProductId, setDeletingProductId] = useState<number | null>(null);
+  const [editingCloudId, setEditingCloudId] = useState<string | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<number | string | null>(null);
 
   const [catModalOpen, setCatModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -1106,11 +1534,54 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
             ? { ...r, primary_image: bestImg }
             : r;
         });
-        setProducts(healed);
+        setSqlProducts(healed);
         upsertAdminCatalogVault(healed);
       })
       .catch(() => {});
   };
+
+  const products = useMemo(() => {
+    const deletedMap = getCatalogDeletedMap();
+    const bySku = new Map<string, Record<string, unknown>>();
+    for (const p of sqlProducts) {
+      const skuUpper = String(p.sku || '').trim().toUpperCase();
+      if (skuUpper) bySku.set(skuUpper, p);
+    }
+    for (const c of cloudCatalog) {
+      const docKey = deriveProductDocId(c.productId || c.id);
+      const skuUpper = String(c.sku || '').trim().toUpperCase();
+      const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
+      if ((docKey in deletedMap) || (skuKey in deletedMap)) continue;
+      if (skuUpper && bySku.has(skuUpper)) continue;
+      const numericId = Number(c.productId);
+      const parsedIds = (c.categoryIdsCsv || '')
+        .split(',')
+        .map((n) => Number(n.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      bySku.set(skuUpper || c.productId, {
+        id: Number.isFinite(numericId) && numericId > 0 ? numericId : c.productId,
+        cloud_id: c.productId,
+        name: c.name,
+        slug: c.slug,
+        sku: c.sku,
+        brand_id: c.brandId || 1,
+        brand_name: c.brandName || 'Davao Tech Bargain',
+        category_id: c.categoryId || parsedIds[0] || 1,
+        category_ids: parsedIds.length > 0 ? parsedIds : [c.categoryId || 1],
+        category_name: c.categoryName || 'Hardware',
+        model: c.model,
+        description: c.description,
+        warranty_info: c.warrantyInfo,
+        price_centavos: c.priceCentavos,
+        sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
+        stock_qty: c.stockQty,
+        status: c.status,
+        is_featured: c.isFeatured ? 1 : 0,
+        primary_image: c.primaryImageUrl,
+      });
+    }
+    return Array.from(bySku.values());
+  }, [sqlProducts, cloudCatalog]);
 
   useEffect(() => {
     load();
@@ -1129,6 +1600,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   const openCreate = () => {
     setEditingId(null);
+    setEditingCloudId(null);
     setName('');
     setSku('');
     setBrandId(brands[0]?.id || 1);
@@ -1148,7 +1620,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   };
 
   const openEdit = (p: Record<string, unknown>) => {
-    setEditingId(Number(p.id));
+    const numId = Number(p.id);
+    setEditingId(Number.isFinite(numId) && numId > 0 ? numId : null);
+    setEditingCloudId(p.cloud_id ? String(p.cloud_id) : null);
     setName(String(p.name));
     setSku(String(p.sku));
     setBrandId(Number(p.brand_id));
@@ -1230,65 +1704,77 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           .map((c) => c.name)
           .join(', ') || 'Laptops';
 
-      let savedId = editingId || 0;
+      let savedId: number | string = editingId || editingCloudId || 0;
       let savedSlug = '';
       let savedImageUrl = imageUrl.trim();
+      let savedInSql = false;
 
       if (editingId) {
-        const res = await apiFetch<{ id?: number; sku?: string; imageUrl?: string }>(
-          `/api/admin/products/${editingId}`,
-          {
-            method: 'PUT',
-            body: JSON.stringify({
-              name,
-              sku: cleanSku,
-              brandId,
-              categoryId: categoryIds[0],
-              categoryIds,
-              model,
-              pricePeso: Number(pricePeso),
-              salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-              stockQty: Number(stockQty),
-              warrantyInfo,
-              status,
-              isFeatured,
-              imageUrl: savedImageUrl,
-              description,
-            }),
-          }
-        );
-        savedId = res.id || editingId;
-        savedImageUrl = res.imageUrl || savedImageUrl;
-        const existingRow = products.find((p) => Number(p.id) === savedId);
-        savedSlug = String(existingRow?.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`);
-        notify('Product updated permanently.', 'success');
-      } else {
-        const res = await apiFetch<{ id: number; sku?: string; slug?: string; imageUrl?: string }>(
-          '/api/admin/products',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              name,
-              sku: cleanSku,
-              brandId,
-              categoryId: categoryIds[0],
-              categoryIds,
-              model,
-              pricePeso: Number(pricePeso),
-              salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-              stockQty: Number(stockQty),
-              warrantyInfo,
-              status,
-              isFeatured,
-              imageUrl: savedImageUrl,
-              description,
-            }),
-          }
-        );
-        savedId = res.id;
-        savedSlug = res.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`;
-        savedImageUrl = res.imageUrl || savedImageUrl;
-        notify('Product created permanently.', 'success');
+        try {
+          const res = await apiFetch<{ id?: number; sku?: string; imageUrl?: string }>(
+            `/api/admin/products/${editingId}`,
+            {
+              method: 'PUT',
+              body: JSON.stringify({
+                name,
+                sku: cleanSku,
+                brandId,
+                categoryId: categoryIds[0],
+                categoryIds,
+                model,
+                pricePeso: Number(pricePeso),
+                salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+                stockQty: Number(stockQty),
+                warrantyInfo,
+                status,
+                isFeatured,
+                imageUrl: savedImageUrl,
+                description,
+              }),
+            }
+          );
+          savedId = res.id || editingId;
+          savedImageUrl = res.imageUrl || savedImageUrl;
+          const existingRow = products.find((p) => Number(p.id) === Number(savedId));
+          savedSlug = String(existingRow?.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`);
+          savedInSql = true;
+        } catch {
+          savedInSql = false;
+        }
+      }
+
+      if (!savedInSql) {
+        try {
+          const res = await apiFetch<{ id: number; sku?: string; slug?: string; imageUrl?: string }>(
+            '/api/admin/products',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                name,
+                sku: cleanSku,
+                brandId,
+                categoryId: categoryIds[0],
+                categoryIds,
+                model,
+                pricePeso: Number(pricePeso),
+                salePricePeso: salePricePeso ? Number(salePricePeso) : null,
+                stockQty: Number(stockQty),
+                warrantyInfo,
+                status,
+                isFeatured,
+                imageUrl: savedImageUrl,
+                description,
+              }),
+            }
+          );
+          savedId = res.id;
+          savedSlug = res.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`;
+          savedImageUrl = res.imageUrl || savedImageUrl;
+          savedInSql = true;
+        } catch {
+          savedSlug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`;
+          if (!savedId) savedId = cleanSku;
+        }
       }
 
       clearCatalogDeletedTombstone(savedId, cleanSku);
@@ -1315,9 +1801,21 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         },
       ]);
 
+      let syncedToCloud = false;
       if (isBootstrapAdmin && vaultEntries[0]) {
-        void syncSingleProductToCloudCatalog(vaultEntries[0]).catch(() => false);
+        syncedToCloud = await syncSingleProductToCloudCatalog(vaultEntries[0]).catch(() => false);
       }
+
+      if (!savedInSql && !syncedToCloud) {
+        throw new Error('Unable to save product to local or cloud database.');
+      }
+
+      notify(
+        editingId || editingCloudId
+          ? 'Product updated permanently.'
+          : 'Product created permanently.',
+        'success'
+      );
 
       setCatPickerOpen(false);
       setModalOpen(false);
@@ -1331,18 +1829,30 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   const handleDeleteProduct = async (p: Record<string, unknown>) => {
     const pid = Number(p.id);
-    if (!Number.isFinite(pid) || deletingProductId === pid) return;
-    setDeletingProductId(pid);
+    const hasNumId = Number.isFinite(pid) && pid > 0;
+    const keyId = hasNumId ? pid : String(p.cloud_id || p.id || p.sku || '');
+    if (!keyId || deletingProductId === keyId) return;
+    setDeletingProductId(keyId);
     try {
-      const res = await apiFetch<{ message: string; sku?: string }>(`/api/admin/products/${pid}`, {
-        method: 'DELETE',
-      });
-      const deletedKeys = markCatalogDeletedInVault(pid, String(res.sku || p.sku || ''));
+      let msg = 'Product deleted from catalog.';
+      let deletedSku = String(p.sku || '');
+      if (hasNumId) {
+        try {
+          const res = await apiFetch<{ message: string; sku?: string }>(`/api/admin/products/${pid}`, {
+            method: 'DELETE',
+          });
+          msg = res.message || msg;
+          deletedSku = String(res.sku || deletedSku);
+        } catch {
+          // continue to tombstone & cloud delete
+        }
+      }
+      const deletedKeys = markCatalogDeletedInVault(keyId, deletedSku);
       if (isBootstrapAdmin && deletedKeys.length > 0) {
         await deleteProductsFromCloudCatalog(deletedKeys).catch(() => {});
         clearPendingCatalogCloudDeletes(deletedKeys);
       }
-      notify(res.message, 'info');
+      notify(msg, 'info');
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete product.', 'error');
@@ -1359,6 +1869,20 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setCatModalOpen(true);
   };
 
+  const syncLatestCategoriesIfBootstrap = async () => {
+    if (!isBootstrapAdmin) return;
+    try {
+      const latest = await apiFetch<
+        Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
+      >('/api/categories');
+      if (Array.isArray(latest) && latest.length > 0) {
+        await syncCategoriesToCloud(latest).catch(() => 0);
+      }
+    } catch {
+      // ignore cloud sync transient error
+    }
+  };
+
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newCatName.trim();
@@ -1373,6 +1897,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         }
       );
       await refreshCategories();
+      await syncLatestCategoriesIfBootstrap();
       if (modalOpen) {
         setCategoryIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
       }
@@ -1395,6 +1920,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         body: JSON.stringify({ name: trimmed, parentGroup: editingCatGroup }),
       });
       await refreshCategories();
+      await syncLatestCategoriesIfBootstrap();
       load();
       setEditingCatId(null);
       notify('Category updated.', 'success');
@@ -1413,6 +1939,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         method: 'DELETE',
       });
       await refreshCategories();
+      if (isBootstrapAdmin) {
+        await deleteCategoryFromCloud(cid).catch(() => {});
+      }
       setCategoryIds((prev) => {
         const next = prev.filter((id) => id !== cid);
         if (next.length > 0) return next;
@@ -1451,23 +1980,23 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
             onClick={openCategoryManager}
             className="px-3.5 py-2 rounded-lg border border-white/15 text-slate-200 hover:bg-white/5 text-xs font-semibold inline-flex items-center gap-1.5"
           >
-            <Pencil className="w-3 h-3 text-[#0088FF]" />
+            <Pencil className="w-2.5 h-2.5 text-[#0088FF]" />
             Edit Categories
           </button>
           <button
             onClick={openCreate}
             className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] inline-flex items-center gap-1.5"
           >
-            <Plus className="w-3 h-3" />
+            <Plus className="w-2.5 h-2.5" />
             Add Product
           </button>
         </div>
       </div>
 
-      {/* Mobile Stacked Product Cards */}
-      <div className="md:hidden space-y-2.5">
+      {/* Mobile, Tablet & Compact Laptop Stacked Product Cards */}
+      <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.length === 0 ? (
-          <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
+          <div className="md:col-span-2 bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
             {products.length === 0
               ? 'No products yet. Tap Add Product to create your first listing.'
               : 'No products match your search.'}
@@ -1476,7 +2005,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           filtered.map((p) => (
             <div
               key={String(p.id)}
-              className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs"
+              className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between"
             >
               <div className="flex items-start gap-3">
                 <div className="w-14 h-11 rounded-md overflow-hidden bg-[#07090E] border border-white/10 shrink-0">
@@ -1489,7 +2018,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="font-mono text-[11px] text-slate-400">{String(p.sku)}</p>
-                  <p className="font-semibold text-white truncate">
+                  <p className="font-semibold text-white line-clamp-2 leading-snug">
                     {String(p.name)}
                     {Number(p.is_featured) === 1 && (
                       <span className="ml-1.5 text-[10px] text-[#0088FF]">Featured</span>
@@ -1531,7 +2060,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         )}
       </div>
 
-      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -1606,7 +2135,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
           <form
             onSubmit={handleSave}
-            className="w-full max-w-3xl bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-5 space-y-2.5 max-h-[94dvh] overflow-y-auto sm:max-h-none sm:overflow-visible"
+            className="w-full max-w-3xl bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-5 space-y-2.5 max-h-[92dvh] overflow-y-auto overflow-x-hidden"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display text-base font-bold text-white">
@@ -1618,10 +2147,11 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   setCatPickerOpen(false);
                   setModalOpen(false);
                 }}
-                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
                 aria-label="Close product modal"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
+                <span>Close</span>
               </button>
             </div>
 
@@ -1689,7 +2219,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                             .join(', ')}`}
                     </span>
                     <ChevronDown
-                      className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform ${
+                      className={`w-3 h-3 shrink-0 text-slate-400 transition-transform ${
                         catPickerOpen ? 'rotate-180 text-[#0088FF]' : ''
                       }`}
                     />
@@ -1703,7 +2233,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     title="Edit or add store categories"
                     className="shrink-0 px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#07090E] text-slate-200 hover:border-[#0088FF]/60 hover:text-white text-xs font-semibold inline-flex items-center gap-1"
                   >
-                    <Pencil className="w-3 h-3 text-[#0088FF]" />
+                    <Pencil className="w-2.5 h-2.5 text-[#0088FF]" />
                     Edit
                   </button>
                 </div>
@@ -1906,7 +2436,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                 <div className="flex-1 space-y-1.5 w-full min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <label className="cursor-pointer px-2.5 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap">
-                      <Upload className="w-3 h-3" />
+                      <Upload className="w-2.5 h-2.5" />
                       {uploadingImage ? 'Uploading...' : 'Upload Photo'}
                       <input
                         type="file"
@@ -2019,10 +2549,11 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
               <button
                 type="button"
                 onClick={() => setCatModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
                 aria-label="Close categories manager"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
+                <span>Close</span>
               </button>
             </div>
 
@@ -2061,7 +2592,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   disabled={savingCat || !newCatName.trim()}
                   className="w-full px-3 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  <Plus className="w-3 h-3" />
+                  <Plus className="w-2.5 h-2.5" />
                   Add
                 </button>
               </div>
@@ -2118,7 +2649,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                                     onClick={() => handleUpdateCategory(cat.id)}
                                     className="px-2.5 py-1.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                                   >
-                                    <Check className="w-3 h-3" />
+                                    <Check className="w-2.5 h-2.5" />
                                     Save
                                   </button>
                                   <button
@@ -2160,23 +2691,25 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                                         setEditingCatName(cat.name);
                                         setEditingCatGroup(cat.parent_group);
                                       }}
-                                      className="p-1.5 rounded border border-white/10 text-slate-300 hover:text-white hover:border-white/25"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-white/10 text-[11px] font-medium text-slate-200 hover:text-white hover:border-white/25 whitespace-nowrap"
                                       title="Edit category"
                                     >
-                                      <Pencil className="w-3 h-3" />
+                                      <Pencil className="w-2.5 h-2.5 shrink-0" />
+                                      <span>Edit</span>
                                     </button>
                                     <button
                                       type="button"
                                       disabled={deletingCatId === cat.id || cat.product_count > 0}
                                       onClick={() => handleDeleteCategory(cat.id)}
-                                      className="p-1.5 rounded border border-white/10 text-red-400 hover:bg-red-500/10 disabled:opacity-35 disabled:cursor-not-allowed"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-500/25 text-[11px] font-medium text-red-300 hover:bg-red-500/10 disabled:opacity-35 disabled:cursor-not-allowed whitespace-nowrap"
                                       title={
                                         cat.product_count > 0
                                           ? 'In use by existing products'
                                           : 'Delete unused category'
                                       }
                                     >
-                                      <Trash2 className="w-3 h-3" />
+                                      <Trash2 className="w-2.5 h-2.5 shrink-0" />
+                                      <span>Delete</span>
                                     </button>
                                   </div>
                                 </>
@@ -2208,9 +2741,15 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 }
 
 function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
-  const { notify } = useApp();
-  const { isBootstrapAdmin, syncSingleProductToCloudCatalog } = useFirebase();
-  const [data, setData] = useState<{
+  const { notify, user } = useApp();
+  const {
+    isBootstrapAdmin,
+    cloudCatalog,
+    cloudInventoryLogs,
+    syncSingleProductToCloudCatalog,
+    adjustCatalogStockInCloud,
+  } = useFirebase();
+  const [sqlData, setSqlData] = useState<{
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
   }>({ stockList: [], logs: [] });
@@ -2219,7 +2758,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   const [quantity, setQuantity] = useState('5');
 
   const load = () => {
-    apiFetch<typeof data>('/api/admin/inventory').then(setData).catch(() => {});
+    apiFetch<typeof sqlData>('/api/admin/inventory').then(setSqlData).catch(() => {});
   };
 
   useEffect(() => {
@@ -2228,22 +2767,108 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
 
   useLiveSync(['inventory', 'products'], load);
 
+  const data = useMemo(() => {
+    const stockMap = new Map<string, Record<string, unknown>>();
+    for (const s of sqlData.stockList) {
+      const key = String(s.sku || s.id || '').trim().toUpperCase();
+      if (key) stockMap.set(key, s);
+    }
+    for (const c of cloudCatalog) {
+      const key = String(c.sku || c.productId || '').trim().toUpperCase();
+      if (!key || stockMap.has(key)) continue;
+      stockMap.set(key, {
+        id: Number(c.productId) || 0,
+        cloud_id: c.productId,
+        sku: c.sku,
+        name: c.name,
+        category_name: c.categoryName || 'Hardware',
+        stock_qty: c.stockQty,
+        low_stock_threshold: 5,
+        status: c.status,
+      });
+    }
+
+    const logMap = new Map<string, Record<string, unknown>>();
+    for (const l of sqlData.logs) {
+      const key = `${String(l.sku || '')}::${String(l.created_at || '')}::${String(l.new_stock || '')}`;
+      logMap.set(key, l);
+    }
+    for (const cl of cloudInventoryLogs as CloudInventoryLogRecord[]) {
+      const key = `${cl.sku}::${cl.createdAtIso}::${cl.newStock}`;
+      if (logMap.has(key)) continue;
+      logMap.set(key, {
+        id: cl.logId,
+        sku: cl.sku,
+        product_name: cl.productName,
+        previous_stock: cl.previousStock,
+        quantity_changed: cl.quantityChange,
+        new_stock: cl.newStock,
+        staff_name: cl.actorName || cl.actorEmail || 'Cloud Operator',
+        created_at: cl.createdAtIso,
+      });
+    }
+
+    return {
+      stockList: Array.from(stockMap.values()),
+      logs: Array.from(logMap.values()).sort((a, b) =>
+        String(b.created_at || '').localeCompare(String(a.created_at || ''))
+      ),
+    };
+  }, [sqlData, cloudCatalog, cloudInventoryLogs]);
+
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustTarget) return;
     const adjustedId = Number(adjustTarget.id);
+    const qtyVal = Math.max(0, Math.round(Number(quantity) || 0));
+    const prevStock = Number(adjustTarget.stock_qty ?? 0);
+    const nextStock =
+      actionType === 'in'
+        ? prevStock + qtyVal
+        : actionType === 'out'
+        ? Math.max(0, prevStock - qtyVal)
+        : qtyVal;
+    const delta = nextStock - prevStock;
+    const changeType: 'Restock' | 'Sale' | 'Adjustment' =
+      actionType === 'in' ? 'Restock' : actionType === 'out' ? 'Sale' : 'Adjustment';
+
+    let sqlOk = false;
     try {
-      await apiFetch('/api/admin/inventory/adjust', {
-        method: 'POST',
-        body: JSON.stringify({
-          productId: adjustTarget.id,
-          actionType,
-          quantity: Number(quantity),
-        }),
-      });
-      notify('Inventory updated and logged.', 'success');
-      setAdjustTarget(null);
-      load();
+      if (Number.isFinite(adjustedId) && adjustedId > 0) {
+        await apiFetch('/api/admin/inventory/adjust', {
+          method: 'POST',
+          body: JSON.stringify({
+            productId: adjustedId,
+            actionType,
+            quantity: qtyVal,
+          }),
+        });
+        sqlOk = true;
+      }
+    } catch {
+      sqlOk = false;
+    }
+
+    const cloudMatch = cloudCatalog.find(
+      (c) =>
+        c.sku.toUpperCase() === String(adjustTarget.sku || '').toUpperCase() ||
+        c.productId === String(adjustTarget.cloud_id || adjustedId)
+    );
+    const cloudOk = await adjustCatalogStockInCloud({
+      productId: String(adjustTarget.cloud_id || adjustedId || adjustTarget.sku),
+      productName: String(adjustTarget.name || cloudMatch?.name || 'Product'),
+      sku: String(adjustTarget.sku || cloudMatch?.sku || ''),
+      changeType,
+      quantityChange: delta,
+      previousStock: prevStock,
+      newStock: nextStock,
+      reason: `Admin inventory ${actionType}: ${prevStock} -> ${nextStock}`,
+      actorName: user?.fullName || 'Admin',
+      actorEmail: user?.email || '',
+      fallbackProduct: cloudMatch ? ({ ...cloudMatch } as Record<string, unknown>) : adjustTarget,
+    }).catch(() => false);
+
+    if (sqlOk) {
       apiFetch<Record<string, unknown>[]>('/api/admin/products')
         .then((prods) => {
           const updated = prods.find((p) => Number(p.id) === adjustedId);
@@ -2255,8 +2880,14 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
           }
         })
         .catch(() => {});
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Stock adjustment failed.', 'error');
+    }
+
+    if (sqlOk || cloudOk) {
+      notify('Inventory updated and logged.', 'success');
+      setAdjustTarget(null);
+      load();
+    } else {
+      notify('Stock adjustment failed.', 'error');
     }
   };
 
@@ -2270,10 +2901,10 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     <div className="space-y-8">
       <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
 
-      {/* Mobile Stacked Inventory Cards */}
-      <div className="md:hidden space-y-2.5">
+      {/* Mobile, Tablet & Compact Laptop Stacked Inventory Cards */}
+      <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.length === 0 ? (
-          <div className="bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
+          <div className="md:col-span-2 bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
             No inventory records yet.
           </div>
         ) : (
@@ -2319,7 +2950,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         )}
       </div>
 
-      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
@@ -2374,9 +3005,25 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         </table>
       </div>
 
-      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
+      <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-5 space-y-3">
         <h3 className="text-sm font-semibold text-white">Immutable Inventory Movement Logs</h3>
-        <div className="overflow-x-auto max-h-72 overflow-y-auto">
+        <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {data.logs.slice(0, 15).map((l) => (
+            <div key={String(l.id)} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-slate-300 truncate">{String(l.sku)}</span>
+                <span className="font-mono font-semibold text-[#0088FF] shrink-0">
+                  {Number(l.quantity_changed) > 0 ? `+${String(l.quantity_changed)}` : String(l.quantity_changed)} (→ {String(l.new_stock)})
+                </span>
+              </div>
+              <p className="text-white font-medium line-clamp-2">{String(l.product_name)}</p>
+              <p className="text-[11px] text-slate-400">
+                {String(l.staff_name || 'System')} · {new Date(String(l.created_at)).toLocaleString('en-PH')}
+              </p>
+            </div>
+          ))}
+        </div>
+        <div className="hidden xl:block overflow-hidden">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-white/10 text-slate-400">
               <tr>
@@ -2390,7 +3037,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8">
-              {data.logs.map((l) => (
+              {data.logs.slice(0, 25).map((l) => (
                 <tr key={String(l.id)}>
                   <td className="py-2 pr-3 font-mono text-slate-400">
                     {new Date(String(l.created_at)).toLocaleString('en-PH')}
@@ -2415,14 +3062,25 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       </div>
 
       {adjustTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75">
           <form
             onSubmit={handleAdjust}
-            className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-4"
+            className="w-full max-w-md bg-[#0F131C] border border-white/15 rounded-xl p-4 sm:p-6 space-y-4 max-h-[92dvh] overflow-y-auto"
           >
-            <h3 className="font-display text-lg font-bold text-white">
-              Adjust Stock: {String(adjustTarget.sku)}
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold text-white break-words">
+                Adjust Stock: {String(adjustTarget.sku)}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAdjustTarget(null)}
+                aria-label="Close stock adjustment"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
+              >
+                <X className="w-3 h-3" />
+                <span>Close</span>
+              </button>
+            </div>
             <p className="text-xs text-slate-400">
               Current Stock: {String(adjustTarget.stock_qty)} units
             </p>
@@ -2447,7 +3105,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
               onChange={(e) => setQuantity(e.target.value)}
               className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono"
             />
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setAdjustTarget(null)}
@@ -2466,12 +3124,33 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   );
 }
 
-function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
+function AdminOrdersModule({
+  searchFilter,
+  onOpenTracking,
+}: {
+  searchFilter: string;
+  onOpenTracking: (orderNumber?: string) => void;
+}) {
   const { notify, settings, refreshSettings } = useApp();
-  const [orders, setOrders] = useState<Record<string, unknown>[]>([]);
-  const [selectedOrder, setSelectedOrder] = useState<Record<string, unknown> | null>(null);
+  const {
+    isBootstrapAdmin,
+    cloudOrders,
+    reconcileOrdersToCloud,
+    updateCloudOrderTracking,
+    syncStoreContactToCloud,
+  } = useFirebase();
+  const [sqlOrders, setSqlOrders] = useState<Record<string, unknown>[]>([]);
+  const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
+  const [selectedOrderNumber, setSelectedOrderNumber] = useState<string | null>(null);
   const [carrier, setCarrier] = useState('');
   const [trackingNumber, setTrackingNumber] = useState('');
+  const [riderName, setRiderName] = useState('');
+  const [riderPhone, setRiderPhone] = useState('');
+  const [riderStatus, setRiderStatus] = useState<string>('Preparing Dispatch');
+  const [modalPinMode, setModalPinMode] = useState<'rider' | 'customer'>('rider');
+  const [geocodingModalCustomer, setGeocodingModalCustomer] = useState(false);
+  const [savingModalTracking, setSavingModalTracking] = useState(false);
+
   const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
     settings.shipping_mode === 'flat'
       ? 'flat'
@@ -2490,19 +3169,35 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
   );
   const [savingShippingFee, setSavingShippingFee] = useState(false);
 
+  const orders = useMemo(
+    () => mergeAdminOrdersWithCloud(sqlOrders, cloudOrders),
+    [sqlOrders, cloudOrders]
+  );
+
+  const selectedOrder = selectedOrderNumber
+    ? orders.find((o) => String(o.order_number) === selectedOrderNumber) ?? null
+    : null;
+
   const load = () => {
     apiFetch<Record<string, unknown>[]>('/api/admin/orders')
       .then((res) => {
-        setOrders(res);
-        setSelectedOrder((prev) =>
-          prev ? res.find((o) => Number(o.id) === Number(prev.id)) ?? null : null
-        );
+        setSqlOrders(res);
+        void reconcileOrdersToCloud(res).catch(() => {});
       })
       .catch(() => {});
   };
 
   useEffect(() => {
     load();
+    apiFetch<{ staffMembers?: Record<string, unknown>[] }>('/api/admin/staff')
+      .then((res) => {
+        if (Array.isArray(res.staffMembers)) {
+          setStaffMembers(
+            res.staffMembers.filter((m) => String(m.status || 'active') === 'active')
+          );
+        }
+      })
+      .catch(() => {});
     apiFetch<{ settings: Record<string, string> }>('/api/admin/settings')
       .then((res) => {
         setShippingMode(
@@ -2527,25 +3222,205 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
 
   useLiveSync(['orders', 'payments', 'settings'], load);
 
+  const openOrderModal = (o: Record<string, unknown>) => {
+    setSelectedOrderNumber(String(o.order_number));
+    setCarrier(String(o.carrier || 'DTB Express Dispatch'));
+    setTrackingNumber(String(o.tracking_number || ''));
+    setRiderName(String(o.rider_name || ''));
+    setRiderPhone(String(o.rider_phone || ''));
+    setRiderStatus(String(o.rider_status || 'Preparing Dispatch'));
+    setModalPinMode('rider');
+  };
+
+  const handleStatusChange = async (order: Record<string, unknown>, nextStatus: OrderStatus) => {
+    const orderId = Number(order.id || 0);
+    const orderNum = String(order.order_number || '');
+    let sqlOk = false;
+    try {
+      if (orderId > 0) {
+        await apiFetch(`/api/admin/orders/${orderId}/status`, {
+          method: 'PUT',
+          body: JSON.stringify({ orderStatus: nextStatus }),
+        });
+        sqlOk = true;
+      }
+    } catch {
+      sqlOk = false;
+    }
+    const cloudOk = await updateCloudOrderTracking(orderNum, {
+      orderStatus: nextStatus,
+      fallbackOrder: order,
+    });
+    if (sqlOk || cloudOk) {
+      notify(`Order updated to ${nextStatus}.`, 'success');
+      load();
+    } else {
+      notify('Unable to update order status.', 'error');
+    }
+  };
+
+  const pushModalTrackingUpdate = async (
+    order: Record<string, unknown>,
+    payload: {
+      riderLat?: number;
+      riderLng?: number;
+      riderName?: string;
+      riderPhone?: string;
+      riderStatus?: string;
+      customerLat?: number;
+      customerLng?: number;
+      landmarkLabel?: string;
+      orderStatus?: OrderStatus;
+      carrier?: string;
+      trackingNumber?: string;
+    },
+    successMsg = 'Tracking & rider details updated.'
+  ) => {
+    setSavingModalTracking(true);
+    const orderId = Number(order.id || 0);
+    const orderNum = String(order.order_number || '');
+    const nowIso = new Date().toISOString();
+    let sqlOk = false;
+    try {
+      if (orderId > 0) {
+        if (payload.carrier !== undefined || payload.trackingNumber !== undefined) {
+          await apiFetch(`/api/admin/orders/${orderId}/shipping`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              carrier: payload.carrier ?? carrier,
+              trackingNumber: payload.trackingNumber ?? trackingNumber,
+            }),
+          }).catch(() => {});
+        }
+        await apiFetch(`/api/admin/orders/${orderId}/location`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            riderLat: payload.riderLat,
+            riderLng: payload.riderLng,
+            riderName: payload.riderName,
+            riderPhone: payload.riderPhone,
+            riderStatus: payload.riderStatus,
+            customerLat: payload.customerLat,
+            customerLng: payload.customerLng,
+            orderStatus: payload.orderStatus,
+          }),
+        });
+        sqlOk = true;
+      }
+    } catch {
+      sqlOk = false;
+    }
+
+    const cloudOk = await updateCloudOrderTracking(orderNum, {
+      riderLat: payload.riderLat ?? null,
+      riderLng: payload.riderLng ?? null,
+      riderName: payload.riderName,
+      riderPhone: payload.riderPhone,
+      riderStatus: payload.riderStatus,
+      customerLat: payload.customerLat ?? null,
+      customerLng: payload.customerLng ?? null,
+      landmarkLabel: payload.landmarkLabel,
+      orderStatus: payload.orderStatus,
+      carrier: payload.carrier,
+      trackingNumber: payload.trackingNumber,
+      riderUpdatedAt: nowIso,
+      fallbackOrder: order,
+    });
+
+    setSavingModalTracking(false);
+    if (sqlOk || cloudOk) {
+      notify(successMsg, 'success');
+      load();
+    } else {
+      notify('Unable to save tracking update.', 'error');
+    }
+  };
+
+  const handleGeocodeModalCustomer = async (order: Record<string, unknown>) => {
+    const addrQuery = [
+      order.shipping_address,
+      order.city,
+      order.province,
+      order.postal_code,
+      'Philippines',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    setGeocodingModalCustomer(true);
+    try {
+      const res = await apiFetch<{
+        lat: number;
+        lng: number;
+        formattedAddress: string;
+        landmark?: string;
+      }>('/api/maps/geocode', {
+        method: 'POST',
+        body: JSON.stringify({
+          address: addrQuery,
+          city: String(order.city || ''),
+          province: String(order.province || ''),
+          postalCode: String(order.postal_code || ''),
+        }),
+      });
+      const detectedLm =
+        res.landmark ||
+        detectAddressLandmark({
+          shippingAddress: String(order.shipping_address || ''),
+          city: String(order.city || ''),
+          province: String(order.province || ''),
+          postalCode: String(order.postal_code || ''),
+          lat: res.lat,
+          lng: res.lng,
+        });
+      await pushModalTrackingUpdate(
+        order,
+        {
+          customerLat: res.lat,
+          customerLng: res.lng,
+          landmarkLabel: detectedLm,
+        },
+        `Customer location & landmark pinned: ${detectedLm || res.formattedAddress}`
+      );
+    } catch (err: unknown) {
+      if (isQuotaExceededError(err)) dispatchGmpQuotaExceeded();
+      notify(err instanceof Error ? err.message : 'Unable to geocode customer address.', 'error');
+    } finally {
+      setGeocodingModalCustomer(false);
+    }
+  };
+
   const handleSaveShippingRates = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingShippingFee(true);
     try {
-      await apiFetch('/api/admin/settings', {
+      const shippingPayload = {
+        shipping_mode: shippingMode,
+        shipping_base_fee_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
+        ),
+        shipping_flat_fee_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(shippingFeePeso) || 0) * 100)
+        ),
+        free_shipping_threshold_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
+        ),
+      };
+      const res = await apiFetch<{ settings?: Record<string, string> }>('/api/admin/settings', {
         method: 'PUT',
-        body: JSON.stringify({
-          shipping_mode: shippingMode,
-          shipping_base_fee_centavos: String(
-            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
-          ),
-          shipping_flat_fee_centavos: String(
-            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(shippingFeePeso) || 0) * 100)
-          ),
-          free_shipping_threshold_centavos: String(
-            shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
-          ),
-        }),
+        body: JSON.stringify(shippingPayload),
       });
+      const mergedSnapshot: Record<string, string> = {
+        ...(getAdminSettingsVault()?.settings || {}),
+        ...(Object.fromEntries(
+          Object.entries(settings).map(([k, v]) => [k, String(v ?? '')])
+        ) as Record<string, string>),
+        ...(res.settings || {}),
+        ...shippingPayload,
+      };
+      saveAdminSettingsVault(mergedSnapshot);
+      if (isBootstrapAdmin) {
+        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
+      }
       await refreshSettings();
       notify('Delivery shipping settings updated.', 'success');
     } catch (err: unknown) {
@@ -2567,15 +3442,94 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
     'Cancelled',
   ];
 
-  const filtered = orders.filter(
-    (o) =>
-      String(o.order_number).toLowerCase().includes(searchFilter.toLowerCase()) ||
-      String(o.customer_name).toLowerCase().includes(searchFilter.toLowerCase())
-  );
+  const q = searchFilter.trim().toLowerCase();
+  const filtered = orders.filter((o) => {
+    if (!q) return true;
+    return (
+      String(o.customer_name || '').toLowerCase().includes(q) ||
+      String(o.customer_phone || '').toLowerCase().includes(q) ||
+      String(o.shipping_address || '').toLowerCase().includes(q) ||
+      String(o.city || '').toLowerCase().includes(q) ||
+      String(o.landmark_label || '').toLowerCase().includes(q) ||
+      String(o.rider_name || '').toLowerCase().includes(q) ||
+      String(o.order_number || '').toLowerCase().includes(q) ||
+      getAdminOrderItemsPreview(o).toLowerCase().includes(q)
+    );
+  });
+
+  const modalHasCustomerGps =
+    selectedOrder &&
+    selectedOrder.customer_lat !== null &&
+    selectedOrder.customer_lat !== undefined &&
+    selectedOrder.customer_lng !== null &&
+    selectedOrder.customer_lng !== undefined &&
+    Number.isFinite(Number(selectedOrder.customer_lat)) &&
+    Number.isFinite(Number(selectedOrder.customer_lng));
+
+  const modalFallback = selectedOrder
+    ? resolveFallbackLocationPoint({
+        shippingAddress: String(selectedOrder.shipping_address || ''),
+        city: String(selectedOrder.city || ''),
+        province: String(selectedOrder.province || ''),
+        postalCode: String(selectedOrder.postal_code || ''),
+      })
+    : { lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng, label: STORE_ORIGIN.city, isEstimated: true, landmark: '' };
+
+  const modalCustomerCoords = selectedOrder
+    ? modalHasCustomerGps
+      ? {
+          lat: Number(selectedOrder.customer_lat),
+          lng: Number(selectedOrder.customer_lng),
+          isApproximate: false,
+        }
+      : {
+          lat: modalFallback.lat,
+          lng: modalFallback.lng,
+          isApproximate: modalFallback.isEstimated,
+        }
+    : { lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng, isApproximate: true };
+
+  const modalRiderCoords =
+    selectedOrder &&
+    selectedOrder.rider_lat !== null &&
+    selectedOrder.rider_lat !== undefined &&
+    selectedOrder.rider_lng !== null &&
+    selectedOrder.rider_lng !== undefined &&
+    Number.isFinite(Number(selectedOrder.rider_lat)) &&
+    Number.isFinite(Number(selectedOrder.rider_lng))
+      ? { lat: Number(selectedOrder.rider_lat), lng: Number(selectedOrder.rider_lng) }
+      : null;
+
+  const modalLandmark = selectedOrder
+    ? String(selectedOrder.landmark_label || '') ||
+      detectAddressLandmark({
+        shippingAddress: String(selectedOrder.shipping_address || ''),
+        city: String(selectedOrder.city || ''),
+        province: String(selectedOrder.province || ''),
+        postalCode: String(selectedOrder.postal_code || ''),
+        lat: modalCustomerCoords.lat,
+        lng: modalCustomerCoords.lng,
+      })
+    : '';
 
   return (
     <div className="space-y-6">
-      <h2 className="font-display text-2xl font-bold text-white">Order Fulfillment Management</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-2xl font-bold text-white">Customer Orders & Delivery Dispatch</h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Click any customer order to directly inspect their full contact details, ordered products, live drop-off pin, and assigned delivering staff.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onOpenTracking()}
+          className="px-4 py-2 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/45 text-[#4ADE80] hover:bg-[#00B14F]/25 text-xs font-semibold inline-flex items-center gap-2"
+        >
+          <Navigation className="w-3 h-3" />
+          Open Live Tracking Console →
+        </button>
+      </div>
 
       <form
         onSubmit={handleSaveShippingRates}
@@ -2672,247 +3626,1295 @@ function AdminOrdersModule({ searchFilter }: { searchFilter: string }) {
         </div>
       </form>
 
-      {/* Mobile Stacked Order Cards */}
-      <div className="md:hidden space-y-3">
-        {filtered.map((o) => (
-          <div
-            key={String(o.id)}
-            className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p className="font-mono text-white font-semibold">
-                  {String(o.order_number)}
-                  {Number(o.is_simulated) === 1 && (
-                    <span className="ml-1.5 text-[11px] text-amber-400">(Sim)</span>
+      {/* Mobile, Tablet & Compact Laptop Stacked Order Cards */}
+      <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
+        {filtered.map((o) => {
+          const isDelivery = String(o.shipping_method) !== 'Store Pick Up';
+          const itemsPreview = getAdminOrderItemsPreview(o);
+          return (
+            <div
+              key={String(o.order_number)}
+              onClick={() => openOrderModal(o)}
+              className="bg-[#0F131C] border border-white/10 hover:border-[#0088FF]/45 rounded-xl p-4 space-y-3 text-xs cursor-pointer transition-colors"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-white font-bold text-sm truncate">
+                    {String(o.customer_name)}
+                    {Number(o.is_simulated) === 1 && (
+                      <span className="ml-1.5 text-[11px] font-normal text-amber-400">(Sim)</span>
+                    )}
+                  </p>
+                  <p className="text-[#70BEFF] font-medium mt-0.5 line-clamp-2">{itemsPreview}</p>
+                  {Boolean(o.landmark_label) && (
+                    <p className="text-[11px] text-emerald-300 mt-0.5 inline-flex items-center gap-1">
+                      <Landmark className="w-2.5 h-2.5 shrink-0" />
+                      {String(o.landmark_label)}
+                    </p>
                   )}
-                </p>
-                <p className="text-slate-200 mt-0.5 truncate">{String(o.customer_name)}</p>
-                <p className="text-[11px] text-slate-400">
-                  {String(o.shipping_method || 'Door-to-Door Delivery')} ·{' '}
-                  {new Date(String(o.created_at)).toLocaleDateString('en-PH')}
-                </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {isDelivery ? 'Delivery' : 'Store Pick Up'} ·{' '}
+                    {new Date(String(o.created_at)).toLocaleDateString('en-PH')}
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="font-mono font-bold text-white tabular-nums">
+                    {formatPHP(Number(o.total_centavos))}
+                  </p>
+                  <p className="text-[11px] text-emerald-400 font-medium mt-0.5">
+                    {o.rider_name ? `Rider: ${String(o.rider_name)}` : isDelivery ? 'Needs Rider' : 'Store Counter'}
+                  </p>
+                </div>
               </div>
-              <div className="text-right shrink-0">
-                <p className="font-mono font-bold text-white tabular-nums">
-                  {formatPHP(Number(o.total_centavos))}
-                </p>
-                <p className="text-[11px] text-slate-400 tabular-nums">
-                  Ship:{' '}
-                  {Number(o.shipping_fee_centavos) === 0
-                    ? 'Free'
-                    : formatPHP(Number(o.shipping_fee_centavos))}
-                </p>
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
-              <div className="text-[11px] text-slate-300">
-                Pay: {String(o.payment_status)}
-                {Boolean(o.payment_method) ? ` (${String(o.payment_method)})` : ''}
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="text-[11px] text-slate-300">
+                  Pay: {String(o.payment_status)}
+                </div>
+                <select
+                  value={String(o.order_status)}
+                  onChange={(e) => void handleStatusChange(o, e.target.value as OrderStatus)}
+                  className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
+                >
+                  {statuses.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <select
-                value={String(o.order_status)}
-                onChange={async (e) => {
-                  await apiFetch(`/api/admin/orders/${String(o.id)}/status`, {
-                    method: 'PUT',
-                    body: JSON.stringify({ orderStatus: e.target.value }),
-                  });
-                  notify('Order status updated.', 'success');
-                  load();
-                }}
-                className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
-              >
-                {statuses.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
-            </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedOrder(o);
-                  setCarrier(String(o.carrier || 'LBC Express'));
-                  setTrackingNumber(String(o.tracking_number || ''));
-                }}
-                className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+              <div
+                className="flex flex-wrap items-center justify-end gap-2"
+                onClick={(e) => e.stopPropagation()}
               >
-                View / Track
-              </button>
-              <button
-                type="button"
-                onClick={() => downloadOrderInvoicePDF(o as never)}
-                className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 inline-flex items-center gap-1"
-              >
-                <Download className="w-3 h-3" />
-                Invoice
-              </button>
+                <button
+                  type="button"
+                  onClick={() => openOrderModal(o)}
+                  className="px-3 py-1.5 rounded bg-[#0088FF]/15 border border-[#0088FF]/45 text-[#70BEFF] hover:bg-[#0088FF]/25 font-semibold inline-flex items-center gap-1"
+                >
+                  <MapPin className="w-2.5 h-2.5" />
+                  Customer Info & Track
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadOrderInvoicePDF(o as never)}
+                  className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 inline-flex items-center gap-1"
+                >
+                  <Download className="w-2.5 h-2.5" />
+                  Invoice
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
-      <div className="hidden md:block bg-[#0F131C] border border-white/10 rounded-xl overflow-x-auto">
+      {/* Desktop Table (Customer Name + Ordered Products First) */}
+      <div className="hidden xl:block bg-[#0F131C] border border-white/10 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
-              <th className="py-3 px-4">Order No.</th>
-              <th className="py-3 px-4">Customer</th>
-              <th className="py-3 px-4">Fulfillment</th>
-              <th className="py-3 px-4">Date</th>
-              <th className="py-3 px-4 text-right">Shipping</th>
+              <th className="py-3 px-4">Customer & Drop-Off</th>
+              <th className="py-3 px-4">Ordered Products</th>
+              <th className="py-3 px-4">Staff / Rider</th>
               <th className="py-3 px-4 text-right">Total</th>
               <th className="py-3 px-4">Payment</th>
-              <th className="py-3 px-4">Order Status</th>
-              <th className="py-3 px-4 text-right">Actions</th>
+              <th className="py-3 px-4">Status</th>
+              <th className="py-3 px-4 text-right">Track & Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-white/8">
-            {filtered.map((o) => (
-              <tr key={String(o.id)}>
-                <td className="py-3 px-4 font-mono text-white">
-                  {String(o.order_number)}
-                  {Number(o.is_simulated) === 1 && (
-                    <span className="ml-1.5 text-[11px] text-amber-400">(Sim)</span>
-                  )}
-                </td>
-                <td className="py-3 px-4 text-slate-200">{String(o.customer_name)}</td>
-                <td className="py-3 px-4 text-slate-300">
-                  {String(o.shipping_method || 'Door-to-Door Delivery')}
-                </td>
-                <td className="py-3 px-4 text-slate-400 tabular-nums">
-                  {new Date(String(o.created_at)).toLocaleDateString('en-PH')}
-                </td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
-                  {Number(o.shipping_fee_centavos) === 0
-                    ? 'Free'
-                    : formatPHP(Number(o.shipping_fee_centavos))}
-                </td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
-                  {formatPHP(Number(o.total_centavos))}
-                </td>
-                <td className="py-3 px-4 text-slate-300">
-                  <span>{String(o.payment_status)}</span>
-                  {Boolean(o.payment_method) && (
-                    <span className="block text-[11px] text-slate-400">{String(o.payment_method)}</span>
-                  )}
-                </td>
-                <td className="py-3 px-4">
-                  <select
-                    value={String(o.order_status)}
-                    onChange={async (e) => {
-                      await apiFetch(`/api/admin/orders/${String(o.id)}/status`, {
-                        method: 'PUT',
-                        body: JSON.stringify({ orderStatus: e.target.value }),
-                      });
-                      notify('Order status updated.', 'success');
-                      load();
-                    }}
-                    className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
+            {filtered.map((o) => {
+              const isDelivery = String(o.shipping_method) !== 'Store Pick Up';
+              const itemsPreview = getAdminOrderItemsPreview(o);
+              return (
+                <tr
+                  key={String(o.order_number)}
+                  onClick={() => openOrderModal(o)}
+                  className="hover:bg-white/[0.03] cursor-pointer transition-colors"
+                >
+                  <td className="py-3 px-4 max-w-[230px]">
+                    <p className="text-white font-semibold truncate">
+                      {String(o.customer_name)}
+                      {Number(o.is_simulated) === 1 && (
+                        <span className="ml-1.5 text-[10px] text-amber-400">(Sim)</span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {String(o.customer_phone)} · {String(o.city || 'Davao City')}
+                    </p>
+                    {Boolean(o.landmark_label) && (
+                      <p className="text-[11px] text-emerald-300 truncate inline-flex items-center gap-1 mt-0.5 max-w-full">
+                        <Landmark className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">{String(o.landmark_label)}</span>
+                      </p>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 max-w-[270px]">
+                    <p className="text-slate-100 font-medium line-clamp-2">{itemsPreview}</p>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      {new Date(String(o.created_at)).toLocaleDateString('en-PH')} ·{' '}
+                      {isDelivery ? 'Delivery' : 'Store Pick Up'}
+                    </p>
+                  </td>
+                  <td className="py-3 px-4">
+                    {!isDelivery ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                        <Store className="w-2.5 h-2.5" />
+                        Store Pick Up
+                      </span>
+                    ) : (
+                      <div>
+                        <span
+                          className={`inline-flex items-center gap-1 font-medium ${
+                            o.rider_name ? 'text-[#4ADE80]' : 'text-amber-300'
+                          }`}
+                        >
+                          <Bike className="w-2.5 h-2.5" />
+                          {o.rider_name ? String(o.rider_name) : 'Unassigned Rider'}
+                        </span>
+                        {Boolean(o.rider_status) && (
+                          <p className="text-[11px] text-slate-400 mt-0.5">{String(o.rider_status)}</p>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
+                    {formatPHP(Number(o.total_centavos))}
+                  </td>
+                  <td className="py-3 px-4 text-slate-300">
+                    <span>{String(o.payment_status)}</span>
+                    {Boolean(o.payment_method) && (
+                      <span className="block text-[11px] text-slate-400">{String(o.payment_method)}</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
+                    <select
+                      value={String(o.order_status)}
+                      onChange={(e) => void handleStatusChange(o, e.target.value as OrderStatus)}
+                      className="bg-[#07090E] border border-white/15 rounded px-2 py-1 text-xs text-white"
+                    >
+                      {statuses.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td
+                    className="py-3 px-4 text-right space-x-2 whitespace-nowrap"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    {statuses.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                </td>
-                <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
-                  <button
-                    onClick={() => {
-                      setSelectedOrder(o);
-                      setCarrier(String(o.carrier || 'LBC Express'));
-                      setTrackingNumber(String(o.tracking_number || ''));
-                    }}
-                    className="text-[#0088FF] hover:underline"
-                  >
-                    View / Track
-                  </button>
-                  <button
-                    onClick={() => downloadOrderInvoicePDF(o as never)}
-                    className="text-slate-300 hover:text-white inline-flex items-center gap-1"
-                  >
-                    <Download className="w-3 h-3" />
-                    Invoice
-                  </button>
-                </td>
-              </tr>
-            ))}
+                    <button
+                      type="button"
+                      onClick={() => openOrderModal(o)}
+                      className="px-2.5 py-1 rounded bg-[#0088FF]/15 border border-[#0088FF]/40 text-[#70BEFF] hover:bg-[#0088FF]/25 inline-flex items-center gap-1 font-medium"
+                    >
+                      <MapPin className="w-2.5 h-2.5" />
+                      Details & Track
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadOrderInvoicePDF(o as never)}
+                      className="px-2 py-1 rounded text-slate-300 hover:text-white inline-flex items-center gap-1"
+                    >
+                      <Download className="w-2.5 h-2.5" />
+                      Invoice
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
 
+      {/* Unified Direct Modal: Customer Details + Ordered Products + Live Tracking */}
       {selectedOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-          <div className="w-full max-w-xl bg-[#0F131C] border border-white/15 rounded-xl p-6 space-y-5">
-            <div className="flex justify-between items-center">
-              <h3 className="font-display text-lg font-bold text-white">
-                Order {String(selectedOrder.order_number)}
-              </h3>
-              <button onClick={() => setSelectedOrder(null)} className="text-xs text-slate-400">
-                Close
-              </button>
-            </div>
-            <div className="text-xs text-slate-300 space-y-1">
-              <p>Customer: {String(selectedOrder.customer_name)} ({String(selectedOrder.customer_email)})</p>
-              <p>
-                Fulfillment: {String(selectedOrder.shipping_method || 'Door-to-Door Delivery')} · Shipping Fee:{' '}
-                {Number(selectedOrder.shipping_fee_centavos) === 0
-                  ? 'Free (₱0.00)'
-                  : formatPHP(Number(selectedOrder.shipping_fee_centavos))}
-              </p>
-              <p>
-                Address: {String(selectedOrder.shipping_address)}, {String(selectedOrder.city)},{' '}
-                {String(selectedOrder.province)} {String(selectedOrder.postal_code)}
-              </p>
-            </div>
-            <div className="border-t border-white/10 pt-3 space-y-1.5 text-xs">
-              {((selectedOrder.items as Record<string, unknown>[]) || []).map((it) => (
-                <div key={String(it.id)} className="flex justify-between text-slate-200">
-                  <span>{String(it.product_name)} × {String(it.quantity)}</span>
-                  <span className="font-mono">{formatPHP(Number(it.line_total_centavos))}</span>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80">
+          <div className="w-full max-w-4xl bg-[#0F131C] border border-white/15 rounded-2xl p-4 sm:p-6 space-y-5 max-h-[92dvh] overflow-y-auto">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-display text-lg sm:text-xl font-bold text-white break-words">
+                    {String(selectedOrder.customer_name)}
+                  </h3>
+                  <span className="px-2.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300">
+                    {String(selectedOrder.order_status)}
+                  </span>
                 </div>
-              ))}
-            </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                await apiFetch(`/api/admin/orders/${String(selectedOrder.id)}/shipping`, {
-                  method: 'PUT',
-                  body: JSON.stringify({ carrier, trackingNumber }),
-                });
-                notify('Tracking details updated.', 'success');
-                setSelectedOrder(null);
-                load();
-              }}
-              className="border-t border-white/10 pt-4 space-y-3"
-            >
-              <p className="text-xs font-semibold text-white">Shipping & Tracking Assignment</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  value={carrier}
-                  onChange={(e) => setCarrier(e.target.value)}
-                  placeholder="Courier / Carrier"
-                  className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
-                />
-                <input
-                  type="text"
-                  value={trackingNumber}
-                  onChange={(e) => setTrackingNumber(e.target.value)}
-                  placeholder="Tracking Number"
-                  className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono"
-                />
+                <p className="text-xs text-slate-400 mt-0.5 break-all">
+                  Ref: <span className="font-mono text-slate-300">{String(selectedOrder.order_number)}</span> · Placed{' '}
+                  {new Date(String(selectedOrder.created_at)).toLocaleString('en-PH')}
+                </p>
               </div>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold">
-                Save Tracking Info
-              </button>
-            </form>
+              <div className="flex flex-wrap items-center gap-2">
+                {String(selectedOrder.shipping_method) !== 'Store Pick Up' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const num = String(selectedOrder.order_number);
+                      setSelectedOrderNumber(null);
+                      onOpenTracking(num);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/45 text-[#4ADE80] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#00B14F]/25"
+                  >
+                    <Navigation className="w-3 h-3" />
+                    Full Tracking Console
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => downloadOrderInvoicePDF(selectedOrder as never)}
+                  className="px-3 py-1.5 rounded-lg border border-white/15 text-xs text-slate-200 hover:bg-white/5 inline-flex items-center gap-1"
+                >
+                  <Download className="w-3 h-3" />
+                  Invoice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedOrderNumber(null)}
+                  aria-label="Close order details"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Close</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Customer Details & Ordered Products */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="bg-[#07090E] border border-white/10 rounded-xl p-4 space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Customer Information & Drop-Off Location
+                </p>
+                <p className="text-white font-semibold text-sm">{String(selectedOrder.customer_name)}</p>
+                <p className="text-slate-300">
+                  Email: <span className="text-white font-mono">{String(selectedOrder.customer_email)}</span>
+                </p>
+                <p className="text-slate-300">
+                  Phone: <span className="text-white font-mono">{String(selectedOrder.customer_phone)}</span>
+                </p>
+                <p className="text-slate-300 leading-relaxed">
+                  Address:{' '}
+                  <span className="text-white">
+                    {String(selectedOrder.shipping_address)}, {String(selectedOrder.city)},{' '}
+                    {String(selectedOrder.province)} {String(selectedOrder.postal_code)}
+                  </span>
+                </p>
+                {modalLandmark && (
+                  <p className="text-emerald-300 font-medium inline-flex items-center gap-1.5">
+                    <Landmark className="w-3 h-3 text-emerald-400 shrink-0" />
+                    Landmark: {modalLandmark}
+                  </p>
+                )}
+                {Boolean(selectedOrder.order_notes) && (
+                  <p className="text-amber-300">Notes: {String(selectedOrder.order_notes)}</p>
+                )}
+              </div>
+
+              <div className="bg-[#07090E] border border-white/10 rounded-xl p-4 space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Ordered Products ({((selectedOrder.items as Record<string, unknown>[]) || []).length} item line/s)
+                </p>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {((selectedOrder.items as Record<string, unknown>[]) || []).map((it, idx) => (
+                    <div key={String(it.id ?? idx)} className="flex justify-between gap-2 text-slate-200">
+                      <span>
+                        <strong className="text-white">{String(it.product_name)}</strong> × {String(it.quantity)}
+                      </span>
+                      <span className="font-mono shrink-0">
+                        {formatPHP(Number(it.line_total_centavos))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="border-t border-white/10 pt-2 space-y-1 text-slate-400">
+                  <div className="flex justify-between">
+                    <span>Shipping ({String(selectedOrder.shipping_method || 'Delivery')})</span>
+                    <span className="font-mono text-white">
+                      {Number(selectedOrder.shipping_fee_centavos) === 0
+                        ? 'Free'
+                        : formatPHP(Number(selectedOrder.shipping_fee_centavos))}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-sm font-bold text-white">
+                    <span>Total Paid / Due</span>
+                    <span className="font-mono text-emerald-400">
+                      {formatPHP(Number(selectedOrder.total_centavos))}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Delivery Tracking + Staff Rider Assignment */}
+            {String(selectedOrder.shipping_method) === 'Store Pick Up' ? (
+              <StoreHubLocationMap
+                orderNumber={String(selectedOrder.order_number)}
+                subtitle={`Store Pick Up · ${String(selectedOrder.customer_name || 'Customer')} (${String(selectedOrder.order_status || 'Pending')})`}
+              />
+            ) : (
+              <div className="space-y-4">
+                <GrabStyleTrackingMap
+                  mode="admin"
+                  orderNumber={String(selectedOrder.order_number)}
+                  orderStatus={String(selectedOrder.order_status)}
+                  customerName={String(selectedOrder.customer_name || 'Customer')}
+                  customerAddress={`${String(selectedOrder.shipping_address || '')}, ${String(selectedOrder.city || '')}, ${String(selectedOrder.province || '')} ${String(selectedOrder.postal_code || '')}`}
+                  customerPhone={String(selectedOrder.customer_phone || '')}
+                  landmarkLabel={modalLandmark}
+                  customerCoords={modalCustomerCoords}
+                  riderCoords={modalRiderCoords}
+                  riderName={riderName || String(selectedOrder.rider_name || '')}
+                  riderPhone={riderPhone || String(selectedOrder.rider_phone || '')}
+                  riderStatus={riderStatus || String(selectedOrder.rider_status || '')}
+                  riderUpdatedAt={
+                    selectedOrder.rider_updated_at ? String(selectedOrder.rider_updated_at) : null
+                  }
+                  pinClickTarget={modalPinMode}
+                  onMapClickRiderPosition={(coords) => {
+                    void pushModalTrackingUpdate(
+                      selectedOrder,
+                      {
+                        riderLat: Number(coords.lat.toFixed(6)),
+                        riderLng: Number(coords.lng.toFixed(6)),
+                        riderName: riderName.trim() || 'DTB Rider',
+                        riderPhone: riderPhone.trim(),
+                        riderStatus,
+                        orderStatus:
+                          riderStatus === 'Delivered'
+                            ? 'Delivered'
+                            : riderStatus === 'Out for Delivery' || riderStatus === 'Arriving Soon'
+                            ? 'Out for Delivery'
+                            : undefined,
+                      },
+                      'Staff/Rider live pin moved on map.'
+                    );
+                  }}
+                  onMapClickCustomerPosition={(coords) => {
+                    const nextLm = detectAddressLandmark({
+                      shippingAddress: String(selectedOrder.shipping_address || ''),
+                      city: String(selectedOrder.city || ''),
+                      province: String(selectedOrder.province || ''),
+                      postalCode: String(selectedOrder.postal_code || ''),
+                      lat: coords.lat,
+                      lng: coords.lng,
+                    });
+                    void pushModalTrackingUpdate(
+                      selectedOrder,
+                      {
+                        customerLat: Number(coords.lat.toFixed(6)),
+                        customerLng: Number(coords.lng.toFixed(6)),
+                        landmarkLabel: nextLm,
+                      },
+                      `Customer drop-off pin updated (${nextLm || 'Pinned'}).`
+                    );
+                  }}
+                />
+
+                <div className="bg-[#07090E] border border-white/10 rounded-xl p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-white">
+                      Assign Delivering Staff / Rider & Adjust Pins
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex rounded-lg border border-white/15 bg-[#0F131C] p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setModalPinMode('rider')}
+                          className={`px-2.5 py-1 rounded ${
+                            modalPinMode === 'rider'
+                              ? 'bg-[#00B14F] text-white font-semibold'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          Tap Map = Move Staff Rider
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setModalPinMode('customer')}
+                          className={`px-2.5 py-1 rounded ${
+                            modalPinMode === 'customer'
+                              ? 'bg-amber-500 text-black font-semibold'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          Tap Map = Adjust Customer Pin
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={geocodingModalCustomer}
+                        onClick={() => void handleGeocodeModalCustomer(selectedOrder)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 inline-flex items-center gap-1 font-medium"
+                      >
+                        <MapPin className="w-2.5 h-2.5" />
+                        {geocodingModalCustomer ? 'Locating...' : 'Pin Customer Address'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {staffMembers.length > 0 && (
+                      <div>
+                        <label className="block text-slate-400 mb-1">Assign Active Staff</label>
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            const chosen = staffMembers.find(
+                              (m) => String(m.email) === e.target.value
+                            );
+                            if (chosen) {
+                              setRiderName(String(chosen.full_name || chosen.username || ''));
+                              if (chosen.phone) setRiderPhone(String(chosen.phone));
+                            }
+                          }}
+                          className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white"
+                        >
+                          <option value="">Pick Staff Member...</option>
+                          {staffMembers.map((m) => (
+                            <option key={String(m.id || m.email)} value={String(m.email)}>
+                              {String(m.full_name)} ({String(m.role)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-slate-400 mb-1">Staff / Rider Name</label>
+                      <input
+                        type="text"
+                        value={riderName}
+                        onChange={(e) => setRiderName(e.target.value)}
+                        placeholder="Delivering staff name"
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Staff / Rider Phone</label>
+                      <input
+                        type="text"
+                        value={riderPhone}
+                        onChange={(e) => setRiderPhone(e.target.value)}
+                        placeholder="+63 9XX XXX XXXX"
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Delivery Stage</label>
+                      <select
+                        value={riderStatus}
+                        onChange={(e) => setRiderStatus(e.target.value)}
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white"
+                      >
+                        {ADMIN_RIDER_STAGES.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="block text-slate-400 mb-1">Courier / Fleet</label>
+                      <input
+                        type="text"
+                        value={carrier}
+                        onChange={(e) => setCarrier(e.target.value)}
+                        placeholder="DTB Rider / LBC / J&T"
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Tracking Reference</label>
+                      <input
+                        type="text"
+                        value={trackingNumber}
+                        onChange={(e) => setTrackingNumber(e.target.value)}
+                        placeholder="Optional waybill #"
+                        className="w-full bg-[#0F131C] border border-white/15 rounded-lg px-3 py-2 text-white font-mono"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingModalTracking}
+                      onClick={() =>
+                        void pushModalTrackingUpdate(selectedOrder, {
+                          riderName: riderName.trim() || 'DTB Express Rider',
+                          riderPhone: riderPhone.trim(),
+                          riderStatus,
+                          riderLat: modalRiderCoords?.lat ?? STORE_ORIGIN.lat,
+                          riderLng: modalRiderCoords?.lng ?? STORE_ORIGIN.lng,
+                          carrier: carrier.trim(),
+                          trackingNumber: trackingNumber.trim(),
+                          orderStatus:
+                            riderStatus === 'Delivered'
+                              ? 'Delivered'
+                              : riderStatus === 'Out for Delivery' || riderStatus === 'Arriving Soon'
+                              ? 'Out for Delivery'
+                              : undefined,
+                        })
+                      }
+                      className="px-4 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50"
+                    >
+                      {savingModalTracking ? 'Saving...' : 'Save Rider & Tracking'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminTrackingModule({
+  searchFilter,
+  focusedOrderNumber,
+}: {
+  searchFilter: string;
+  focusedOrderNumber: string | null;
+}) {
+  const { user, notify } = useApp();
+  const { cloudOrders, reconcileOrdersToCloud, updateCloudOrderTracking } = useFirebase();
+  const [sqlOrders, setSqlOrders] = useState<Record<string, unknown>[]>([]);
+  const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
+  const [selectedOrderNumber, setSelectedOrderNumber] = useState<string | null>(focusedOrderNumber);
+  const [riderName, setRiderName] = useState('');
+  const [riderPhone, setRiderPhone] = useState('');
+  const [riderStatus, setRiderStatus] = useState('Out for Delivery');
+  const [pinClickTarget, setPinClickTarget] = useState<'rider' | 'customer'>('rider');
+  const [liveGpsActive, setLiveGpsActive] = useState(false);
+  const [autoSimActive, setAutoSimActive] = useState(false);
+  const [geocodingCustomer, setGeocodingCustomer] = useState(false);
+  const [savingLocation, setSavingLocation] = useState(false);
+
+  const watchIdRef = useRef<number | null>(null);
+  const routePointsRef = useRef<{ lat: number; lng: number }[]>([]);
+  const simIndexRef = useRef(0);
+
+  const orders = useMemo(
+    () =>
+      mergeAdminOrdersWithCloud(sqlOrders, cloudOrders).filter(
+        (o) => String(o.shipping_method || '') !== 'Store Pick Up'
+      ),
+    [sqlOrders, cloudOrders]
+  );
+
+  const load = () => {
+    apiFetch<Record<string, unknown>[]>('/api/admin/orders')
+      .then((res) => {
+        setSqlOrders(res);
+        void reconcileOrdersToCloud(res).catch(() => {});
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    load();
+    apiFetch<{ staffMembers?: Record<string, unknown>[] }>('/api/admin/staff')
+      .then((res) => {
+        if (Array.isArray(res.staffMembers)) {
+          setStaffMembers(
+            res.staffMembers.filter((m) => String(m.status || 'active') === 'active')
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (focusedOrderNumber) {
+      setSelectedOrderNumber(focusedOrderNumber);
+    }
+  }, [focusedOrderNumber]);
+
+  useEffect(() => {
+    if (orders.length === 0) return;
+    setSelectedOrderNumber((prev) => {
+      if (focusedOrderNumber && orders.some((o) => String(o.order_number) === focusedOrderNumber)) {
+        return focusedOrderNumber;
+      }
+      if (prev && orders.some((o) => String(o.order_number) === prev)) {
+        return prev;
+      }
+      const activeFirst =
+        orders.find(
+          (o) => !['Delivered', 'Cancelled', 'Refunded'].includes(String(o.order_status))
+        ) || orders[0];
+      return activeFirst ? String(activeFirst.order_number) : null;
+    });
+  }, [orders, focusedOrderNumber]);
+
+  useLiveSync(['orders', 'payments'], load);
+
+  const q = searchFilter.trim().toLowerCase();
+  const filtered = orders.filter((o) => {
+    if (!q) return true;
+    return (
+      String(o.customer_name || '').toLowerCase().includes(q) ||
+      String(o.shipping_address || '').toLowerCase().includes(q) ||
+      String(o.city || '').toLowerCase().includes(q) ||
+      String(o.landmark_label || '').toLowerCase().includes(q) ||
+      String(o.rider_name || '').toLowerCase().includes(q) ||
+      String(o.order_number || '').toLowerCase().includes(q) ||
+      getAdminOrderItemsPreview(o).toLowerCase().includes(q)
+    );
+  });
+
+  const selectedOrder =
+    filtered.find((o) => String(o.order_number) === selectedOrderNumber) ||
+    orders.find((o) => String(o.order_number) === selectedOrderNumber) ||
+    null;
+
+  useEffect(() => {
+    if (!selectedOrder) return;
+    setRiderName(
+      selectedOrder.rider_name ? String(selectedOrder.rider_name) : user?.fullName || 'DTB Rider'
+    );
+    setRiderPhone(selectedOrder.rider_phone ? String(selectedOrder.rider_phone) : '');
+    setRiderStatus(
+      selectedOrder.rider_status ? String(selectedOrder.rider_status) : 'Out for Delivery'
+    );
+    simIndexRef.current = 0;
+    setAutoSimActive(false);
+  }, [selectedOrder?.order_number]);
+
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+    };
+  }, []);
+
+  const pushLocationUpdate = async (
+    targetOrder: Record<string, unknown>,
+    payload: {
+      riderLat?: number;
+      riderLng?: number;
+      riderHeading?: number;
+      riderName?: string;
+      riderPhone?: string;
+      riderStatus?: string;
+      customerLat?: number;
+      customerLng?: number;
+      landmarkLabel?: string;
+      orderStatus?: OrderStatus;
+    },
+    silent = false
+  ) => {
+    setSavingLocation(true);
+    const orderId = Number(targetOrder.id || 0);
+    const orderNumber = String(targetOrder.order_number || '');
+    const nowIso = new Date().toISOString();
+    let sqlOk = false;
+
+    try {
+      if (orderId > 0) {
+        try {
+          await apiFetch(`/api/admin/orders/${orderId}/location`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          });
+          sqlOk = true;
+        } catch {
+          sqlOk = false;
+        }
+      }
+
+      const cloudOk = await updateCloudOrderTracking(orderNumber, {
+        riderLat: payload.riderLat ?? null,
+        riderLng: payload.riderLng ?? null,
+        riderHeading: payload.riderHeading ?? null,
+        riderName: payload.riderName,
+        riderPhone: payload.riderPhone,
+        riderStatus: payload.riderStatus,
+        customerLat: payload.customerLat ?? null,
+        customerLng: payload.customerLng ?? null,
+        landmarkLabel: payload.landmarkLabel,
+        orderStatus: payload.orderStatus,
+        riderUpdatedAt: nowIso,
+        fallbackOrder: targetOrder,
+      });
+
+      if (!sqlOk && !cloudOk) {
+        if (!silent) notify('Unable to sync tracking update.', 'error');
+        return;
+      }
+      if (!silent) {
+        notify('Live tracking updated across Customer, Staff & Admin.', 'success');
+      }
+      load();
+    } catch (err: unknown) {
+      if (!silent) {
+        notify(err instanceof Error ? err.message : 'Unable to update tracking location.', 'error');
+      }
+    } finally {
+      setSavingLocation(false);
+    }
+  };
+
+  const stopLiveGps = () => {
+    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setLiveGpsActive(false);
+  };
+
+  const toggleLiveGps = () => {
+    if (!selectedOrder) return;
+    if (liveGpsActive) {
+      stopLiveGps();
+      notify('Live Rider GPS broadcast stopped.', 'info');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      notify('Geolocation is not available in this browser.', 'error');
+      return;
+    }
+    setLiveGpsActive(true);
+    const snapshot = selectedOrder;
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        void pushLocationUpdate(
+          snapshot,
+          {
+            riderLat: Number(pos.coords.latitude.toFixed(6)),
+            riderLng: Number(pos.coords.longitude.toFixed(6)),
+            riderHeading: pos.coords.heading ?? 0,
+            riderName: riderName.trim() || user?.fullName || 'DTB Rider',
+            riderPhone: riderPhone.trim(),
+            riderStatus,
+            orderStatus:
+              riderStatus === 'Delivered'
+                ? 'Delivered'
+                : riderStatus === 'Out for Delivery' || riderStatus === 'Arriving Soon'
+                ? 'Out for Delivery'
+                : undefined,
+          },
+          true
+        );
+      },
+      (err) => {
+        stopLiveGps();
+        notify(
+          err.code === err.PERMISSION_DENIED
+            ? 'GPS permission denied. Tap anywhere on the map to place the rider manually.'
+            : 'Unable to watch GPS position.',
+          'error'
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 12000 }
+    );
+    notify('Broadcasting live rider GPS to customer map.', 'success');
+  };
+
+  const stepAlongRoute = () => {
+    if (!selectedOrder) return;
+    const pts = routePointsRef.current;
+    if (pts.length >= 2) {
+      const nextIdx = Math.min(pts.length - 1, simIndexRef.current + Math.max(1, Math.floor(pts.length / 8)));
+      simIndexRef.current = nextIdx;
+      const target = pts[nextIdx];
+      const nextRiderStatus = nextIdx >= pts.length - 1 ? 'Arriving Soon' : riderStatus;
+      setRiderStatus(nextRiderStatus);
+      void pushLocationUpdate(selectedOrder, {
+        riderLat: Number(target.lat.toFixed(6)),
+        riderLng: Number(target.lng.toFixed(6)),
+        riderName: riderName.trim() || user?.fullName || 'DTB Rider',
+        riderPhone: riderPhone.trim(),
+        riderStatus: nextRiderStatus,
+        orderStatus: 'Out for Delivery',
+      });
+    } else {
+      const fb = resolveFallbackLocationPoint({
+        shippingAddress: String(selectedOrder.shipping_address || ''),
+        city: String(selectedOrder.city || ''),
+        province: String(selectedOrder.province || ''),
+        postalCode: String(selectedOrder.postal_code || ''),
+      });
+      const cLat =
+        selectedOrder.customer_lat !== null && selectedOrder.customer_lat !== undefined
+          ? Number(selectedOrder.customer_lat)
+          : fb.lat;
+      const cLng =
+        selectedOrder.customer_lng !== null && selectedOrder.customer_lng !== undefined
+          ? Number(selectedOrder.customer_lng)
+          : fb.lng;
+      const curLat =
+        selectedOrder.rider_lat !== null && selectedOrder.rider_lat !== undefined
+          ? Number(selectedOrder.rider_lat)
+          : STORE_ORIGIN.lat;
+      const curLng =
+        selectedOrder.rider_lng !== null && selectedOrder.rider_lng !== undefined
+          ? Number(selectedOrder.rider_lng)
+          : STORE_ORIGIN.lng;
+      const nextLat = Number((curLat + (cLat - curLat) * 0.35).toFixed(6));
+      const nextLng = Number((curLng + (cLng - curLng) * 0.35).toFixed(6));
+      void pushLocationUpdate(selectedOrder, {
+        riderLat: nextLat,
+        riderLng: nextLng,
+        riderName: riderName.trim() || user?.fullName || 'DTB Rider',
+        riderPhone: riderPhone.trim(),
+        riderStatus: 'Out for Delivery',
+        orderStatus: 'Out for Delivery',
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!autoSimActive || !selectedOrder) return;
+    const timer = window.setInterval(() => {
+      const pts = routePointsRef.current;
+      if (pts.length >= 2 && simIndexRef.current >= pts.length - 1) {
+        setAutoSimActive(false);
+        return;
+      }
+      stepAlongRoute();
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [autoSimActive, selectedOrder?.order_number, riderName, riderPhone, riderStatus]);
+
+  const handleGeocodeCustomer = async () => {
+    if (!selectedOrder) return;
+    const addrQuery = [
+      selectedOrder.shipping_address,
+      selectedOrder.city,
+      selectedOrder.province,
+      selectedOrder.postal_code,
+      'Philippines',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    setGeocodingCustomer(true);
+    try {
+      const res = await apiFetch<{
+        lat: number;
+        lng: number;
+        formattedAddress: string;
+        landmark?: string;
+      }>('/api/maps/geocode', {
+        method: 'POST',
+        body: JSON.stringify({
+          address: addrQuery,
+          city: String(selectedOrder.city || ''),
+          province: String(selectedOrder.province || ''),
+          postalCode: String(selectedOrder.postal_code || ''),
+        }),
+      });
+      const detectedLm =
+        res.landmark ||
+        detectAddressLandmark({
+          shippingAddress: String(selectedOrder.shipping_address || ''),
+          city: String(selectedOrder.city || ''),
+          province: String(selectedOrder.province || ''),
+          postalCode: String(selectedOrder.postal_code || ''),
+          lat: res.lat,
+          lng: res.lng,
+        });
+      await pushLocationUpdate(selectedOrder, {
+        customerLat: res.lat,
+        customerLng: res.lng,
+        landmarkLabel: detectedLm,
+      });
+      notify(`Customer location & landmark pinned: ${detectedLm || res.formattedAddress}`, 'success');
+    } catch (err: unknown) {
+      if (isQuotaExceededError(err)) dispatchGmpQuotaExceeded();
+      notify(err instanceof Error ? err.message : 'Unable to geocode customer address.', 'error');
+    } finally {
+      setGeocodingCustomer(false);
+    }
+  };
+
+  const hasCustomerGps =
+    selectedOrder &&
+    selectedOrder.customer_lat !== null &&
+    selectedOrder.customer_lat !== undefined &&
+    selectedOrder.customer_lng !== null &&
+    selectedOrder.customer_lng !== undefined &&
+    Number.isFinite(Number(selectedOrder.customer_lat)) &&
+    Number.isFinite(Number(selectedOrder.customer_lng));
+
+  const fallbackPoint = selectedOrder
+    ? resolveFallbackLocationPoint({
+        shippingAddress: String(selectedOrder.shipping_address || ''),
+        city: String(selectedOrder.city || ''),
+        province: String(selectedOrder.province || ''),
+        postalCode: String(selectedOrder.postal_code || ''),
+      })
+    : { lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng, label: STORE_ORIGIN.city, isEstimated: true, landmark: '' };
+
+  const activeCustomerCoords = selectedOrder
+    ? hasCustomerGps
+      ? {
+          lat: Number(selectedOrder.customer_lat),
+          lng: Number(selectedOrder.customer_lng),
+          isApproximate: false,
+        }
+      : {
+          lat: fallbackPoint.lat,
+          lng: fallbackPoint.lng,
+          isApproximate: fallbackPoint.isEstimated,
+        }
+    : { lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng, isApproximate: true };
+
+  const activeRiderCoords =
+    selectedOrder &&
+    selectedOrder.rider_lat !== null &&
+    selectedOrder.rider_lat !== undefined &&
+    selectedOrder.rider_lng !== null &&
+    selectedOrder.rider_lng !== undefined &&
+    Number.isFinite(Number(selectedOrder.rider_lat)) &&
+    Number.isFinite(Number(selectedOrder.rider_lng))
+      ? { lat: Number(selectedOrder.rider_lat), lng: Number(selectedOrder.rider_lng) }
+      : null;
+
+  const activeLandmark = selectedOrder
+    ? String(selectedOrder.landmark_label || '') ||
+      detectAddressLandmark({
+        shippingAddress: String(selectedOrder.shipping_address || ''),
+        city: String(selectedOrder.city || ''),
+        province: String(selectedOrder.province || ''),
+        postalCode: String(selectedOrder.postal_code || ''),
+        lat: activeCustomerCoords.lat,
+        lng: activeCustomerCoords.lng,
+      })
+    : '';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-2xl font-bold text-white flex items-center gap-2">
+            <Navigation className="w-4 h-4 text-[#00B14F]" />
+            Admin Live Delivery & Rider Tracking
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Monitor both every customer's exact drop-off location & landmark and the live GPS position of the assigned Staff Rider delivering the order.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={load}
+          className="px-3.5 py-2 rounded-lg border border-white/15 text-xs text-slate-200 hover:bg-white/5 inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className="w-2.5 h-2.5" />
+          Refresh Tracking
+        </button>
+      </div>
+
+      {filtered.length === 0 ? (
+        <div className="bg-[#0F131C] border border-white/10 rounded-xl p-10 text-center text-xs text-slate-400 space-y-2">
+          <MapPin className="w-4 h-4 text-slate-500 mx-auto" />
+          <p className="text-sm font-medium text-white">No Door-to-Door Delivery orders found</p>
+          <p>When customers place delivery orders, their live locations and assigned riders appear here.</p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Queue: Customer Name + Ordered Products + Landmark + Rider */}
+          <div className="lg:col-span-4 space-y-2.5 lg:max-h-[700px] lg:overflow-y-auto pr-1">
+            {filtered.map((o) => {
+              const isSelected = String(o.order_number) === String(selectedOrder?.order_number);
+              const pinned = o.customer_lat !== null && o.customer_lat !== undefined;
+              const lm =
+                String(o.landmark_label || '') ||
+                detectAddressLandmark({
+                  shippingAddress: String(o.shipping_address || ''),
+                  city: String(o.city || ''),
+                  province: String(o.province || ''),
+                });
+              return (
+                <button
+                  key={String(o.order_number)}
+                  type="button"
+                  onClick={() => {
+                    stopLiveGps();
+                    setSelectedOrderNumber(String(o.order_number));
+                  }}
+                  className={`w-full text-left p-3.5 rounded-xl border transition-colors text-xs space-y-1.5 ${
+                    isSelected
+                      ? 'bg-[#101B16] border-[#00B14F] ring-1 ring-[#00B14F]/40'
+                      : 'bg-[#0F131C] border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-white truncate">{String(o.customer_name)}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                        o.order_status === 'Delivered'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : o.order_status === 'Out for Delivery'
+                          ? 'bg-[#00B14F]/20 text-[#4ADE80]'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {String(o.order_status)}
+                    </span>
+                  </div>
+                  <p className="text-[#70BEFF] font-medium line-clamp-2">
+                    {getAdminOrderItemsPreview(o)}
+                  </p>
+                  {lm && (
+                    <p className="text-[11px] text-emerald-300 truncate inline-flex items-center gap-1 max-w-full">
+                      <Landmark className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">{lm}</span>
+                    </p>
+                  )}
+                  <p className="text-slate-400 truncate">
+                    {String(o.shipping_address)}, {String(o.city)}
+                  </p>
+                  <div className="flex items-center justify-between pt-1 text-[11px]">
+                    <span className={o.rider_name ? 'text-[#4ADE80]' : 'text-amber-300'}>
+                      <UserCheck className="w-2.5 h-2.5 inline mr-1" />
+                      {o.rider_name ? String(o.rider_name) : 'Unassigned'}
+                    </span>
+                    <span className={pinned ? 'text-emerald-400' : 'text-amber-300'}>
+                      {pinned ? 'GPS Pinned' : 'Approx. Pin'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Live Map + Staff Rider Assignment & Dispatch */}
+          {selectedOrder && (
+            <div className="lg:col-span-8 space-y-4 min-w-0">
+              <GrabStyleTrackingMap
+                mode="admin"
+                orderNumber={String(selectedOrder.order_number)}
+                orderStatus={String(selectedOrder.order_status)}
+                customerName={String(selectedOrder.customer_name || 'Customer')}
+                customerAddress={`${String(selectedOrder.shipping_address || '')}, ${String(selectedOrder.city || '')}, ${String(selectedOrder.province || '')} ${String(selectedOrder.postal_code || '')}`}
+                customerPhone={String(selectedOrder.customer_phone || '')}
+                landmarkLabel={activeLandmark}
+                customerCoords={activeCustomerCoords}
+                riderCoords={activeRiderCoords}
+                riderName={riderName}
+                riderPhone={riderPhone}
+                riderStatus={riderStatus}
+                riderUpdatedAt={
+                  selectedOrder.rider_updated_at ? String(selectedOrder.rider_updated_at) : null
+                }
+                pinClickTarget={pinClickTarget}
+                onMapClickRiderPosition={(coords) => {
+                  void pushLocationUpdate(selectedOrder, {
+                    riderLat: Number(coords.lat.toFixed(6)),
+                    riderLng: Number(coords.lng.toFixed(6)),
+                    riderName: riderName.trim() || user?.fullName || 'DTB Rider',
+                    riderPhone: riderPhone.trim(),
+                    riderStatus,
+                    orderStatus:
+                      riderStatus === 'Delivered'
+                        ? 'Delivered'
+                        : riderStatus === 'Out for Delivery' || riderStatus === 'Arriving Soon'
+                        ? 'Out for Delivery'
+                        : undefined,
+                  });
+                }}
+                onMapClickCustomerPosition={(coords) => {
+                  const nextLm = detectAddressLandmark({
+                    shippingAddress: String(selectedOrder.shipping_address || ''),
+                    city: String(selectedOrder.city || ''),
+                    province: String(selectedOrder.province || ''),
+                    postalCode: String(selectedOrder.postal_code || ''),
+                    lat: coords.lat,
+                    lng: coords.lng,
+                  });
+                  void pushLocationUpdate(selectedOrder, {
+                    customerLat: Number(coords.lat.toFixed(6)),
+                    customerLng: Number(coords.lng.toFixed(6)),
+                    landmarkLabel: nextLm,
+                  });
+                }}
+                onRoutePathReady={(pts) => {
+                  routePointsRef.current = pts;
+                }}
+              />
+
+              <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-5 space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-white">
+                      {String(selectedOrder.customer_name)} — {getAdminOrderItemsPreview(selectedOrder)}
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Contact: <span className="font-mono text-slate-200">{String(selectedOrder.customer_phone)}</span> ·{' '}
+                      {activeLandmark || `${String(selectedOrder.city)}, ${String(selectedOrder.province)}`}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex rounded-lg border border-white/15 bg-[#07090E] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setPinClickTarget('rider')}
+                        className={`px-2.5 py-1 rounded ${
+                          pinClickTarget === 'rider'
+                            ? 'bg-[#00B14F] text-white font-semibold'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Tap Map = Move Rider
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPinClickTarget('customer')}
+                        className={`px-2.5 py-1 rounded ${
+                          pinClickTarget === 'customer'
+                            ? 'bg-amber-500 text-black font-semibold'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        Tap Map = Customer Pin
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleGeocodeCustomer}
+                      disabled={geocodingCustomer}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 inline-flex items-center gap-1.5 font-medium"
+                    >
+                      <MapPin className="w-2.5 h-2.5" />
+                      {geocodingCustomer ? 'Locating Address...' : 'Auto-Pin Customer Address'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {staffMembers.length > 0 && (
+                    <div>
+                      <label className="block text-slate-400 mb-1">Assign Staff Account</label>
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const chosen = staffMembers.find((m) => String(m.email) === e.target.value);
+                          if (chosen) {
+                            setRiderName(String(chosen.full_name || chosen.username || ''));
+                            if (chosen.phone) setRiderPhone(String(chosen.phone));
+                          }
+                        }}
+                        className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white"
+                      >
+                        <option value="">Choose Staff...</option>
+                        {staffMembers.map((m) => (
+                          <option key={String(m.id || m.email)} value={String(m.email)}>
+                            {String(m.full_name)} ({String(m.role)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-slate-400 mb-1">Delivering Staff / Rider</label>
+                    <input
+                      type="text"
+                      value={riderName}
+                      onChange={(e) => setRiderName(e.target.value)}
+                      placeholder="Staff or rider name"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Rider Contact #</label>
+                    <input
+                      type="text"
+                      value={riderPhone}
+                      onChange={(e) => setRiderPhone(e.target.value)}
+                      placeholder="+63 9XX XXX XXXX"
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Delivery Stage</label>
+                    <select
+                      value={riderStatus}
+                      onChange={(e) => setRiderStatus(e.target.value)}
+                      className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-white"
+                    >
+                      {ADMIN_RIDER_STAGES.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={toggleLiveGps}
+                    className={`px-3.5 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                      liveGpsActive
+                        ? 'bg-red-500/20 border border-red-500/50 text-red-300 hover:bg-red-500/30'
+                        : 'bg-[#00B14F] text-white hover:bg-[#009A44]'
+                    }`}
+                  >
+                    <LocateFixed className={`w-2.5 h-2.5 ${liveGpsActive ? 'animate-pulse' : ''}`} />
+                    {liveGpsActive ? 'Stop GPS Broadcast' : 'Broadcast Rider GPS'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={stepAlongRoute}
+                    disabled={savingLocation}
+                    className="px-3.5 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 font-medium inline-flex items-center gap-1.5"
+                  >
+                    <Navigation className="w-2.5 h-2.5" />
+                    Step Rider Along Route
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAutoSimActive((v) => !v)}
+                    className={`px-3.5 py-2 rounded-lg border font-medium inline-flex items-center gap-1.5 ${
+                      autoSimActive
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                        : 'border-white/15 text-slate-200 hover:bg-white/5'
+                    }`}
+                  >
+                    {autoSimActive ? <Square className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+                    {autoSimActive ? 'Stop Auto-Move' : 'Auto-Move Along Route'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={savingLocation}
+                    onClick={() =>
+                      void pushLocationUpdate(selectedOrder, {
+                        riderName: riderName.trim() || user?.fullName || 'DTB Rider',
+                        riderPhone: riderPhone.trim(),
+                        riderStatus,
+                        riderLat: activeRiderCoords?.lat ?? STORE_ORIGIN.lat,
+                        riderLng: activeRiderCoords?.lng ?? STORE_ORIGIN.lng,
+                        orderStatus:
+                          riderStatus === 'Delivered'
+                            ? 'Delivered'
+                            : riderStatus === 'Out for Delivery' || riderStatus === 'Arriving Soon'
+                            ? 'Out for Delivery'
+                            : undefined,
+                      })
+                    }
+                    className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] disabled:opacity-50 sm:ml-auto"
+                  >
+                    {savingLocation ? 'Saving...' : 'Save Dispatch Status'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -72,6 +72,42 @@ const DAVAO_DISTRICTS: Record<string, GeoPoint> = {
   calinan: { lat: 7.1886, lng: 125.4518, zone: 'davao_city', label: 'Calinan, Davao City', roadFactor: 1.2 },
 };
 
+interface KnownLandmark {
+  keywords: string[];
+  label: string;
+  lat: number;
+  lng: number;
+}
+
+const DAVAO_LANDMARKS: KnownLandmark[] = [
+  { keywords: ['sm city davao', 'sm ecoland', 'ecoland terminal', 'quiboloy'], label: 'SM City Davao (Ecoland)', lat: 7.0493, lng: 125.5877 },
+  { keywords: ['abreeza', 'ayala malls abreeza'], label: 'Abreeza Mall (Bajada)', lat: 7.0912, lng: 125.6111 },
+  { keywords: ['sm lanang', 'lanang premier'], label: 'SM Lanang Premier', lat: 7.0989, lng: 125.6307 },
+  { keywords: ['gaisano mall', 'gmall bajada', 'gaisano bajada', 'gmall of davao'], label: 'Gaisano Mall of Davao (Bajada)', lat: 7.0781, lng: 125.6137 },
+  { keywords: ['victoria plaza', 'nccc victoria'], label: 'NCCC Victoria Plaza (Bajada)', lat: 7.0846, lng: 125.6125 },
+  { keywords: ['nccc buhangin', 'buhangin gym', 'milan buhangin'], label: 'NCCC Mall Buhangin', lat: 7.1149, lng: 125.6186 },
+  { keywords: ['ateneo', 'addu', 'jacinto', 'claveria'], label: 'Ateneo de Davao / Jacinto Area', lat: 7.0715, lng: 125.6129 },
+  { keywords: ['um matina', 'university of mindanao'], label: 'University of Mindanao (Matina)', lat: 7.0642, lng: 125.5956 },
+  { keywords: ['city hall', 'san pedro', 'rizal park'], label: 'Davao City Hall / San Pedro Square', lat: 7.0645, lng: 125.6081 },
+  { keywords: ['peoples park', 'people s park', 'palma gil'], label: "People's Park (Palma Gil St.)", lat: 7.0695, lng: 125.6095 },
+  { keywords: ['roxas night market', 'aldevinco'], label: 'Roxas Night Market / Aldevinco', lat: 7.0706, lng: 125.6136 },
+  { keywords: ['spmc', 'southern philippines medical'], label: 'Southern Philippines Medical Center (SPMC)', lat: 7.0956, lng: 125.6199 },
+  { keywords: ['davao doctors', 'quirino'], label: 'Davao Doctors Hospital (Quirino)', lat: 7.0686, lng: 125.6012 },
+  { keywords: ['matina town square', 'mts', 'matina crossing'], label: 'Matina Town Square / Matina Crossing', lat: 7.0604, lng: 125.5931 },
+  { keywords: ['matina pangi', 'matina aplaya'], label: 'Matina Pangi / Aplaya Junction', lat: 7.0545, lng: 125.5762 },
+  { keywords: ['gaisano toril', 'toril poblacion', 'rasay toril'], label: 'Gaisano Grand Mall Toril', lat: 7.0185, lng: 125.4972 },
+  { keywords: ['up mindanao', 'mintal market'], label: 'UP Mindanao / Mintal Poblacion', lat: 7.0872, lng: 125.4956 },
+  { keywords: ['davao airport', 'bangoy airport', 'francisco bangoy'], label: 'Davao International Airport (Sasa)', lat: 7.1255, lng: 125.6458 },
+  { keywords: ['sasa wharf', 'samal ferry'], label: 'Sasa Wharf / Ferry Terminal', lat: 7.1319, lng: 125.6619 },
+  { keywords: ['citimall maa', 'nccc maa', 'snr davao', 's r davao', 'macarthur highway maa'], label: 'S&R / NCCC Maa Junction', lat: 7.0698, lng: 125.5918 },
+  { keywords: ['felcris', 'centrale'], label: 'Felcris Centrale (Quimpo Blvd.)', lat: 7.0573, lng: 125.6033 },
+  { keywords: ['azuela cove'], label: 'Azuela Cove (Lanang)', lat: 7.1072, lng: 125.6468 },
+  { keywords: ['gaisano grand tibungco', 'tibungco'], label: 'Tibungco Public Market / Crossing', lat: 7.1947, lng: 125.6512 },
+  { keywords: ['gaisano grand panabo', 'panabo'], label: 'Panabo City Public Market / Highway', lat: 7.3081, lng: 125.6836 },
+  { keywords: ['gaisano tagum', 'tagum city hall', 'new city hall tagum'], label: 'Tagum City Center / Gaisano Mall', lat: 7.4479, lng: 125.8078 },
+  { keywords: ['gaisano digos', 'digos'], label: 'Digos City Center', lat: 6.7496, lng: 125.3572 },
+];
+
 const PH_CITIES: Record<string, GeoPoint> = {
   'davao city': { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
   davao: { lat: 7.0712293, lng: 125.6187042, zone: 'davao_city', label: 'Davao City', roadFactor: 1.15 },
@@ -419,6 +455,23 @@ function resolveGeoPoint(addressInput: {
   const provNorm = normalizeLoc(provRaw);
   const postal = (addressInput.postalCode || '').trim();
 
+  // 0. Check known Davao/Region landmarks mentioned in address first for accurate local pin
+  const combinedNorm = `${streetNorm} ${cityNorm}`.trim();
+  for (const lm of DAVAO_LANDMARKS) {
+    if (lm.keywords.some((kw) => combinedNorm.includes(kw))) {
+      return {
+        point: {
+          lat: lm.lat,
+          lng: lm.lng,
+          zone: lm.lat > 7.25 || lm.lat < 6.85 ? 'davao_region' : 'davao_city',
+          label: lm.label,
+          roadFactor: 1.18,
+        },
+        isEstimated: false,
+      };
+    }
+  }
+
   // 1. If buyer is in Davao City, check barangay/district for tighter km distance
   if (
     cityNorm === 'davao' ||
@@ -496,21 +549,113 @@ function resolveGeoPoint(addressInput: {
   return { point: null, isEstimated: true };
 }
 
+export function detectAddressLandmark(params: {
+  shippingAddress?: string;
+  city?: string;
+  province?: string;
+  postalCode?: string;
+  lat?: number | null;
+  lng?: number | null;
+}): string {
+  const streetNorm = normalizeLoc(params.shippingAddress || '');
+  const cityNorm = normalizeLoc(params.city || '');
+  const combinedNorm = `${streetNorm} ${cityNorm}`.trim();
+
+  for (const lm of DAVAO_LANDMARKS) {
+    if (lm.keywords.some((kw) => combinedNorm.includes(kw))) {
+      return `Near ${lm.label}`;
+    }
+  }
+
+  const rawAddress = (params.shippingAddress || '').trim();
+  const subdMatch = rawAddress.match(/\b([A-Za-z0-9'.-]+\s+(?:Subdivision|Subd\.?|Village|Homes|Heights|Executive|Residences|Compound|Phase\s+\d+))\b/i);
+  if (subdMatch?.[1]) {
+    return `Near ${subdMatch[1].trim()}`;
+  }
+
+  const brgyMatch = rawAddress.match(/\b(?:Brgy\.?|Barangay)\s+([A-Za-z0-9'.-]+(?:\s+[A-Za-z0-9'.-]+){0,2})/i);
+  if (brgyMatch?.[1]) {
+    const cleanBrgy = brgyMatch[1].replace(/[,.]+$/, '').trim();
+    return `Brgy. ${cleanBrgy}${params.city ? `, ${params.city.trim()}` : ''}`;
+  }
+
+  for (const [, pt] of Object.entries(DAVAO_DISTRICTS)) {
+    const keyPart = pt.label.split(',')[0].toLowerCase();
+    if (combinedNorm.includes(keyPart)) {
+      return `Near ${pt.label}`;
+    }
+  }
+
+  const hasValidCoords =
+    typeof params.lat === 'number' &&
+    typeof params.lng === 'number' &&
+    Number.isFinite(params.lat) &&
+    Number.isFinite(params.lng);
+
+  if (hasValidCoords) {
+    let closestLm: KnownLandmark | null = null;
+    let closestKm = Number.POSITIVE_INFINITY;
+    for (const lm of DAVAO_LANDMARKS) {
+      const d = haversineKm(params.lat as number, params.lng as number, lm.lat, lm.lng);
+      if (d < closestKm) {
+        closestKm = d;
+        closestLm = lm;
+      }
+    }
+    if (closestLm && closestKm <= 3.0) {
+      return closestKm <= 0.45
+        ? `At ${closestLm.label}`
+        : `Near ${closestLm.label} (~${closestKm.toFixed(1)} km)`;
+    }
+
+    let closestDist: GeoPoint | null = null;
+    let distKm = Number.POSITIVE_INFINITY;
+    for (const pt of Object.values(DAVAO_DISTRICTS)) {
+      const d = haversineKm(params.lat as number, params.lng as number, pt.lat, pt.lng);
+      if (d < distKm) {
+        distKm = d;
+        closestDist = pt;
+      }
+    }
+    if (closestDist && distKm <= 6.0) {
+      return `Near ${closestDist.label}`;
+    }
+  }
+
+  const { point } = resolveGeoPoint({
+    shippingAddress: params.shippingAddress,
+    city: params.city,
+    province: params.province,
+    postalCode: params.postalCode,
+  });
+  if (point) {
+    return `Near ${point.label}`;
+  }
+  const cityLabel = [params.city?.trim(), params.province?.trim()].filter(Boolean).join(', ');
+  return cityLabel ? `Near ${cityLabel}` : '';
+}
+
 export function resolveFallbackLocationPoint(addressInput: {
   shippingAddress?: string;
   city?: string;
   province?: string;
   postalCode?: string;
-}): { lat: number; lng: number; label: string; isEstimated: boolean } {
+}): { lat: number; lng: number; label: string; isEstimated: boolean; landmark: string } {
   const { point, isEstimated } = resolveGeoPoint(addressInput);
+  const landmark = detectAddressLandmark({
+    ...addressInput,
+    lat: point?.lat ?? null,
+    lng: point?.lng ?? null,
+  });
   if (point) {
-    return { lat: point.lat, lng: point.lng, label: point.label, isEstimated };
+    return { lat: point.lat, lng: point.lng, label: point.label, isEstimated, landmark };
   }
   return {
     lat: STORE_ORIGIN.lat,
     lng: STORE_ORIGIN.lng,
     label: [addressInput.city, addressInput.province].filter(Boolean).join(', ') || STORE_ORIGIN.city,
     isEstimated: true,
+    landmark,
   };
 }
 

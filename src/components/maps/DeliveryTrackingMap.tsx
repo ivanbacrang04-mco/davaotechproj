@@ -14,6 +14,7 @@ import {
   Clock,
   Crosshair,
   ExternalLink,
+  Landmark,
   MapPin,
   Navigation,
   Phone,
@@ -325,11 +326,15 @@ export function CheckoutLocationPickerMap({
   lng,
   onPickLocation,
   matchedLabel,
+  landmarkLabel,
+  autoGeocoding = false,
 }: {
   lat: number | null;
   lng: number | null;
   onPickLocation: (coords: { lat: number; lng: number }, shouldReverseGeocode?: boolean) => void;
   matchedLabel?: string;
+  landmarkLabel?: string;
+  autoGeocoding?: boolean;
 }) {
   const { useFallbackMap, markGmpUnavailable } = useGmpFallbackTrigger();
   const [panKey, setPanKey] = useState(0);
@@ -356,34 +361,57 @@ export function CheckoutLocationPickerMap({
   return (
     <div className="rounded-xl border border-white/12 bg-[#0B0E14] overflow-hidden">
       <div className="px-3.5 py-2.5 border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#101520]">
-        <div className="min-w-0">
-          <p className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
-            <MapPin className="w-3 h-3 text-[#00B14F] shrink-0" />
-            Google Maps Delivery Pin
-          </p>
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+              <MapPin className="w-2.5 h-2.5 text-[#00B14F] shrink-0" />
+              Google Maps Delivery Pin
+            </p>
+            {autoGeocoding ? (
+              <span className="px-2 py-0.5 rounded bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-medium text-[#60A5FA]">
+                Detecting landmark...
+              </span>
+            ) : landmarkLabel ? (
+              <span className="px-2 py-0.5 rounded bg-[#00B14F]/15 border border-[#00B14F]/40 text-[11px] font-semibold text-[#4ADE80] inline-flex items-center gap-1">
+                <Landmark className="w-2.5 h-2.5 shrink-0" />
+                {landmarkLabel}
+              </span>
+            ) : null}
+          </div>
           <p className="text-[11px] text-slate-400 truncate">
             {hasPinnedCustomer
               ? `Pinned: ${(lat as number).toFixed(5)}, ${(lng as number).toFixed(5)}${matchedLabel ? ` · ${matchedLabel}` : ''}`
-              : 'Tap anywhere on Google Maps, drag the pin, or use Current GPS above.'}
+              : 'Type your delivery address above to auto-pin & detect landmark, or tap on the map.'}
           </p>
         </div>
       </div>
 
       {useFallbackMap ? (
-        <div className="relative w-full h-[250px] sm:h-[290px] bg-[#0B0E14]">
+        <div className="relative w-full h-[230px] sm:h-[270px] bg-[#0B0E14]">
           <iframe
+            key={googleEmbedPinUrl}
             title="Google Maps Delivery Location"
             src={googleEmbedPinUrl}
             className="w-full h-full border-0"
             loading="lazy"
             referrerPolicy="no-referrer-when-downgrade"
           />
-          <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto bg-[#090B0F]/90 border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur-xs">
-            Showing pinned coordinates on Google Maps. Use "Pin Address" or "Current GPS Location" above to update.
+          <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto sm:max-w-md bg-[#090B0F]/92 border border-[#00B14F]/40 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-100 backdrop-blur-xs shadow-lg space-y-0.5">
+            {landmarkLabel ? (
+              <p className="font-semibold text-[#4ADE80] inline-flex items-center gap-1.5">
+                <Landmark className="w-2.5 h-2.5 shrink-0" />
+                Auto-Detected Landmark: {landmarkLabel}
+              </p>
+            ) : null}
+            <p className="text-slate-300">
+              {hasPinnedCustomer
+                ? `Pinned GPS: ${(lat as number).toFixed(5)}, ${(lng as number).toFixed(5)}`
+                : 'Fill up address above or tap "Use Current Location" to pin your drop-off.'}
+            </p>
           </div>
         </div>
       ) : (
-        <div className="w-full h-[250px] sm:h-[290px] relative">
+        <div className="w-full h-[230px] sm:h-[270px] relative">
           <APIProvider
             apiKey={GOOGLE_MAPS_API_KEY}
             libraries={['marker', 'routes']}
@@ -413,8 +441,8 @@ export function CheckoutLocationPickerMap({
                 position={{ lat: STORE_ORIGIN.lat, lng: STORE_ORIGIN.lng }}
                 title={STORE_ORIGIN.name}
               >
-                <div className="px-2 py-1 rounded-lg bg-[#090B0F] border border-[#0088FF] text-[10px] font-semibold text-white shadow-lg flex items-center gap-1">
-                  <Store className="w-3 h-3 text-[#0088FF]" />
+                <div className="px-2 py-0.5 rounded-md bg-[#090B0F] border border-[#0088FF] text-[11px] font-semibold text-white shadow-lg flex items-center gap-1 whitespace-nowrap">
+                  <Store className="w-2.5 h-2.5 text-[#0088FF] shrink-0" />
                   Store Hub
                 </div>
               </AdvancedMarker>
@@ -431,10 +459,10 @@ export function CheckoutLocationPickerMap({
                   title="Your Delivery Pin"
                 >
                   <div className="flex flex-col items-center">
-                    <div className="px-2 py-0.5 rounded bg-[#00B14F] text-white text-[10px] font-bold shadow-md mb-1 whitespace-nowrap">
+                    <div className="px-2 py-0.5 rounded bg-[#00B14F] text-white text-[11px] font-bold shadow-md mb-1 whitespace-nowrap">
                       Drop-off Pin
                     </div>
-                    <div className="w-4 h-4 rounded-full bg-[#00B14F] border-2 border-white shadow-lg" />
+                    <div className="w-3 h-3 rounded-full bg-[#00B14F] border-2 border-white shadow-lg" />
                   </div>
                 </AdvancedMarker>
               )}
@@ -447,12 +475,13 @@ export function CheckoutLocationPickerMap({
 }
 
 export interface GrabTrackingMapProps {
-  mode: 'customer' | 'staff';
+  mode: 'customer' | 'staff' | 'admin';
   orderNumber: string;
   orderStatus: string;
   customerName: string;
   customerAddress: string;
   customerPhone?: string;
+  landmarkLabel?: string;
   storeOrigin?: { name: string; lat: number; lng: number };
   customerCoords: { lat: number; lng: number; isApproximate?: boolean };
   riderCoords: { lat: number; lng: number } | null;
@@ -460,7 +489,9 @@ export interface GrabTrackingMapProps {
   riderPhone?: string;
   riderStatus?: string;
   riderUpdatedAt?: string | null;
+  pinClickTarget?: 'rider' | 'customer';
   onMapClickRiderPosition?: (coords: { lat: number; lng: number }) => void;
+  onMapClickCustomerPosition?: (coords: { lat: number; lng: number }) => void;
   onRoutePathReady?: (
     points: { lat: number; lng: number }[],
     distanceMeters: number,
@@ -475,6 +506,7 @@ export function GrabStyleTrackingMap({
   customerName,
   customerAddress,
   customerPhone,
+  landmarkLabel,
   storeOrigin = STORE_ORIGIN,
   customerCoords,
   riderCoords,
@@ -482,7 +514,9 @@ export function GrabStyleTrackingMap({
   riderPhone,
   riderStatus,
   riderUpdatedAt,
+  pinClickTarget = 'rider',
   onMapClickRiderPosition,
+  onMapClickCustomerPosition,
   onRoutePathReady,
 }: GrabTrackingMapProps) {
   const { useFallbackMap, markGmpUnavailable } = useGmpFallbackTrigger();
@@ -592,11 +626,11 @@ export function GrabStyleTrackingMap({
   return (
     <div className="rounded-xl border border-[#00B14F]/40 bg-[#0B0E14] overflow-hidden shadow-xl shadow-black/40">
       {/* Grab-style Live Status Bar */}
-      <div className="p-4 bg-gradient-to-r from-[#0F1B17] via-[#101622] to-[#101622] border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="relative w-9 h-9 rounded-full bg-[#00B14F]/20 border border-[#00B14F]/60 flex items-center justify-center shrink-0">
+      <div className="p-3 sm:p-4 bg-gradient-to-r from-[#0F1B17] via-[#101622] to-[#101622] border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="relative w-6 h-6 rounded-full bg-[#00B14F]/20 border border-[#00B14F]/60 flex items-center justify-center shrink-0 mt-0.5">
             <span className="absolute inset-0 rounded-full bg-[#00B14F]/25 animate-ping" />
-            <Bike className="w-4 h-4 text-[#00B14F] relative z-10" />
+            <Bike className="w-3 h-3 text-[#00B14F] relative z-10" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -605,7 +639,7 @@ export function GrabStyleTrackingMap({
                 {orderNumber}
               </span>
               <span className="text-[11px] font-medium text-emerald-400 inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 {riderCoords ? 'Live GPS' : 'Google Maps Route'}
               </span>
             </div>
@@ -622,17 +656,17 @@ export function GrabStyleTrackingMap({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="px-3 py-1.5 rounded-lg bg-[#090B0F] border border-[#00B14F]/30 text-xs">
-            <span className="text-slate-400 mr-1.5 inline-flex items-center gap-1">
-              <Route className="w-3 h-3 text-[#00B14F]" />
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div className="px-2.5 py-1 rounded-lg bg-[#090B0F] border border-[#00B14F]/30 text-xs">
+            <span className="text-slate-400 mr-1 inline-flex items-center gap-1">
+              <Route className="w-2.5 h-2.5 text-[#00B14F]" />
               Dist:
             </span>
             <span className="font-mono font-bold text-white tabular-nums">{displayDistanceKm} km</span>
           </div>
-          <div className="px-3 py-1.5 rounded-lg bg-[#090B0F] border border-[#0088FF]/30 text-xs">
-            <span className="text-slate-400 mr-1.5 inline-flex items-center gap-1">
-              <Clock className="w-3 h-3 text-[#0088FF]" />
+          <div className="px-2.5 py-1 rounded-lg bg-[#090B0F] border border-[#0088FF]/30 text-xs">
+            <span className="text-slate-400 mr-1 inline-flex items-center gap-1">
+              <Clock className="w-2.5 h-2.5 text-[#0088FF]" />
               ETA:
             </span>
             <span className="font-mono font-bold text-white tabular-nums">{displayEta}</span>
@@ -641,9 +675,11 @@ export function GrabStyleTrackingMap({
             type="button"
             onClick={() => setRecenterKey((k) => k + 1)}
             title="Recenter Google Map"
-            className="p-2 rounded-lg border border-white/15 bg-[#090B0F] text-slate-200 hover:text-white hover:border-[#00B14F]"
+            aria-label="Recenter Google Map"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-white/15 bg-[#090B0F] text-xs font-medium text-slate-200 hover:text-white hover:border-[#00B14F] whitespace-nowrap"
           >
-            <Crosshair className="w-3.5 h-3.5" />
+            <Crosshair className="w-3 h-3 text-[#00B14F] shrink-0" />
+            <span>Recenter</span>
           </button>
         </div>
       </div>
@@ -697,10 +733,15 @@ export function GrabStyleTrackingMap({
               mapTypeControl={false}
               {...({ colorScheme: 'DARK' } as Record<string, unknown>)}
               onClick={(ev) => {
-                if (mode !== 'staff' || !onMapClickRiderPosition) return;
+                if (mode === 'customer') return;
                 const latLng = ev.detail.latLng;
                 if (!latLng) return;
-                onMapClickRiderPosition({ lat: latLng.lat, lng: latLng.lng });
+                const picked = { lat: latLng.lat, lng: latLng.lng };
+                if (pinClickTarget === 'customer' && onMapClickCustomerPosition) {
+                  onMapClickCustomerPosition(picked);
+                } else if (onMapClickRiderPosition) {
+                  onMapClickRiderPosition(picked);
+                }
               }}
             >
               <FitBoundsHelper triggerKey={recenterKey} points={boundsPoints} />
@@ -728,8 +769,8 @@ export function GrabStyleTrackingMap({
                 title={storeOrigin.name}
               >
                 <div className="flex flex-col items-center cursor-pointer">
-                  <div className="px-2.5 py-1 rounded-lg bg-[#090B0F] border-2 border-[#0088FF] text-[10px] font-bold text-white shadow-lg flex items-center gap-1 whitespace-nowrap">
-                    <Store className="w-3 h-3 text-[#0088FF]" />
+                  <div className="px-2 py-0.5 rounded-md bg-[#090B0F] border border-[#0088FF] text-[11px] font-bold text-white shadow-lg flex items-center gap-1 whitespace-nowrap">
+                    <Store className="w-2.5 h-2.5 text-[#0088FF] shrink-0" />
                     Store Hub
                   </div>
                 </div>
@@ -742,10 +783,10 @@ export function GrabStyleTrackingMap({
                 title={`Customer: ${customerName}`}
               >
                 <div className="flex flex-col items-center cursor-pointer">
-                  <div className="px-2.5 py-0.5 rounded-md bg-[#090B0F] border border-amber-400 text-[10px] font-bold text-amber-300 shadow-lg mb-1 whitespace-nowrap">
-                    {mode === 'staff' ? customerName : 'Your Location'}
+                  <div className="px-2 py-0.5 rounded-md bg-[#090B0F] border border-amber-400 text-[11px] font-bold text-amber-300 shadow-lg mb-1 whitespace-nowrap">
+                    {mode === 'customer' ? 'Your Location' : customerName}
                   </div>
-                  <div className="w-4 h-4 rounded-full bg-amber-400 border-2 border-white shadow-md" />
+                  <div className="w-3 h-3 rounded-full bg-amber-400 border-2 border-white shadow-md" />
                 </div>
               </AdvancedMarker>
 
@@ -758,11 +799,11 @@ export function GrabStyleTrackingMap({
                   zIndex={20}
                 >
                   <div className="relative flex flex-col items-center cursor-pointer">
-                    <span className="absolute -inset-2 rounded-full bg-[#00B14F]/40 animate-ping" />
-                    <div className="relative w-8 h-8 rounded-full bg-[#00B14F] border-2 border-white shadow-xl flex items-center justify-center text-white">
-                      <Bike className="w-4 h-4" />
+                    <span className="absolute -inset-1.5 rounded-full bg-[#00B14F]/40 animate-ping" />
+                    <div className="relative w-6 h-6 rounded-full bg-[#00B14F] border-2 border-white shadow-xl flex items-center justify-center text-white">
+                      <Bike className="w-3 h-3" />
                     </div>
-                    <span className="mt-1 px-2 py-0.5 rounded-md bg-[#00B14F] text-white text-[10px] font-bold shadow whitespace-nowrap">
+                    <span className="mt-1 px-2 py-0.5 rounded-md bg-[#00B14F] text-white text-[11px] font-bold shadow whitespace-nowrap">
                       {riderName || 'Rider'}
                     </span>
                   </div>
@@ -775,7 +816,7 @@ export function GrabStyleTrackingMap({
                   onCloseClick={() => setSelectedPopup(null)}
                 >
                   <div className="text-slate-900 text-xs space-y-0.5 p-0.5">
-                    <p className="font-bold">CIRCUIT ENTHUSIAST COMPUTER STORE</p>
+                    <p className="font-bold">DAVAO TECH BARGAIN STORE HUB</p>
                     <p>{STORE_ORIGIN.addressLabel}</p>
                   </div>
                 </InfoWindow>
@@ -786,9 +827,10 @@ export function GrabStyleTrackingMap({
                   position={{ lat: customerCoords.lat, lng: customerCoords.lng }}
                   onCloseClick={() => setSelectedPopup(null)}
                 >
-                  <div className="text-slate-900 text-xs space-y-0.5 p-0.5 max-w-[220px]">
+                  <div className="text-slate-900 text-xs space-y-0.5 p-0.5 max-w-[230px]">
                     <p className="font-bold">{customerName}</p>
                     <p>{customerAddress}</p>
+                    {landmarkLabel && <p className="font-semibold text-emerald-700">{landmarkLabel}</p>}
                     {customerPhone && <p className="font-mono">{customerPhone}</p>}
                   </div>
                 </InfoWindow>
@@ -809,42 +851,56 @@ export function GrabStyleTrackingMap({
             </GoogleMap>
           </APIProvider>
 
-          <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2">
+          <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-1 rounded-full bg-[#090B0F]/90 border border-[#00B14F]/45 text-[11px] font-semibold text-emerald-300 backdrop-blur-xs shadow-lg inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-[#00B14F] animate-pulse" />
               Grab-Style Google Maps
             </span>
+            {landmarkLabel && (
+              <span className="px-2 py-0.5 rounded-full bg-[#090B0F]/90 border border-amber-400/40 text-[11px] font-medium text-amber-200 backdrop-blur-xs shadow-lg inline-flex items-center gap-1">
+                <Landmark className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                {landmarkLabel}
+              </span>
+            )}
           </div>
 
-          {mode === 'staff' && (
-            <div className="pointer-events-none absolute bottom-3 left-3 right-3 sm:right-auto bg-[#090B0F]/90 border border-white/15 rounded-lg px-3 py-1.5 text-[11px] text-slate-200 backdrop-blur-xs">
-              Tap anywhere on Google Maps to move rider pin, or use Live GPS / Route Simulation below.
+          {mode !== 'customer' && (onMapClickRiderPosition || onMapClickCustomerPosition) && (
+            <div className="pointer-events-none absolute bottom-3 left-3 right-3 sm:right-auto bg-[#090B0F]/90 border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-slate-200 backdrop-blur-xs">
+              {pinClickTarget === 'customer'
+                ? 'Tap anywhere on Google Maps to adjust Customer Drop-off pin.'
+                : 'Tap anywhere on Google Maps to update Staff/Rider live pin, or use Live GPS / Route Simulation.'}
             </div>
           )}
         </div>
       )}
 
       {/* Grab-style Bottom Destination & Rider Strip */}
-      <div className="px-4 py-3 bg-[#101622] border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <Navigation className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+      <div className="px-3.5 py-2.5 bg-[#101622] border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+        <div className="flex items-start gap-2 min-w-0">
+          <Navigation className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
           <div className="min-w-0">
-            <p className="text-white font-medium truncate">
+            <p className="text-white font-medium break-words">
               Drop-off: {customerName}
               {customerCoords.isApproximate && (
-                <span className="ml-2 text-[10px] text-amber-300">(Approximate city pin)</span>
+                <span className="ml-2 text-[11px] text-amber-300">(Approximate city pin)</span>
               )}
             </p>
-            <p className="text-slate-400 truncate">{customerAddress}</p>
+            <p className="text-slate-300 break-words">{customerAddress}</p>
+            {landmarkLabel && (
+              <p className="text-[11px] text-[#4ADE80] inline-flex items-center gap-1 mt-0.5">
+                <Landmark className="w-2.5 h-2.5 shrink-0" />
+                <span>{landmarkLabel}</span>
+              </p>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {customerPhone && mode === 'staff' && (
+          {customerPhone && mode !== 'customer' && (
             <a
               href={`tel:${customerPhone}`}
               className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#090B0F] text-slate-200 hover:text-white inline-flex items-center gap-1.5"
             >
-              <Phone className="w-3 h-3 text-emerald-400" />
+              <Phone className="w-2.5 h-2.5 text-emerald-400" />
               Call Customer
             </a>
           )}
@@ -852,9 +908,9 @@ export function GrabStyleTrackingMap({
             href={googleMapsNavUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="px-3 py-1.5 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/40 text-[#4ADE80] hover:bg-[#00B14F]/25 inline-flex items-center gap-1.5 font-semibold"
+            className="px-2.5 py-1.5 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/40 text-[#4ADE80] hover:bg-[#00B14F]/25 inline-flex items-center gap-1.5 font-semibold"
           >
-            <ExternalLink className="w-3 h-3" />
+            <ExternalLink className="w-2.5 h-2.5" />
             Open in Google Maps
           </a>
         </div>
@@ -884,10 +940,10 @@ export function StoreHubLocationMap({
 
   return (
     <div className="rounded-xl border border-[#00B14F]/35 bg-[#0B0E14] overflow-hidden shadow-lg">
-      <div className="p-4 bg-gradient-to-r from-[#0F1B17] via-[#101622] to-[#101622] border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-full bg-[#00B14F]/15 border border-[#00B14F]/50 flex items-center justify-center shrink-0">
-            <Store className="w-4 h-4 text-[#00B14F]" />
+      <div className="p-3 sm:p-4 bg-gradient-to-r from-[#0F1B17] via-[#101622] to-[#101622] border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-6 h-6 rounded-full bg-[#00B14F]/15 border border-[#00B14F]/50 flex items-center justify-center shrink-0 mt-0.5">
+            <Store className="w-3 h-3 text-[#00B14F]" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -910,24 +966,26 @@ export function StoreHubLocationMap({
             type="button"
             onClick={() => setRecenterKey((k) => k + 1)}
             title="Center on Store"
-            className="p-2 rounded-lg border border-white/15 bg-[#090B0F] text-slate-200 hover:text-white hover:border-[#00B14F]"
+            aria-label="Center on Store"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#090B0F] text-xs font-medium text-slate-200 hover:text-white hover:border-[#00B14F] whitespace-nowrap"
           >
-            <Crosshair className="w-3.5 h-3.5" />
+            <Crosshair className="w-3 h-3 text-[#00B14F] shrink-0" />
+            <span>Recenter</span>
           </button>
           <a
             href={mapsLink}
             target="_blank"
             rel="noopener noreferrer"
-            className="px-3 py-1.5 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/40 text-[#4ADE80] hover:bg-[#00B14F]/25 inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap"
+            className="px-2.5 py-1.5 rounded-lg bg-[#00B14F]/15 border border-[#00B14F]/40 text-[#4ADE80] hover:bg-[#00B14F]/25 inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap"
           >
-            <ExternalLink className="w-3 h-3" />
+            <ExternalLink className="w-2.5 h-2.5" />
             Open in Google Maps
           </a>
         </div>
       </div>
 
       {useFallbackMap ? (
-        <div className="relative w-full h-[290px] sm:h-[340px] bg-[#0B0E14]">
+        <div className="relative w-full h-[260px] sm:h-[320px] bg-[#0B0E14]">
           <iframe
             key={googleMapsPlaceEmbedUrl}
             title="CIRCUIT ENTHUSIAST COMPUTER STORE Google Maps Location"
@@ -936,15 +994,15 @@ export function StoreHubLocationMap({
             loading="lazy"
             referrerPolicy="no-referrer-when-downgrade"
           />
-          <div className="pointer-events-none absolute bottom-3 left-3 bg-[#090B0F]/92 border border-[#00B14F]/45 rounded-lg px-3 py-1.5 text-[11px] text-white backdrop-blur-xs shadow-lg flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[#00B14F] animate-pulse shrink-0" />
+          <div className="pointer-events-none absolute bottom-3 left-3 bg-[#090B0F]/92 border border-[#00B14F]/45 rounded-lg px-2.5 py-1 text-[11px] text-white backdrop-blur-xs shadow-lg flex items-center gap-2">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#00B14F] animate-pulse shrink-0" />
             <span>
               <strong>CIRCUIT ENTHUSIAST STORE</strong> · D. Suazo St., Poblacion District, Davao City
             </span>
           </div>
         </div>
       ) : (
-        <div className="relative w-full h-[290px] sm:h-[340px]">
+        <div className="relative w-full h-[260px] sm:h-[320px]">
           <APIProvider
             apiKey={GOOGLE_MAPS_API_KEY}
             libraries={['marker', 'routes']}
@@ -967,8 +1025,8 @@ export function StoreHubLocationMap({
                 position={{ lat: storeOrigin.lat, lng: storeOrigin.lng }}
                 title="CIRCUIT ENTHUSIAST COMPUTER STORE"
               >
-                <div className="px-3 py-1.5 rounded-lg bg-[#090B0F] border-2 border-[#00B14F] text-[11px] font-bold text-white shadow-xl flex items-center gap-1.5">
-                  <Store className="w-3.5 h-3.5 text-[#00B14F]" />
+                <div className="px-2.5 py-1 rounded-md bg-[#090B0F] border border-[#00B14F] text-[11px] font-bold text-white shadow-xl flex items-center gap-1 whitespace-nowrap">
+                  <Store className="w-2.5 h-2.5 text-[#00B14F] shrink-0" />
                   CIRCUIT ENTHUSIAST STORE
                 </div>
               </AdvancedMarker>

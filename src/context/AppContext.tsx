@@ -106,8 +106,18 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser, cloudWishlist, toggleCloudWishlist, cloudStoreContact, cloudCatalog } =
-    useFirebase();
+  const {
+    firebaseUser,
+    isBootstrapAdmin,
+    cloudWishlist,
+    toggleCloudWishlist,
+    cloudStoreContact,
+    cloudCatalog,
+    cloudCategories,
+    syncCategoriesToCloud,
+    cloudBrands,
+    syncBrandsToCloud,
+  } = useFirebase();
   const [route, setRoute] = useState<string>(() => window.location.pathname + window.location.search);
   const [user, setUser] = useState<UserSession | null>(null);
   const [authRestoring, setAuthRestoring] = useState<boolean>(() => Boolean(getAuthToken()));
@@ -219,6 +229,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {});
   }, [refreshSettings, refreshCategories]);
+
+  useEffect(() => {
+    if (!isBootstrapAdmin) return;
+    if (categories.length > 0 && cloudCategories.length === 0) {
+      void syncCategoriesToCloud(categories).catch(() => 0);
+    }
+  }, [isBootstrapAdmin, categories, cloudCategories.length, syncCategoriesToCloud]);
+
+  useEffect(() => {
+    if (!isBootstrapAdmin) return;
+    if (brands.length > 0 && cloudBrands.length === 0) {
+      void syncBrandsToCloud(brands).catch(() => 0);
+    }
+  }, [isBootstrapAdmin, brands, cloudBrands.length, syncBrandsToCloud]);
 
   const syncLiveCartAndQuickView = useCallback(async () => {
     if (cartLenRef.current === 0 && !quickViewIdRef.current) return;
@@ -732,11 +756,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [settings, cloudStoreContact]);
 
+  const mergedCategories = useMemo<CategoryItem[]>(() => {
+    const bySlug = new Map<string, CategoryItem>();
+    for (const c of cloudCategories) {
+      const slug = c.slug.trim().toLowerCase();
+      if (!slug) continue;
+      bySlug.set(slug, {
+        id: c.numericId || Number(c.categoryId.replace(/\D/g, '')) || 1,
+        parent_group: c.parentGroup,
+        name: c.name,
+        slug: c.slug,
+        product_count: c.productCount,
+      });
+    }
+    for (const sqlCat of categories) {
+      const slug = sqlCat.slug.trim().toLowerCase();
+      if (!slug) continue;
+      bySlug.set(slug, sqlCat);
+    }
+    return Array.from(bySlug.values());
+  }, [categories, cloudCategories]);
+
+  const mergedBrands = useMemo<BrandItem[]>(() => {
+    const bySlug = new Map<string, BrandItem>();
+    for (const b of cloudBrands) {
+      const slug = b.slug.trim().toLowerCase();
+      if (!slug) continue;
+      bySlug.set(slug, {
+        id: b.numericId || Number(b.brandId.replace(/\D/g, '')) || 1,
+        name: b.name,
+        slug: b.slug,
+        country: b.country,
+      });
+    }
+    for (const sqlBrand of brands) {
+      const slug = sqlBrand.slug.trim().toLowerCase();
+      if (!slug) continue;
+      bySlug.set(slug, sqlBrand);
+    }
+    return Array.from(bySlug.values());
+  }, [brands, cloudBrands]);
+
   const fallbackCatalogProducts = useMemo<Product[]>(() => {
     const deletedMap = getCatalogDeletedMap();
     const localVault = getAdminCatalogVault();
-    const catById = new Map(categories.map((c) => [c.id, c]));
-    const brandById = new Map(brands.map((b) => [b.id, b]));
+    const catById = new Map(mergedCategories.map((c) => [c.id, c]));
+    const brandById = new Map(mergedBrands.map((b) => [b.id, b]));
 
     const toProduct = (
       src:
@@ -839,7 +904,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
     return Array.from(bySku.values());
-  }, [cloudCatalog, categories, brands]);
+  }, [cloudCatalog, mergedCategories, mergedBrands]);
 
   const mergeStoreProducts = useCallback(
     (
@@ -915,7 +980,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (filters.brand) {
           const bSlug = filters.brand.trim().toLowerCase();
-          const matchedBrand = brands.find((b) => b.slug.toLowerCase() === bSlug);
+          const matchedBrand = mergedBrands.find((b) => b.slug.toLowerCase() === bSlug);
           list = list.filter(
             (p) =>
               (matchedBrand && p.brand_id === matchedBrand.id) ||
@@ -945,7 +1010,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       return list;
     },
-    [fallbackCatalogProducts, brands]
+    [fallbackCatalogProducts, mergedBrands]
   );
 
   const findFallbackProductBySlug = useCallback(
@@ -970,9 +1035,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         refreshMe,
         settings: mergedSettings,
         refreshSettings,
-        categories,
+        categories: mergedCategories,
         refreshCategories,
-        brands,
+        brands: mergedBrands,
         cart,
         cartOpen,
         setCartOpen,
