@@ -9,6 +9,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -30,6 +31,7 @@ import {
 import { deriveStaffDocKey, type AdminStaffVaultEntry } from '../lib/staffVault.ts';
 import { getAdminVault, findAdminSelfSnapshot } from '../lib/adminVault.ts';
 import {
+  clearLocalStockOverride,
   deriveProductDocId,
   normalizeWebUrlClient,
   type AdminCatalogVaultEntry,
@@ -337,6 +339,10 @@ interface FirebaseContextValue {
   syncProductsToCloudCatalog: (products: CloudCatalogInput[]) => Promise<number>;
   syncSingleProductToCloudCatalog: (product: CloudCatalogInput) => Promise<boolean>;
   deleteProductsFromCloudCatalog: (productIds: string[]) => Promise<void>;
+  deductCatalogStockOnCheckout: (
+    items: Array<{ productId: string | number; sku?: string; quantity: number }>,
+    userOverride?: User
+  ) => Promise<{ deductedSkus: string[] }>;
   cloudStaffAccounts: CloudStaffAccount[];
   syncStaffAccountsToCloud: (records: AdminStaffVaultEntry[]) => Promise<number>;
   deleteStaffAccountsFromCloud: (staffKeys: string[]) => Promise<void>;
@@ -557,7 +563,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     );
     const catalogQuery = isOperator
       ? query(collection(db, 'storeCatalog'), limit(200))
-      : query(collection(db, 'storeCatalog'), where('status', '==', 'Active'), limit(200));
+      : query(collection(db, 'storeCatalog'), where('status', 'in', ['Active', 'Out of Stock']), limit(200));
 
     const unsub = onSnapshot(
       catalogQuery,
@@ -1391,6 +1397,64 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [firebaseUser, hasAdminCloudDoc]
+  );
+
+  const deductCatalogStockOnCheckout = useCallback(
+    async (
+      items: Array<{ productId: string | number; sku?: string; quantity: number }>,
+      userOverride?: User
+    ): Promise<{ deductedSkus: string[] }> => {
+      const activeUser = userOverride || firebaseUser;
+      const deductedSkus: string[] = [];
+      if (!activeUser || !activeUser.emailVerified || items.length === 0) {
+        return { deductedSkus };
+      }
+
+      for (const item of items) {
+        const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+        const skuUpper = String(item.sku || '').trim().toUpperCase();
+        const cloudMatch = cloudCatalog.find(
+          (c) =>
+            (skuUpper && c.sku.toUpperCase() === skuUpper) ||
+            c.productId === deriveProductDocId(item.productId)
+        );
+        const docId = sanitizeBlueprintId(
+          cloudMatch?.productId || deriveProductDocId(item.productId),
+          BLUEPRINT_LIMITS.productIdMax
+        );
+        if (!docId) continue;
+
+        const catRef = doc(db, 'storeCatalog', docId);
+        try {
+          const updatedSku = await runTransaction(db, async (tx) => {
+            const snap = await tx.get(catRef);
+            if (!snap.exists()) return null;
+            const data = snap.data() as Record<string, unknown>;
+            const curStatus = String(data.status || 'Active');
+            const curStock = Math.max(0, Math.round(Number(data.stockQty ?? 0) || 0));
+            if (curStatus !== 'Active' || curStock <= 0) return null;
+            const nextStock = Math.max(0, curStock - qty);
+            if (nextStock >= curStock) return null;
+            const nextStatus: CloudCatalogProduct['status'] =
+              nextStock === 0 ? 'Out of Stock' : 'Active';
+            tx.update(catRef, {
+              stockQty: nextStock,
+              status: nextStatus,
+              updatedAt: serverTimestamp(),
+            });
+            return String(data.sku || skuUpper || docId).toUpperCase();
+          });
+          if (updatedSku) {
+            deductedSkus.push(updatedSku);
+            clearLocalStockOverride(updatedSku);
+          }
+        } catch (err) {
+          console.warn(`deductCatalogStockOnCheckout skipped for ${docId}:`, err);
+        }
+      }
+      return { deductedSkus };
+    },
+    [firebaseUser, cloudCatalog]
   );
 
   const syncStaffAccountsToCloud = useCallback(
@@ -2665,6 +2729,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           createdAtIso: new Date().toISOString(),
           createdAt: serverTimestamp(),
         });
+        clearLocalStockOverride(input.sku);
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, logPath);
@@ -2722,6 +2787,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         syncProductsToCloudCatalog,
         syncSingleProductToCloudCatalog,
         deleteProductsFromCloudCatalog,
+        deductCatalogStockOnCheckout,
         cloudStaffAccounts,
         syncStaffAccountsToCloud,
         deleteStaffAccountsFromCloud,

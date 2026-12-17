@@ -570,6 +570,33 @@ adminRouter.post('/products/restore', requirePermission('products.manage'), (req
       ) as { id: number; sku: string } | undefined;
 
       if (existing) {
+        if (item.syncStock === true) {
+          const targetStock = Math.max(0, Math.round(Number(item.stockQty ?? item.stock_qty ?? 0)));
+          const statusRaw = String(item.status || (targetStock <= 0 ? 'Out of Stock' : 'Active'));
+          const targetStatus = ['Active', 'Inactive', 'Out of Stock'].includes(statusRaw)
+            ? statusRaw
+            : targetStock <= 0
+            ? 'Out of Stock'
+            : 'Active';
+          const curInv = db
+            .prepare('SELECT stock_qty FROM inventory WHERE product_id = ?')
+            .get(existing.id) as { stock_qty: number } | undefined;
+          const nowIso = new Date().toISOString();
+          if (curInv && curInv.stock_qty !== targetStock) {
+            db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
+              targetStock,
+              nowIso,
+              existing.id
+            );
+            healedCount += 1;
+          }
+          db.prepare('UPDATE products SET status = ?, updated_at = ? WHERE id = ? AND status != ?').run(
+            targetStatus,
+            nowIso,
+            existing.id,
+            targetStatus
+          );
+        }
         if (candidateImage) {
           const curImg = db
             .prepare('SELECT id, image_url FROM product_images WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC, id DESC LIMIT 1')

@@ -1124,15 +1124,20 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
 
       for (const rawItem of itemsInput) {
         const pid = Number(rawItem?.productId);
+        const skuHint = sanitizeText(rawItem?.sku, 64).toUpperCase();
         const vid = rawItem?.variantId ? Number(rawItem.variantId) : null;
         const qty = Math.max(1, Math.floor(Number(rawItem?.quantity) || 1));
 
-        const prod = db
-          .prepare(
-            `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
-             FROM products p JOIN inventory i ON i.product_id = p.id WHERE p.id = ?`
-          )
-          .get(pid) as
+        let prod = (
+          Number.isInteger(pid) && pid > 0
+            ? db
+                .prepare(
+                  `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
+                   FROM products p JOIN inventory i ON i.product_id = p.id WHERE p.id = ?`
+                )
+                .get(pid)
+            : undefined
+        ) as
           | {
               id: number;
               name: string;
@@ -1143,6 +1148,15 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
               stock_qty: number;
             }
           | undefined;
+
+        if (!prod && skuHint) {
+          prod = db
+            .prepare(
+              `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
+               FROM products p JOIN inventory i ON i.product_id = p.id WHERE UPPER(p.sku) = UPPER(?) LIMIT 1`
+            )
+            .get(skuHint) as typeof prod;
+        }
 
         if (!prod || prod.status !== 'Active') {
           throw new Error(`Product ID ${pid} is unavailable.`);
@@ -1272,13 +1286,13 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
         insItem.run(orderId, li.productId, li.variantId, li.name, li.sku, li.unitPriceCentavos, li.quantity, li.lineTotalCentavos);
       }
 
-      if (isCashMethod) {
+      {
         const now = new Date().toISOString();
         for (const li of lineItems) {
           const inv = db
             .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
             .get(li.productId) as { stock_qty: number; low_stock_threshold: number };
-          const nextStock = inv.stock_qty - li.quantity;
+          const nextStock = Math.max(0, inv.stock_qty - li.quantity);
           db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
             nextStock,
             now,

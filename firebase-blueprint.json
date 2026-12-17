@@ -325,7 +325,7 @@
     },
     "StoreCatalogItem": {
       "title": "StoreCatalogItem",
-      "description": "Public hardware catalog item with persistent product image synced to Firestore by store admin.",
+      "description": "Public hardware catalog item with persistent product image and stock status synced to Firestore; supports admin CRUD, staff stock updates, and bounded customer checkout stock decrements.",
       "type": "object",
       "properties": {
         "productId": {

@@ -5,6 +5,7 @@ import {
   getAdminCatalogVault,
   getAdminSettingsVault,
   getCatalogDeletedMap,
+  getLocalStockOverrides,
 } from '../lib/storeVault.ts';
 import { useFirebase, type CloudCatalogProduct } from './FirebaseContext.tsx';
 import { saveAdminSelfSnapshot } from '../lib/adminVault.ts';
@@ -144,6 +145,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [stockRevision, setStockRevision] = useState(0);
+
+  useEffect(() => {
+    const onStockUpdated = () => setStockRevision((r) => r + 1);
+    window.addEventListener('dtb:stock-updated', onStockUpdated);
+    return () => window.removeEventListener('dtb:stock-updated', onStockUpdated);
+  }, []);
 
   useEffect(() => {
     if (!user && firebaseUser?.emailVerified) {
@@ -904,7 +912,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
     return Array.from(bySku.values());
-  }, [cloudCatalog, mergedCategories, mergedBrands]);
+  }, [cloudCatalog, mergedCategories, mergedBrands, stockRevision]);
 
   const mergeStoreProducts = useCallback(
     (
@@ -922,8 +930,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     ): Product[] => {
       const deletedMap = getCatalogDeletedMap();
+      const localStockMap = getLocalStockOverrides();
+      const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
+      const cloudById = new Map(cloudCatalog.map((c) => [deriveProductDocId(c.productId), c]));
       const fallbackBySku = new Map(fallbackCatalogProducts.map((p) => [p.sku.toUpperCase(), p]));
       const fallbackById = new Map(fallbackCatalogProducts.map((p) => [p.id, p]));
+
+      const applyLocalStockOverlay = (product: Product): Product => {
+        const skuUpper = product.sku.toUpperCase();
+        const override = localStockMap[skuUpper];
+        if (!override) return product;
+        if (override.baselineStock !== product.stock_qty) return product;
+        const nextStock = Math.max(0, product.stock_qty - override.deductedQty);
+        const nextStatus: Product['status'] =
+          product.status === 'Inactive'
+            ? 'Inactive'
+            : nextStock <= 0
+            ? 'Out of Stock'
+            : 'Active';
+        return {
+          ...product,
+          stock_qty: nextStock,
+          status: nextStatus,
+        };
+      };
 
       const mergedMap = new Map<string, Product>();
       for (const prod of apiProducts) {
@@ -932,6 +962,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
         if (docKey in deletedMap || skuKey in deletedMap) continue;
 
+        const cloudMatch = cloudBySku.get(skuUpper) || cloudById.get(docKey);
         const fallbackMatch = fallbackBySku.get(skuUpper) || fallbackById.get(prod.id);
         const currentImg = prod.images?.[0]?.image_url || '';
         const shouldHealImage =
@@ -939,13 +970,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           (!currentImg || currentImg.startsWith('/uploads/')) &&
           !fallbackMatch.images[0].image_url.startsWith('/uploads/');
 
-        mergedMap.set(skuUpper, shouldHealImage ? { ...prod, images: fallbackMatch.images } : prod);
+        let merged: Product = shouldHealImage ? { ...prod, images: fallbackMatch.images } : prod;
+        if (cloudMatch) {
+          const cloudSale =
+            cloudMatch.salePriceCentavos > 0 ? cloudMatch.salePriceCentavos : null;
+          merged = {
+            ...merged,
+            name: cloudMatch.name || merged.name,
+            price_centavos:
+              cloudMatch.priceCentavos > 0 ? cloudMatch.priceCentavos : merged.price_centavos,
+            sale_price_centavos: cloudSale,
+            stock_qty: cloudMatch.stockQty,
+            status: cloudMatch.status,
+            is_featured: cloudMatch.isFeatured ? 1 : 0,
+          };
+        }
+
+        mergedMap.set(skuUpper, applyLocalStockOverlay(merged));
       }
 
       for (const fb of fallbackCatalogProducts) {
         const skuUpper = fb.sku.toUpperCase();
         if (!mergedMap.has(skuUpper)) {
-          mergedMap.set(skuUpper, fb);
+          mergedMap.set(skuUpper, applyLocalStockOverlay(fb));
         }
       }
 
@@ -1010,7 +1057,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       return list;
     },
-    [fallbackCatalogProducts, mergedBrands]
+    [cloudCatalog, fallbackCatalogProducts, mergedBrands, stockRevision]
   );
 
   const findFallbackProductBySlug = useCallback(

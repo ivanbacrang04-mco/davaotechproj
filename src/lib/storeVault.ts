@@ -277,3 +277,145 @@ export function upsertAdminCatalogVault(
   writeJson(CATALOG_VAULT_KEY, vault);
   return saved;
 }
+
+export interface LocalStockOverrideEntry {
+  sku: string;
+  productId?: number | string;
+  baselineStock: number;
+  deductedQty: number;
+  updatedAt: number;
+}
+
+interface LocalOrderStockReceipt {
+  orderNumber: string;
+  items: Array<{ sku: string; quantity: number }>;
+  createdAt: number;
+}
+
+const LOCAL_STOCK_OVERRIDES_KEY = 'dtb_local_stock_overrides';
+const LOCAL_ORDER_STOCK_RECEIPTS_KEY = 'dtb_local_order_stock_receipts';
+
+export function getLocalStockOverrides(): Record<string, LocalStockOverrideEntry> {
+  return readJson<Record<string, LocalStockOverrideEntry>>(LOCAL_STOCK_OVERRIDES_KEY, {});
+}
+
+export function clearLocalStockOverride(sku?: string): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const map = getLocalStockOverrides();
+  if (skuUpper in map) {
+    delete map[skuUpper];
+    writeJson(LOCAL_STOCK_OVERRIDES_KEY, map);
+  }
+}
+
+export function recordLocalCheckoutStockDeductions(
+  orderNumber: string,
+  items: Array<{
+    productId: number | string;
+    sku: string;
+    quantity: number;
+    currentStock: number;
+  }>
+): void {
+  if (!items.length) return;
+  const map = getLocalStockOverrides();
+  const vault = readJson<Record<string, AdminCatalogVaultEntry>>(CATALOG_VAULT_KEY, {});
+  const receipts = readJson<Record<string, LocalOrderStockReceipt>>(LOCAL_ORDER_STOCK_RECEIPTS_KEY, {});
+  const now = Date.now();
+  const receiptItems: Array<{ sku: string; quantity: number }> = [];
+  let vaultChanged = false;
+
+  for (const item of items) {
+    const skuUpper = String(item.sku || '').trim().toUpperCase();
+    const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+    if (!skuUpper) continue;
+
+    const existing = map[skuUpper];
+    if (existing) {
+      map[skuUpper] = {
+        ...existing,
+        deductedQty: existing.deductedQty + qty,
+        updatedAt: now,
+      };
+    } else {
+      const base = Math.max(0, Math.round(Number(item.currentStock) || 0));
+      map[skuUpper] = {
+        sku: skuUpper,
+        productId: item.productId,
+        baselineStock: base,
+        deductedQty: qty,
+        updatedAt: now,
+      };
+    }
+    receiptItems.push({ sku: skuUpper, quantity: qty });
+
+    for (const [k, v] of Object.entries(vault)) {
+      if (v.sku.toUpperCase() === skuUpper) {
+        const nextStock = Math.max(0, v.stockQty - qty);
+        vault[k] = {
+          ...v,
+          stockQty: nextStock,
+          status: nextStock <= 0 ? 'Out of Stock' : v.status === 'Inactive' ? 'Inactive' : 'Active',
+          updatedAt: now,
+        };
+        vaultChanged = true;
+      }
+    }
+  }
+
+  writeJson(LOCAL_STOCK_OVERRIDES_KEY, map);
+  if (vaultChanged) writeJson(CATALOG_VAULT_KEY, vault);
+  if (orderNumber && receiptItems.length > 0) {
+    receipts[orderNumber.toUpperCase()] = {
+      orderNumber: orderNumber.toUpperCase(),
+      items: receiptItems,
+      createdAt: now,
+    };
+    writeJson(LOCAL_ORDER_STOCK_RECEIPTS_KEY, receipts);
+  }
+}
+
+export function restoreLocalCheckoutStockDeductions(orderNumber: string): void {
+  const key = String(orderNumber || '').trim().toUpperCase();
+  if (!key) return;
+  const receipts = readJson<Record<string, LocalOrderStockReceipt>>(LOCAL_ORDER_STOCK_RECEIPTS_KEY, {});
+  const rec = receipts[key];
+  if (!rec) return;
+
+  const map = getLocalStockOverrides();
+  const vault = readJson<Record<string, AdminCatalogVaultEntry>>(CATALOG_VAULT_KEY, {});
+  const now = Date.now();
+  let vaultChanged = false;
+
+  for (const item of rec.items) {
+    const skuUpper = item.sku.toUpperCase();
+    const existing = map[skuUpper];
+    if (existing) {
+      const remaining = existing.deductedQty - item.quantity;
+      if (remaining <= 0) {
+        delete map[skuUpper];
+      } else {
+        map[skuUpper] = { ...existing, deductedQty: remaining, updatedAt: now };
+      }
+    }
+    for (const [k, v] of Object.entries(vault)) {
+      if (v.sku.toUpperCase() === skuUpper) {
+        const restored = v.stockQty + item.quantity;
+        vault[k] = {
+          ...v,
+          stockQty: restored,
+          status: restored > 0 && v.status === 'Out of Stock' ? 'Active' : v.status,
+          updatedAt: now,
+        };
+        vaultChanged = true;
+      }
+    }
+  }
+
+  delete receipts[key];
+  writeJson(LOCAL_STOCK_OVERRIDES_KEY, map);
+  writeJson(LOCAL_ORDER_STOCK_RECEIPTS_KEY, receipts);
+  if (vaultChanged) writeJson(CATALOG_VAULT_KEY, vault);
+}
+

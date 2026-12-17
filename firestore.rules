@@ -750,16 +750,15 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Public Active Store Catalog Mirror (Admin full CRUD; active Staff stock/status updates)
+    // Public Active & Out-of-Stock Store Catalog Mirror (Admin full CRUD; active Staff stock/status updates; verified customer bounded stock decrement)
     match /storeCatalog/{productId} {
-      allow get: if isValidId(productId) && (existing().status == 'Active' || isStoreOperator());
-      allow list: if resource.data.status == 'Active' || isStoreOperator();
+      allow get: if isValidId(productId) && (existing().status in ['Active', 'Out of Stock'] || isStoreOperator());
+      allow list: if resource.data.status in ['Active', 'Out of Stock'] || isStoreOperator();
       allow create: if isValidId(productId) &&
         isAdmin() &&
         isValidStoreCatalogItem(incoming(), productId) &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(productId) &&
-        isStoreOperator() &&
         isValidStoreCatalogItem(incoming(), productId) &&
         incoming().productId == existing().productId &&
         incoming().updatedAt == request.time &&
@@ -778,6 +777,17 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'stockQty', 'status', 'updatedAt'
             ])
+          ) ||
+          (
+            isVerifiedUser() &&
+            existing().status == 'Active' &&
+            existing().stockQty > 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stockQty', 'status', 'updatedAt'
+            ]) &&
+            incoming().stockQty >= 0 &&
+            incoming().stockQty < existing().stockQty &&
+            incoming().status == (incoming().stockQty == 0 ? 'Out of Stock' : 'Active')
           )
         );
       allow delete: if isValidId(productId) && isAdmin();

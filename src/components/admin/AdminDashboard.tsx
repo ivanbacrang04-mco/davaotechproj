@@ -487,17 +487,36 @@ export function AdminDashboard() {
           dbProducts.map((p) => [String(p.sku || '').trim().toUpperCase(), p])
         );
 
-        const itemsToRestoreOrHeal = vaultItems.filter((v) => {
-          const existing = dbBySku.get(v.sku.toUpperCase());
-          if (!existing) return true;
-          const dbImg = String(existing.primary_image || '').trim();
-          const vaultImg = String(v.primaryImageUrl || '').trim();
-          return Boolean(
-            vaultImg &&
-              !vaultImg.startsWith('/uploads/') &&
-              (!dbImg || dbImg.startsWith('/uploads/'))
-          );
-        });
+        const cloudBySku = new Map(
+          validCloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c])
+        );
+        const itemsToRestoreOrHeal = vaultItems
+          .map((v) => {
+            const skuUpper = v.sku.toUpperCase();
+            const existing = dbBySku.get(skuUpper);
+            const cloudMatch = cloudBySku.get(skuUpper);
+            if (!existing) {
+              return cloudMatch ? { ...cloudMatch, syncStock: true } : v;
+            }
+            const dbImg = String(existing.primary_image || '').trim();
+            const vaultImg = String(v.primaryImageUrl || '').trim();
+            const needsImage = Boolean(
+              vaultImg &&
+                !vaultImg.startsWith('/uploads/') &&
+                (!dbImg || dbImg.startsWith('/uploads/'))
+            );
+            const needsStockSync = Boolean(
+              cloudMatch &&
+                (Number(existing.stock_qty ?? 0) !== cloudMatch.stockQty ||
+                  String(existing.status || '') !== cloudMatch.status)
+            );
+            if (!needsImage && !needsStockSync) return null;
+            return {
+              ...(cloudMatch || v),
+              syncStock: Boolean(cloudMatch),
+            };
+          })
+          .filter(Boolean);
 
         let latestProducts = dbProducts;
         if (itemsToRestoreOrHeal.length > 0) {
@@ -515,25 +534,37 @@ export function AdminDashboard() {
         }
 
         const upsertedCatalog = upsertAdminCatalogVault(
-          latestProducts.filter((p) => {
-            const docKey = deriveProductDocId(String(p.id));
-            const skuKey = `sku_${deriveProductDocId(String(p.sku || '').toUpperCase())}`;
-            return !(docKey in deletedMap) && !(skuKey in deletedMap);
-          })
+          latestProducts
+            .filter((p) => {
+              const docKey = deriveProductDocId(String(p.id));
+              const skuKey = `sku_${deriveProductDocId(String(p.sku || '').toUpperCase())}`;
+              return !(docKey in deletedMap) && !(skuKey in deletedMap);
+            })
+            .map((p) => {
+              const skuUpper = String(p.sku || '').trim().toUpperCase();
+              const cloudMatch = cloudBySku.get(skuUpper);
+              return cloudMatch
+                ? {
+                    ...p,
+                    stock_qty: cloudMatch.stockQty,
+                    status: cloudMatch.status,
+                  }
+                : p;
+            })
         );
 
         if (isBootstrapAdmin && upsertedCatalog.length > 0) {
           const cloudById = new Map(cloudCatalog.map((c) => [c.productId, c]));
           const dirtyForCloud = upsertedCatalog.filter((item) => {
             const docId = deriveProductDocId(item.id ?? item.sku);
-            const cloudMatch = cloudById.get(docId);
+            const cloudMatch =
+              cloudById.get(docId) || cloudBySku.get(item.sku.trim().toUpperCase());
             if (!cloudMatch) return true;
-            return (
-              cloudMatch.name !== item.name ||
-              cloudMatch.priceCentavos !== item.priceCentavos ||
-              cloudMatch.stockQty !== item.stockQty ||
-              cloudMatch.status !== item.status ||
-              (item.primaryImageUrl && cloudMatch.primaryImageUrl !== item.primaryImageUrl)
+            // Never overwrite cloud stock/price from potentially stale serverless SQLite; only heal missing images
+            return Boolean(
+              item.primaryImageUrl &&
+                !item.primaryImageUrl.startsWith('/uploads/') &&
+                (!cloudMatch.primaryImageUrl || cloudMatch.primaryImageUrl.startsWith('/uploads/'))
             );
           });
           if (dirtyForCloud.length > 0) {
@@ -1552,7 +1583,24 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       const skuUpper = String(c.sku || '').trim().toUpperCase();
       const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
       if ((docKey in deletedMap) || (skuKey in deletedMap)) continue;
-      if (skuUpper && bySku.has(skuUpper)) continue;
+      const existingSql = skuUpper ? bySku.get(skuUpper) : undefined;
+      if (existingSql) {
+        const bestImg =
+          c.primaryImageUrl && !c.primaryImageUrl.startsWith('/uploads/')
+            ? c.primaryImageUrl
+            : existingSql.primary_image;
+        bySku.set(skuUpper, {
+          ...existingSql,
+          cloud_id: c.productId,
+          stock_qty: c.stockQty,
+          status: c.status,
+          price_centavos: c.priceCentavos > 0 ? c.priceCentavos : existingSql.price_centavos,
+          sale_price_centavos:
+            c.salePriceCentavos > 0 ? c.salePriceCentavos : existingSql.sale_price_centavos,
+          primary_image: bestImg,
+        });
+        continue;
+      }
       const numericId = Number(c.productId);
       const parsedIds = (c.categoryIdsCsv || '')
         .split(',')
@@ -2775,7 +2823,17 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     }
     for (const c of cloudCatalog) {
       const key = String(c.sku || c.productId || '').trim().toUpperCase();
-      if (!key || stockMap.has(key)) continue;
+      if (!key) continue;
+      const existingSql = stockMap.get(key);
+      if (existingSql) {
+        stockMap.set(key, {
+          ...existingSql,
+          cloud_id: c.productId,
+          stock_qty: c.stockQty,
+          status: c.status,
+        });
+        continue;
+      }
       stockMap.set(key, {
         id: Number(c.productId) || 0,
         cloud_id: c.productId,

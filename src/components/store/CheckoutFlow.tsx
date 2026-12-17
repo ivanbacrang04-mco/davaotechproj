@@ -31,6 +31,10 @@ import {
   type CloudOrderTrackingRecord,
 } from '../../context/FirebaseContext.tsx';
 import { apiFetch, downloadOrderInvoicePDF, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
+import {
+  recordLocalCheckoutStockDeductions,
+  restoreLocalCheckoutStockDeductions,
+} from '../../lib/storeVault.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -266,7 +270,7 @@ function cloudOrderToSummary(rec: CloudOrderTrackingRecord | CloudOrderRecord): 
 
 export function CheckoutPage() {
   const { cart, updateCartQty, removeFromCart, clearCart, user, settings, navigate, notify } = useApp();
-  const { firebaseUser, loginWithGoogle, syncOrderToCloud, syncPaymentToCloud } = useFirebase();
+  const { firebaseUser, loginWithGoogle, syncOrderToCloud, syncPaymentToCloud, deductCatalogStockOnCheckout } = useFirebase();
   const [addresses, setAddresses] = useState<SavedAddress[]>([]);
   const [googleSyncBusy, setGoogleSyncBusy] = useState(false);
 
@@ -758,6 +762,7 @@ export function CheckoutPage() {
     }
     setSubmitting(true);
     try {
+      const cartSnapshot = cart.map((i) => ({ ...i }));
       const res = await apiFetch<{
         orderNumber: string;
         checkoutSessionId: string;
@@ -782,8 +787,9 @@ export function CheckoutPage() {
             (paymentMethod === 'GCash' && !usePayMongoGcash) || paymentMethod === 'BPI'
               ? paymentReference.trim()
               : '',
-          items: cart.map((i) => ({
+          items: cartSnapshot.map((i) => ({
             productId: i.product_id,
+            sku: i.sku,
             variantId: i.variant_id,
             quantity: i.quantity,
           })),
@@ -850,27 +856,51 @@ export function CheckoutPage() {
       };
       saveTrackedOrderSnapshot(snapshotPayload);
 
+      let cloudDeductedSkus: string[] = [];
       if (firebaseUser?.emailVerified) {
-        void syncOrderToCloud({
-          ...snapshotPayload.order,
-          payment_method: paymentMethod,
-          items: snapshotPayload.items,
-        });
-        void syncPaymentToCloud({
-          order_number: res.orderNumber,
-          payment_method: paymentMethod,
-          provider: usePayMongoGcash ? 'PayMongo' : 'Store Direct QR',
-          checkout_session_id: res.checkoutSessionId,
-          amount_centavos: totalCentavos,
-          status: 'Pending',
-          is_simulated: res.isSimulated ? 1 : 0,
-          customer_name: customerName.trim(),
-          customer_email: customerEmail.trim(),
-          raw_metadata_json: JSON.stringify(
-            paymentReference.trim() ? { paymentReference: paymentReference.trim() } : {}
-          ),
-        });
+        const [, , stockRes] = await Promise.all([
+          syncOrderToCloud({
+            ...snapshotPayload.order,
+            payment_method: paymentMethod,
+            items: snapshotPayload.items,
+          }).catch(() => false),
+          syncPaymentToCloud({
+            order_number: res.orderNumber,
+            payment_method: paymentMethod,
+            provider: usePayMongoGcash ? 'PayMongo' : 'Store Direct QR',
+            checkout_session_id: res.checkoutSessionId,
+            amount_centavos: totalCentavos,
+            status: 'Pending',
+            is_simulated: res.isSimulated ? 1 : 0,
+            customer_name: customerName.trim(),
+            customer_email: customerEmail.trim(),
+            raw_metadata_json: JSON.stringify(
+              paymentReference.trim() ? { paymentReference: paymentReference.trim() } : {}
+            ),
+          }).catch(() => false),
+          deductCatalogStockOnCheckout(
+            cartSnapshot.map((i) => ({
+              productId: i.product_id,
+              sku: i.sku,
+              quantity: i.quantity,
+            }))
+          ).catch(() => ({ deductedSkus: [] as string[] })),
+        ]);
+        cloudDeductedSkus = stockRes.deductedSkus;
       }
+
+      const localFallbackItems = cartSnapshot
+        .filter((i) => !cloudDeductedSkus.includes(String(i.sku || '').toUpperCase()))
+        .map((i) => ({
+          productId: i.product_id,
+          sku: i.sku,
+          quantity: i.quantity,
+          currentStock: i.stock_qty,
+        }));
+      if (localFallbackItems.length > 0) {
+        recordLocalCheckoutStockDeductions(res.orderNumber, localFallbackItems);
+      }
+      window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
 
       clearCart();
       if (res.checkoutUrl.startsWith('http')) {
@@ -2001,6 +2031,10 @@ export function PayMongoSandboxPage({ sessionId }: { sessionId: string }) {
           body: JSON.stringify({ outcome }),
         }
       );
+      if (outcome === 'failed' || outcome === 'cancelled') {
+        restoreLocalCheckoutStockDeductions(res.orderNumber);
+        window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+      }
       navigate(`/order-confirmation/${encodeURIComponent(res.orderNumber)}`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Simulation failed.', 'error');

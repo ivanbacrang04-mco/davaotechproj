@@ -1264,6 +1264,7 @@ function isRequestEpochMismatch(req) {
   const authEpoch = getAuthEpoch();
   if (!authEpoch) return false;
   const clientEpoch = (typeof req.query?.clientEpoch === "string" ? req.query.clientEpoch : "") || (typeof req.body?.clientEpoch === "string" ? req.body.clientEpoch : "") || (typeof req.headers?.["x-auth-epoch"] === "string" ? req.headers["x-auth-epoch"] : "");
+  if (!clientEpoch) return false;
   return clientEpoch !== authEpoch;
 }
 function buildSignedAdminSnapshotForRow(row) {
@@ -1472,7 +1473,7 @@ authRouter.get("/bootstrap-status", (req, res) => {
   const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
   const authEpoch = getAuthEpoch();
   const clientEpoch = (typeof req.query.clientEpoch === "string" ? req.query.clientEpoch : "") || (typeof req.headers["x-auth-epoch"] === "string" ? req.headers["x-auth-epoch"] : "");
-  const epochMismatch = Boolean(authEpoch && clientEpoch !== authEpoch);
+  const epochMismatch = Boolean(authEpoch && clientEpoch && clientEpoch !== authEpoch);
   let superAdminClaimed = hasSuperAdmin();
   const rawSnapshot = (typeof req.query.restoreSnapshot === "string" ? req.query.restoreSnapshot : "") || (typeof req.headers["x-admin-snapshot"] === "string" ? req.headers["x-admin-snapshot"] : "") || (typeof req.headers["x-restore-snapshot"] === "string" ? req.headers["x-restore-snapshot"] : "");
   if (!superAdminClaimed && rawSnapshot && !epochMismatch) {
@@ -2979,6 +2980,39 @@ function applyVerifiedPaymentOutcome(params) {
     } else if (params.outcome === "failed" || params.outcome === "cancelled") {
       const nextPayStatus = params.outcome === "failed" ? "Failed" : "Cancelled";
       const nextOrdStatus = params.outcome === "cancelled" ? "Cancelled" : "Pending Payment";
+      const hadDeduction = Boolean(
+        db.prepare("SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1").get(payment.order_id)
+      );
+      const alreadyRestored = Boolean(
+        db.prepare("SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed > 0 LIMIT 1").get(payment.order_id)
+      );
+      if (hadDeduction && !alreadyRestored) {
+        const items = db.prepare("SELECT product_id, quantity FROM order_items WHERE order_id = ?").all(payment.order_id);
+        for (const item of items) {
+          const inv = db.prepare("SELECT stock_qty FROM inventory WHERE product_id = ?").get(item.product_id);
+          if (!inv) continue;
+          const restored = inv.stock_qty + item.quantity;
+          db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
+            restored,
+            now,
+            item.product_id
+          );
+          db.prepare(
+            "UPDATE products SET status = 'Active', updated_at = ? WHERE id = ? AND status = 'Out of Stock'"
+          ).run(now, item.product_id);
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            item.product_id,
+            inv.stock_qty,
+            restored,
+            item.quantity,
+            `Payment ${nextPayStatus} - Stock Restored (${payment.order_number})`,
+            payment.order_id
+          );
+        }
+      }
       db.prepare("UPDATE payments SET status = ?, updated_at = ? WHERE id = ?").run(
         nextPayStatus,
         now,
@@ -4670,12 +4704,19 @@ storeRouter.post("/checkout", async (req, res) => {
       const lineItems = [];
       for (const rawItem of itemsInput) {
         const pid = Number(rawItem?.productId);
+        const skuHint = sanitizeText(rawItem?.sku, 64).toUpperCase();
         const vid = rawItem?.variantId ? Number(rawItem.variantId) : null;
         const qty = Math.max(1, Math.floor(Number(rawItem?.quantity) || 1));
-        const prod = db.prepare(
+        let prod = Number.isInteger(pid) && pid > 0 ? db.prepare(
           `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
-             FROM products p JOIN inventory i ON i.product_id = p.id WHERE p.id = ?`
-        ).get(pid);
+                   FROM products p JOIN inventory i ON i.product_id = p.id WHERE p.id = ?`
+        ).get(pid) : void 0;
+        if (!prod && skuHint) {
+          prod = db.prepare(
+            `SELECT p.id, p.name, p.sku, p.price_centavos, p.sale_price_centavos, p.status, i.stock_qty
+               FROM products p JOIN inventory i ON i.product_id = p.id WHERE UPPER(p.sku) = UPPER(?) LIMIT 1`
+          ).get(skuHint);
+        }
         if (!prod || prod.status !== "Active") {
           throw new Error(`Product ID ${pid} is unavailable.`);
         }
@@ -4766,11 +4807,11 @@ storeRouter.post("/checkout", async (req, res) => {
       for (const li of lineItems) {
         insItem.run(orderId, li.productId, li.variantId, li.name, li.sku, li.unitPriceCentavos, li.quantity, li.lineTotalCentavos);
       }
-      if (isCashMethod) {
+      {
         const now = (/* @__PURE__ */ new Date()).toISOString();
         for (const li of lineItems) {
           const inv = db.prepare("SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?").get(li.productId);
-          const nextStock = inv.stock_qty - li.quantity;
+          const nextStock = Math.max(0, inv.stock_qty - li.quantity);
           db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
             nextStock,
             now,
@@ -5901,6 +5942,27 @@ adminRouter.post("/products/restore", requirePermission("products.manage"), (req
       const requestedId = Number(item.id ?? item.productId);
       const existing = Number.isInteger(requestedId) && requestedId > 0 ? db.prepare("SELECT id, sku FROM products WHERE id = ? OR UPPER(sku) = UPPER(?) LIMIT 1").get(requestedId, sku) : db.prepare("SELECT id, sku FROM products WHERE UPPER(sku) = UPPER(?) LIMIT 1").get(sku);
       if (existing) {
+        if (item.syncStock === true) {
+          const targetStock = Math.max(0, Math.round(Number(item.stockQty ?? item.stock_qty ?? 0)));
+          const statusRaw2 = String(item.status || (targetStock <= 0 ? "Out of Stock" : "Active"));
+          const targetStatus = ["Active", "Inactive", "Out of Stock"].includes(statusRaw2) ? statusRaw2 : targetStock <= 0 ? "Out of Stock" : "Active";
+          const curInv = db.prepare("SELECT stock_qty FROM inventory WHERE product_id = ?").get(existing.id);
+          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+          if (curInv && curInv.stock_qty !== targetStock) {
+            db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?").run(
+              targetStock,
+              nowIso,
+              existing.id
+            );
+            healedCount += 1;
+          }
+          db.prepare("UPDATE products SET status = ?, updated_at = ? WHERE id = ? AND status != ?").run(
+            targetStatus,
+            nowIso,
+            existing.id,
+            targetStatus
+          );
+        }
         if (candidateImage) {
           const curImg = db.prepare("SELECT id, image_url FROM product_images WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC, id DESC LIMIT 1").get(existing.id);
           if (!curImg) {
@@ -7866,10 +7928,29 @@ function createApiApp() {
     helmet({
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: { policy: "cross-origin" },
       crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" },
+      originAgentCluster: false,
       frameguard: false
     })
   );
+  app2.use((req, res, next) => {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (origin && (origin.startsWith("https://") || origin.startsWith("http://"))) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, x-auth-epoch, x-admin-snapshot, x-restore-snapshot, x-requested-with"
+    );
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+    next();
+  });
   app2.use((req, _res, next) => {
     const uploadSubpath = req.query.__upload;
     if (typeof uploadSubpath === "string" && uploadSubpath.length > 0) {
@@ -7917,16 +7998,18 @@ function createApiApp() {
   );
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1e3,
-    max: 60,
+    max: 250,
     standardHeaders: true,
     legacyHeaders: false,
+    validate: { xForwardedForHeader: false },
     message: { error: "Too many authentication attempts. Please try again shortly." }
   });
   const apiLimiter = rateLimit({
     windowMs: 60 * 1e3,
-    max: 300,
+    max: 1200,
     standardHeaders: true,
-    legacyHeaders: false
+    legacyHeaders: false,
+    validate: { xForwardedForHeader: false }
   });
   app2.get("/api/health", (_req, res) => {
     res.json({ ok: true, runtime: IS_VERCEL ? "vercel" : "node" });

@@ -2015,19 +2015,27 @@ function StaffInventoryModule({
     for (const c of cloudCatalog) {
       const sku = c.sku.trim().toUpperCase();
       if (!sku) continue;
-      if (!bySku.has(sku)) {
+      const existingSql = bySku.get(sku);
+      if (existingSql) {
         bySku.set(sku, {
-          id: c.productId,
-          sku: c.sku,
-          name: c.name,
-          price_centavos: c.priceCentavos,
-          sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
+          ...existingSql,
           stock_qty: c.stockQty,
-          low_stock_threshold: 5,
           status: c.status,
           cloud_product: c,
         });
+        continue;
       }
+      bySku.set(sku, {
+        id: c.productId,
+        sku: c.sku,
+        name: c.name,
+        price_centavos: c.priceCentavos,
+        sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
+        stock_qty: c.stockQty,
+        low_stock_threshold: 5,
+        status: c.status,
+        cloud_product: c,
+      });
     }
 
     const mergedLogs: Record<string, unknown>[] = [...sqlData.logs];

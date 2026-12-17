@@ -467,6 +467,48 @@ export function applyVerifiedPaymentOutcome(params: {
       const nextPayStatus = params.outcome === 'failed' ? 'Failed' : 'Cancelled';
       const nextOrdStatus = params.outcome === 'cancelled' ? 'Cancelled' : 'Pending Payment';
 
+      const hadDeduction = Boolean(
+        db
+          .prepare('SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed < 0 LIMIT 1')
+          .get(payment.order_id)
+      );
+      const alreadyRestored = Boolean(
+        db
+          .prepare('SELECT 1 FROM inventory_logs WHERE reference_order_id = ? AND quantity_changed > 0 LIMIT 1')
+          .get(payment.order_id)
+      );
+      if (hadDeduction && !alreadyRestored) {
+        const items = db
+          .prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?')
+          .all(payment.order_id) as { product_id: number; quantity: number }[];
+        for (const item of items) {
+          const inv = db
+            .prepare('SELECT stock_qty FROM inventory WHERE product_id = ?')
+            .get(item.product_id) as { stock_qty: number } | undefined;
+          if (!inv) continue;
+          const restored = inv.stock_qty + item.quantity;
+          db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
+            restored,
+            now,
+            item.product_id
+          );
+          db.prepare(
+            "UPDATE products SET status = 'Active', updated_at = ? WHERE id = ? AND status = 'Out of Stock'"
+          ).run(now, item.product_id);
+          db.prepare(
+            `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, reference_order_id)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(
+            item.product_id,
+            inv.stock_qty,
+            restored,
+            item.quantity,
+            `Payment ${nextPayStatus} - Stock Restored (${payment.order_number})`,
+            payment.order_id
+          );
+        }
+      }
+
       db.prepare('UPDATE payments SET status = ?, updated_at = ? WHERE id = ?').run(
         nextPayStatus,
         now,
