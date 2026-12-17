@@ -493,6 +493,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudInventoryLogs, setCloudInventoryLogs] = useState<CloudInventoryLogRecord[]>([]);
   const [cloudOperatorInquiries, setCloudOperatorInquiries] = useState<CloudSupportInquiry[]>([]);
   const [isActiveCloudStaff, setIsActiveCloudStaff] = useState(false);
+  const [hasAdminCloudDoc, setHasAdminCloudDoc] = useState(false);
 
   useEffect(() => {
     void testConnection().then(setFirestoreConnected);
@@ -551,7 +552,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const isOperator = Boolean(
-      firebaseUser?.emailVerified && (isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff)
+      firebaseUser?.emailVerified &&
+        (isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc || isActiveCloudStaff)
     );
     const catalogQuery = isOperator
       ? query(collection(db, 'storeCatalog'), limit(200))
@@ -595,7 +597,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return () => unsub();
-  }, [firebaseUser, isActiveCloudStaff]);
+  }, [firebaseUser, hasAdminCloudDoc, isActiveCloudStaff]);
 
   useEffect(() => {
     const unsubCats = onSnapshot(
@@ -760,7 +762,16 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setAuthReady(true);
       if (u && u.emailVerified) {
         void ensureProfileDocuments(u).catch(() => {});
+        const uid = sanitizeBlueprintId(u.uid, BLUEPRINT_LIMITS.uidMax);
+        void getDoc(doc(db, 'admins', uid))
+          .then((snap) => {
+            setHasAdminCloudDoc(snap.exists());
+          })
+          .catch(() => {
+            setHasAdminCloudDoc(false);
+          });
       } else {
+        setHasAdminCloudDoc(false);
         setCloudWishlist([]);
         setCloudAddresses([]);
         setCloudInquiries([]);
@@ -779,10 +790,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     }
 
     const uid = firebaseUser.uid;
-    const wishlistPath = `users/${uid}/wishlist`;
-    const addressesPath = `users/${uid}/addresses`;
-    const inquiriesPath = 'inquiries';
-    const isVerifiedBootstrap = isRecognizedAdminEmail(firebaseUser.email);
+    const isVerifiedBootstrap = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc;
 
     const unsubWishlist = onSnapshot(
       query(collection(db, 'users', uid, 'wishlist'), where('uid', '==', uid), limit(100)),
@@ -795,7 +803,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         );
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, wishlistPath);
+        console.warn('Cloud wishlist listener warning:', error);
+        setCloudWishlist([]);
       }
     );
 
@@ -810,7 +819,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         );
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, addressesPath);
+        console.warn('Cloud addresses listener warning:', error);
+        setCloudAddresses([]);
       }
     );
 
@@ -825,7 +835,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         );
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, inquiriesPath);
+        console.warn('Cloud inquiries listener warning:', error);
+        setCloudInquiries([]);
       }
     );
 
@@ -925,7 +936,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           );
         },
         (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'staffAccounts');
+          console.warn('Cloud staffAccounts listener warning:', error);
+          setCloudStaffAccounts([]);
         }
       );
     } else {
@@ -959,7 +971,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       if (unsubStaff) unsubStaff();
       if (unsubStaffDir) unsubStaffDir();
     };
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, hasAdminCloudDoc]);
 
   useEffect(() => {
     if (!authReady || !firebaseUser || !firebaseUser.emailVerified) {
@@ -969,7 +981,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setCloudOperatorInquiries([]);
       return;
     }
-    const isAdminUser = isRecognizedAdminEmail(firebaseUser.email);
+    const isAdminUser = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc;
     if (!isAdminUser && !isActiveCloudStaff) {
       setCloudOrders([]);
       setCloudPayments([]);
@@ -1114,7 +1126,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       unsubInvLogs();
       unsubOpInquiries();
     };
-  }, [authReady, firebaseUser, isActiveCloudStaff]);
+  }, [authReady, firebaseUser, hasAdminCloudDoc, isActiveCloudStaff]);
 
   const loginWithGoogle = useCallback(async () => {
     const u = await signInWithGoogle();
@@ -1326,7 +1338,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const syncSingleProductToCloudCatalog = useCallback(
     async (rawProduct: CloudCatalogInput): Promise<boolean> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return false;
       }
       const payload = buildCatalogPayload(rawProduct);
@@ -1338,12 +1350,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.WRITE, docPath);
       }
     },
-    [firebaseUser, buildCatalogPayload]
+    [firebaseUser, hasAdminCloudDoc, buildCatalogPayload]
   );
 
   const syncProductsToCloudCatalog = useCallback(
     async (products: CloudCatalogInput[]): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         throw new Error('Verified Store Admin Google sign-in required.');
       }
       let synced = 0;
@@ -1359,12 +1371,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       return synced;
     },
-    [firebaseUser, buildCatalogPayload]
+    [firebaseUser, hasAdminCloudDoc, buildCatalogPayload]
   );
 
   const deleteProductsFromCloudCatalog = useCallback(
     async (productIds: string[]): Promise<void> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return;
       }
       for (const rawId of productIds) {
@@ -1378,12 +1390,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const syncStaffAccountsToCloud = useCallback(
     async (records: AdminStaffVaultEntry[]): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return 0;
       }
       let synced = 0;
@@ -1461,12 +1473,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       return synced;
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const deleteStaffAccountsFromCloud = useCallback(
     async (staffKeys: string[]): Promise<void> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return;
       }
       for (const rawKey of staffKeys) {
@@ -1629,13 +1641,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const fetchAdminAccountFromCloud = useCallback(
     async (userOverride?: User): Promise<CloudAdminAccount | null> => {
       const activeUser = userOverride || firebaseUser;
-      if (!activeUser || !activeUser.emailVerified || !isRecognizedAdminEmail(activeUser.email)) {
+      if (!activeUser || !activeUser.emailVerified) {
         return null;
       }
       const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
       try {
         const snap = await getDoc(doc(db, 'admins', uid));
         if (!snap.exists()) return null;
+        setHasAdminCloudDoc(true);
         return snap.data() as CloudAdminAccount;
       } catch {
         return null;
@@ -1655,7 +1668,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       userOverride?: User
     ): Promise<boolean> => {
       const activeUser = userOverride || firebaseUser;
-      if (!activeUser || !activeUser.emailVerified || !activeUser.email || !isRecognizedAdminEmail(activeUser.email)) {
+      if (!activeUser || !activeUser.emailVerified || !activeUser.email || (!isRecognizedAdminEmail(activeUser.email) && !hasAdminCloudDoc)) {
         return false;
       }
       const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
@@ -1715,35 +1728,37 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
             updatedAt: serverTimestamp(),
           });
         }
+        setHasAdminCloudDoc(true);
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, docPath);
       }
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const deleteAdminAccountFromCloud = useCallback(
     async (userOverride?: User): Promise<boolean> => {
       const activeUser = userOverride || firebaseUser;
-      if (!activeUser || !activeUser.emailVerified || !isRecognizedAdminEmail(activeUser.email)) {
+      if (!activeUser || !activeUser.emailVerified || (!isRecognizedAdminEmail(activeUser.email) && !hasAdminCloudDoc)) {
         return false;
       }
       const uid = sanitizeBlueprintId(activeUser.uid, BLUEPRINT_LIMITS.uidMax);
       const docPath = `admins/${uid}`;
       try {
         await deleteDoc(doc(db, 'admins', uid));
+        setHasAdminCloudDoc(false);
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.DELETE, docPath);
       }
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const syncStoreContactToCloud = useCallback(
     async (rawInput: Record<string, unknown>): Promise<boolean> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return false;
       }
 
@@ -2096,7 +2111,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const reconcileOrdersToCloud = useCallback(
     async (ordersList: Record<string, unknown>[]): Promise<number> => {
       if (!firebaseUser || !firebaseUser.emailVerified) return 0;
-      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc || isActiveCloudStaff;
       if (!isOperator) return 0;
       const existingNums = new Set(cloudOrders.map((o) => o.orderNumber.toUpperCase()));
       let count = 0;
@@ -2111,13 +2126,13 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       return count;
     },
-    [firebaseUser, isActiveCloudStaff, cloudOrders, syncOrderToCloud]
+    [firebaseUser, hasAdminCloudDoc, isActiveCloudStaff, cloudOrders, syncOrderToCloud]
   );
 
   const updateCloudOrderTracking = useCallback(
     async (rawOrderNumber: string, updates: CloudOrderUpdateInput): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified) return false;
-      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc || isActiveCloudStaff;
       if (!isOperator) return false;
 
       const orderNumber = sanitizeBlueprintId(rawOrderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
@@ -2352,7 +2367,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     async (
       categoriesList: Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
     ): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return 0;
       }
       let synced = 0;
@@ -2387,12 +2402,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       return synced;
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const deleteCategoryFromCloud = useCallback(
     async (rawId: number | string): Promise<void> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return;
       }
       const categoryId = sanitizeBlueprintId(String(rawId), 64);
@@ -2404,12 +2419,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.DELETE, docPath);
       }
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const syncBrandsToCloud = useCallback(
     async (brandsList: Array<{ id: number; name: string; slug: string; country?: string }>): Promise<number> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !isRecognizedAdminEmail(firebaseUser.email)) {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
         return 0;
       }
       let synced = 0;
@@ -2534,7 +2549,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       alsoUpdateOrderStatus?: string;
     }): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified) return false;
-      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc || isActiveCloudStaff;
       if (!isOperator) return false;
 
       const orderNumber = sanitizeBlueprintId(input.orderNumber.trim().toUpperCase(), BLUEPRINT_LIMITS.orderNumberMax);
@@ -2575,7 +2590,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.UPDATE, docPath);
       }
     },
-    [firebaseUser, isActiveCloudStaff, updateCloudOrderTracking]
+    [firebaseUser, hasAdminCloudDoc, isActiveCloudStaff, updateCloudOrderTracking]
   );
 
   const adjustCatalogStockInCloud = useCallback(
@@ -2593,7 +2608,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       fallbackProduct?: CloudCatalogInput;
     }): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified) return false;
-      const isAdminUser = isRecognizedAdminEmail(firebaseUser.email);
+      const isAdminUser = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc;
       if (!isAdminUser && !isActiveCloudStaff) return false;
 
       const productId = sanitizeBlueprintId(deriveProductDocId(input.productId), BLUEPRINT_LIMITS.productIdMax);
@@ -2655,7 +2670,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.CREATE, logPath);
       }
     },
-    [firebaseUser, isActiveCloudStaff, buildCatalogPayload]
+    [firebaseUser, hasAdminCloudDoc, isActiveCloudStaff, buildCatalogPayload]
   );
 
   const updateCloudInquiryStatus = useCallback(
@@ -2664,7 +2679,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       status: 'Open' | 'In Progress' | 'Resolved'
     ): Promise<boolean> => {
       if (!firebaseUser || !firebaseUser.emailVerified) return false;
-      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || isActiveCloudStaff;
+      const isOperator = isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc || isActiveCloudStaff;
       if (!isOperator) return false;
       const safeId = sanitizeBlueprintId(inquiryId, BLUEPRINT_LIMITS.uidMax);
       if (!safeId) return false;
@@ -2679,11 +2694,11 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         handleFirestoreError(error, OperationType.UPDATE, docPath);
       }
     },
-    [firebaseUser, isActiveCloudStaff]
+    [firebaseUser, hasAdminCloudDoc, isActiveCloudStaff]
   );
 
   const isBootstrapAdmin = Boolean(
-    firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email)
+    firebaseUser?.emailVerified && (isRecognizedAdminEmail(firebaseUser.email) || hasAdminCloudDoc)
   );
 
   return (

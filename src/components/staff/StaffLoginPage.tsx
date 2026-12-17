@@ -343,7 +343,13 @@ export function StaffLoginPage() {
 
     setConnectingGoogle(true);
     try {
-      const restoreSnapshot = findStaffSelfSnapshot(check.email);
+      let restoreSnapshot = findStaffSelfSnapshot(check.email);
+      if (!restoreSnapshot && firebaseUser?.emailVerified) {
+        const cloudStaff = await fetchStaffAccountFromCloudByEmail(check.email, firebaseUser).catch(() => null);
+        if (cloudStaff?.credentialToken) {
+          restoreSnapshot = cloudStaff.credentialToken;
+        }
+      }
       const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string; authEpoch?: string }>(
         '/api/auth/google-portal-login',
         {
@@ -407,7 +413,13 @@ export function StaffLoginPage() {
 
     setSubmitting(true);
     try {
-      const restoreSnapshot = findStaffSelfSnapshot(identifier);
+      let restoreSnapshot = findStaffSelfSnapshot(identifier);
+      if (!restoreSnapshot && trimmedId.includes('@') && firebaseUser?.emailVerified) {
+        const cloudStaff = await fetchStaffAccountFromCloudByEmail(trimmedId, firebaseUser).catch(() => null);
+        if (cloudStaff?.credentialToken) {
+          restoreSnapshot = cloudStaff.credentialToken;
+        }
+      }
       const res = await apiFetch<{ token: string; user: UserSession; staffSnapshot?: string; authEpoch?: string }>(
         '/api/auth/login',
         {

@@ -23,7 +23,6 @@ export function AdminLoginPage() {
   const {
     firebaseUser,
     authReady,
-    isBootstrapAdmin,
     loginWithGoogle,
     fetchAdminAccountFromCloud,
     syncAdminAccountToCloud,
@@ -102,7 +101,7 @@ export function AdminLoginPage() {
   }, [user, navigate]);
 
   useEffect(() => {
-    if (!authReady || !firebaseUser?.emailVerified || !isBootstrapAdmin) return;
+    if (!authReady || !firebaseUser?.emailVerified) return;
     if (!bootstrapStatus || bootstrapStatus.superAdminExists) return;
     let cancelled = false;
     void fetchAdminAccountFromCloud(firebaseUser)
@@ -123,7 +122,7 @@ export function AdminLoginPage() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, isBootstrapAdmin, bootstrapStatus, fetchAdminAccountFromCloud]);
+  }, [authReady, firebaseUser, bootstrapStatus, fetchAdminAccountFromCloud]);
 
   const openInvalidModal = (
     message: string,
@@ -202,7 +201,13 @@ export function AdminLoginPage() {
 
     setConnectingGoogle(true);
     try {
-      const snap = findAdminSelfSnapshot(check.email);
+      let snap = findAdminSelfSnapshot(check.email);
+      if (!snap && firebaseUser?.emailVerified && firebaseUser.email?.toLowerCase() === check.email) {
+        const cloudAdmin = await fetchAdminAccountFromCloud(firebaseUser).catch(() => null);
+        if (cloudAdmin?.credentialToken) {
+          snap = cloudAdmin.credentialToken;
+        }
+      }
       const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/google-portal-login', {
         method: 'POST',
         body: JSON.stringify({
@@ -405,7 +410,13 @@ export function AdminLoginPage() {
     }
 
     setSubmitting(true);
-    const snap = findAdminSelfSnapshot(trimmedId);
+    let snap = findAdminSelfSnapshot(trimmedId);
+    if (!snap && firebaseUser?.emailVerified) {
+      const cloudAdmin = await fetchAdminAccountFromCloud(firebaseUser).catch(() => null);
+      if (cloudAdmin?.credentialToken) {
+        snap = cloudAdmin.credentialToken;
+      }
+    }
     try {
       const res = await apiFetch<{ token: string; user: UserSession; adminSnapshot?: string; authEpoch?: string }>('/api/auth/login', {
         method: 'POST',

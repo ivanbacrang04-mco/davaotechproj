@@ -153,6 +153,7 @@ function isRequestEpochMismatch(req: {
     (typeof req.query?.clientEpoch === 'string' ? req.query.clientEpoch : '') ||
     (typeof req.body?.clientEpoch === 'string' ? req.body.clientEpoch : '') ||
     (typeof req.headers?.['x-auth-epoch'] === 'string' ? (req.headers['x-auth-epoch'] as string) : '');
+  if (!clientEpoch) return false;
   return clientEpoch !== authEpoch;
 }
 
@@ -453,7 +454,7 @@ authRouter.get('/bootstrap-status', (req, res) => {
   const clientEpoch =
     (typeof req.query.clientEpoch === 'string' ? req.query.clientEpoch : '') ||
     (typeof req.headers['x-auth-epoch'] === 'string' ? req.headers['x-auth-epoch'] : '');
-  const epochMismatch = Boolean(authEpoch && clientEpoch !== authEpoch);
+  const epochMismatch = Boolean(authEpoch && clientEpoch && clientEpoch !== authEpoch);
 
   let superAdminClaimed = hasSuperAdmin();
 

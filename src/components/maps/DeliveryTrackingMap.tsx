@@ -67,7 +67,16 @@ function GmpStatusMonitor({ onUnavailable }: { onUnavailable: () => void }) {
   useEffect(() => {
     if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
       onUnavailableRef.current();
+      return;
     }
+    if (status === APILoadingStatus.LOADED) {
+      return;
+    }
+    // If privacy shields / adblockers block maps.googleapis.com (ERR_BLOCKED_BY_CLIENT), fall back cleanly after 3.5s
+    const timer = window.setTimeout(() => {
+      onUnavailableRef.current();
+    }, 3500);
+    return () => window.clearTimeout(timer);
   }, [status]);
 
   return null;

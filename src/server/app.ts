@@ -30,15 +30,36 @@ export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Security headers (allow AI Studio preview iframe, Firebase Auth popups & Vite dev inline scripts)
+  // Security headers (allow cross-device asset/API loading, AI Studio preview iframe, Firebase Auth popups & Vite dev scripts)
   app.use(
     helmet({
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      originAgentCluster: false,
       frameguard: false,
     })
   );
+
+  // Cross-device / cross-origin CORS headers & preflight handling (reflect explicit Origin, never wildcard with credentials)
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && (origin.startsWith('https://') || origin.startsWith('http://'))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-auth-epoch, x-admin-snapshot, x-restore-snapshot, x-requested-with'
+    );
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
 
   // Restore /uploads/* subpath when rewritten from Vercel via /api?__upload=$1
   app.use((req, _res, next) => {
@@ -102,17 +123,19 @@ export function createApiApp(): Express {
 
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 60,
+    max: 250,
     standardHeaders: true,
     legacyHeaders: false,
+    validate: { xForwardedForHeader: false },
     message: { error: 'Too many authentication attempts. Please try again shortly.' },
   });
 
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 300,
+    max: 1200,
     standardHeaders: true,
     legacyHeaders: false,
+    validate: { xForwardedForHeader: false },
   });
 
   app.get('/api/health', (_req, res) => {

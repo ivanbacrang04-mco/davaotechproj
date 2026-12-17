@@ -81,8 +81,6 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-void testConnection();
-
 export async function signInWithGoogle(): Promise<User> {
   const cred = await signInWithPopup(auth, googleProvider);
   return cred.user;
