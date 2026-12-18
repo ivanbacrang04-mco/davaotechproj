@@ -330,6 +330,15 @@ export function AdminDashboard() {
   }, [user]);
 
   useEffect(() => {
+    const onCloudConnected = (ev: Event) => {
+      const email = (ev as CustomEvent<{ email?: string }>).detail?.email || 'Google';
+      notify(`Google Cloud Sync connected (${email}).`, 'success');
+    };
+    window.addEventListener('dtb:google-cloud-connected', onCloudConnected);
+    return () => window.removeEventListener('dtb:google-cloud-connected', onCloudConnected);
+  }, [notify]);
+
+  useEffect(() => {
     if (!user || (user.role !== 'Super Admin' && user.role !== 'Admin')) {
       return;
     }

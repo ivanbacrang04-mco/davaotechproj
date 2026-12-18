@@ -18,8 +18,10 @@ import {
 import {
   auth,
   BLUEPRINT_LIMITS,
+  consumeGoogleRedirectResult,
   db,
   deriveEmailKey,
+  GOOGLE_REDIRECT_SYNC_KEY,
   handleFirestoreError,
   OperationType,
   sanitizeBlueprintId,
@@ -765,6 +767,37 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void consumeGoogleRedirectResult().then((redirectUser) => {
+      if (!active) return;
+      let hadRedirectPending = false;
+      try {
+        hadRedirectPending = sessionStorage.getItem(GOOGLE_REDIRECT_SYNC_KEY) === '1';
+        sessionStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
+      } catch {
+        // ignore storage restrictions
+      }
+      if (!redirectUser) return;
+      setFirebaseUser(redirectUser);
+      setAuthReady(true);
+      if (redirectUser.emailVerified) {
+        void ensureProfileDocuments(redirectUser).catch(() => {});
+        const uid = sanitizeBlueprintId(redirectUser.uid, BLUEPRINT_LIMITS.uidMax);
+        void getDoc(doc(db, 'admins', uid))
+          .then((snap) => {
+            if (active) setHasAdminCloudDoc(snap.exists());
+          })
+          .catch(() => {});
+        if (hadRedirectPending && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('dtb:google-cloud-connected', {
+              detail: { email: redirectUser.email || '' },
+            })
+          );
+        }
+      }
+    });
+
     const unsub = onAuthStateChanged(auth, (u) => {
       setFirebaseUser(u);
       setAuthReady(true);
@@ -785,7 +818,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         setCloudInquiries([]);
       }
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [ensureProfileDocuments]);
 
   useEffect(() => {

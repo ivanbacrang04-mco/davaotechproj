@@ -1,8 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -15,6 +17,16 @@ export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const GOOGLE_REDIRECT_SYNC_KEY = 'dtb_google_redirect_sync';
+
+function isInEmbeddedFrame(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -81,9 +93,69 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
+export async function consumeGoogleRedirectResult(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch (err) {
+    console.warn('Google redirect sign-in check warning:', err);
+    return null;
+  }
+}
+
 export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err: unknown) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const msg = err instanceof Error ? err.message : String(err || '');
+    const lowerMsg = msg.toLowerCase();
+
+    if (code === 'auth/popup-blocked' || lowerMsg.includes('popup-blocked')) {
+      if (!isInEmbeddedFrame()) {
+        try {
+          sessionStorage.setItem(GOOGLE_REDIRECT_SYNC_KEY, '1');
+        } catch {
+          // ignore storage access issues
+        }
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          // Hold briefly while the browser navigates away to Google OAuth;
+          // if navigation is blocked by browser policies, surface instructions.
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 2500);
+          });
+        } catch {
+          // fall through to clear actionable guidance
+        }
+        try {
+          sessionStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error(
+        'Pop-up sign-in was blocked by your browser. Click the pop-up blocked icon in your browser address bar to allow pop-ups for this site (or open the app in a new full browser tab) and click Connect Google Cloud Sync again.'
+      );
+    }
+
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Google sign-in pop-up was closed before completing. Please try again.');
+    }
+
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      throw new Error(
+        `Domain "${host}" is not authorized in Firebase Authentication. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
+      );
+    }
+
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

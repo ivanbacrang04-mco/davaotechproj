@@ -206,6 +206,15 @@ export function StaffDashboard() {
     firebaseUser?.emailVerified && (isActiveCloudStaff || isBootstrapAdmin)
   );
 
+  useEffect(() => {
+    const onCloudConnected = (ev: Event) => {
+      const email = (ev as CustomEvent<{ email?: string }>).detail?.email || 'Google';
+      notify(`Google Cloud Sync connected (${email}).`, 'success');
+    };
+    window.addEventListener('dtb:google-cloud-connected', onCloudConnected);
+    return () => window.removeEventListener('dtb:google-cloud-connected', onCloudConnected);
+  }, [notify]);
+
   const handleQuickConnectCloudDb = async () => {
     if (!user || connectingGoogleDb) return;
     setConnectingGoogleDb(true);

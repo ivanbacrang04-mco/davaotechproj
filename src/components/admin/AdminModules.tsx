@@ -3050,8 +3050,11 @@ export function AdminSettingsModule() {
                     } else {
                       notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
                     }
-                  } catch {
-                    notify('Google sign-in cancelled.', 'info');
+                  } catch (err: unknown) {
+                    notify(
+                      err instanceof Error ? err.message : 'Google sign-in cancelled.',
+                      'error'
+                    );
                   }
                 }}
                 className="px-2.5 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25"
