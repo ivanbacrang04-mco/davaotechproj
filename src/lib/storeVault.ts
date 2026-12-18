@@ -419,3 +419,74 @@ export function restoreLocalCheckoutStockDeductions(orderNumber: string): void {
   if (vaultChanged) writeJson(CATALOG_VAULT_KEY, vault);
 }
 
+export interface AdminStockOverrideEntry {
+  sku: string;
+  stockQty: number;
+  status: 'Active' | 'Inactive' | 'Out of Stock';
+  updatedAt: number;
+}
+
+const ADMIN_STOCK_OVERRIDES_KEY = 'dtb_admin_stock_overrides';
+
+export function getAdminStockOverrides(): Record<string, AdminStockOverrideEntry> {
+  return readJson<Record<string, AdminStockOverrideEntry>>(ADMIN_STOCK_OVERRIDES_KEY, {});
+}
+
+export function clearAdminStockOverride(sku?: string): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const map = getAdminStockOverrides();
+  if (skuUpper in map) {
+    delete map[skuUpper];
+    writeJson(ADMIN_STOCK_OVERRIDES_KEY, map);
+  }
+}
+
+export function setAdminStockOverride(
+  sku: string,
+  stockQty: number,
+  statusHint?: string
+): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const cleanQty = Math.max(0, Math.round(Number(stockQty) || 0));
+  const resolvedStatus: 'Active' | 'Inactive' | 'Out of Stock' =
+    statusHint === 'Inactive'
+      ? 'Inactive'
+      : cleanQty <= 0
+      ? 'Out of Stock'
+      : 'Active';
+
+  const map = getAdminStockOverrides();
+  map[skuUpper] = {
+    sku: skuUpper,
+    stockQty: cleanQty,
+    status: resolvedStatus,
+    updatedAt: Date.now(),
+  };
+  writeJson(ADMIN_STOCK_OVERRIDES_KEY, map);
+  clearLocalStockOverride(skuUpper);
+
+  const vault = readJson<Record<string, AdminCatalogVaultEntry>>(CATALOG_VAULT_KEY, {});
+  let vaultChanged = false;
+  for (const [k, v] of Object.entries(vault)) {
+    if (v.sku.toUpperCase() === skuUpper) {
+      vault[k] = {
+        ...v,
+        stockQty: cleanQty,
+        status: resolvedStatus,
+        updatedAt: Date.now(),
+      };
+      vaultChanged = true;
+    }
+  }
+  if (vaultChanged) {
+    writeJson(CATALOG_VAULT_KEY, vault);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+  }
+}
+
+

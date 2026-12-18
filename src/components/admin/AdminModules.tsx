@@ -655,7 +655,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
 
       {/* Mobile, Tablet & Compact Laptop Stacked Transactions Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
-        {data.transactions.map((t) => {
+        {data.transactions.map((t, idx) => {
           let meta: { paymentReference?: string } = {};
           try {
             meta = JSON.parse(String(t.raw_metadata_json || '{}'));
@@ -664,7 +664,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
           }
           return (
             <div
-              key={String(t.id)}
+              key={String(t.cloud_payment_id || t.transaction_ref || t.order_number || t.id || idx)}
               className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
             >
               <div className="flex items-start justify-between gap-2">
@@ -748,7 +748,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
             </tr>
           </thead>
           <tbody className="divide-y divide-white/8">
-            {data.transactions.map((t) => {
+            {data.transactions.map((t, idx) => {
               let meta: { paymentReference?: string } = {};
               try {
                 meta = JSON.parse(String(t.raw_metadata_json || '{}'));
@@ -756,7 +756,7 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
                 meta = {};
               }
               return (
-                <tr key={String(t.id)} className="hover:bg-white/[0.02]">
+                <tr key={String(t.cloud_payment_id || t.transaction_ref || t.order_number || t.id || idx)} className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 font-mono text-white">
                     {String(t.transaction_ref)}
                     {Number(t.is_simulated) === 1 && (
@@ -1574,9 +1574,9 @@ export function AdminCustomersModule() {
               {history.payments.length} Payments
             </p>
             <div className="space-y-2">
-              {history.orders.map((o) => (
+              {history.orders.map((o, idx) => (
                 <div
-                  key={String(o.id)}
+                  key={String(o.order_number || o.id || idx)}
                   className="p-3 rounded-lg bg-[#07090E] border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <span className="font-mono text-white break-all">{String(o.order_number)}</span>
@@ -3745,8 +3745,8 @@ export function AdminSettingsModule() {
       <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-6 space-y-3">
         <h3 className="text-sm font-semibold text-white">Security & Staff Audit Logs</h3>
         <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {auditLogs.slice(0, 20).map((log) => (
-            <div key={String(log.id)} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
+          {auditLogs.slice(0, 20).map((log, idx) => (
+            <div key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-[#0088FF] font-medium truncate">{String(log.action)}</span>
                 <span className="font-mono text-[11px] text-slate-300 shrink-0">
@@ -3774,8 +3774,8 @@ export function AdminSettingsModule() {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8">
-              {auditLogs.slice(0, 25).map((log) => (
-                <tr key={String(log.id)}>
+              {auditLogs.slice(0, 25).map((log, idx) => (
+                <tr key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`}>
                   <td className="py-2 pr-3 font-mono text-slate-400">
                     {new Date(String(log.created_at)).toLocaleString('en-PH')}
                   </td>

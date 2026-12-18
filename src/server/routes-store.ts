@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { db } from './db.ts';
+import { db, checkpointDatabase } from './db.ts';
 import { requireAuth, resolveUserById } from './routes-auth.ts';
 import {
   extractBearerToken,
@@ -1414,6 +1414,7 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
       preparedOrder.totalCentavos,
       JSON.stringify(metaPayload)
     );
+    checkpointDatabase();
 
     void sendPushNotification({
       audience: ['admin', 'staff'],
@@ -1464,6 +1465,7 @@ storeRouter.post('/checkout', async (req: AuthedRequest, res) => {
       preparedOrder.totalCentavos,
       session.isSimulated ? 1 : 0
     );
+    checkpointDatabase();
 
     void sendPushNotification({
       audience: ['admin', 'staff'],

@@ -401,8 +401,8 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
   const hasStockQty = req.body?.stockQty !== undefined && req.body?.stockQty !== null && req.body?.stockQty !== '';
   const parsedStockQty = hasStockQty ? Math.floor(Number(req.body.stockQty)) : null;
 
-  if (!Number.isInteger(pid) || pid <= 0 || !name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
-    return res.status(400).json({ error: 'Valid product ID, name, SKU, brand, at least one category, and positive price are required.' });
+  if (!name || !sku || !brandId || categoryIds.length === 0 || priceCentavos <= 0) {
+    return res.status(400).json({ error: 'Valid name, SKU, brand, at least one category, and positive price are required.' });
   }
   const catPlaceholders = categoryIds.map(() => '?').join(',');
   const validCats = db
@@ -416,9 +416,16 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
     return res.status(400).json({ error: 'Stock quantity must be 0 or higher.' });
   }
 
-  const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(pid);
+  let existing = (
+    Number.isInteger(pid) && pid > 0
+      ? db.prepare('SELECT id FROM products WHERE id = ?').get(pid)
+      : undefined
+  ) as { id: number } | undefined;
+
   if (!existing) {
-    return res.status(404).json({ error: 'Product not found.' });
+    existing = db.prepare('SELECT id FROM products WHERE UPPER(sku) = UPPER(?) LIMIT 1').get(sku) as
+      | { id: number }
+      | undefined;
   }
 
   const effectiveStatus =
@@ -430,68 +437,95 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
         : status
       : status;
 
+  let targetPid = existing?.id || 0;
+
   try {
     db.transaction(() => {
-      db.prepare(
-        `UPDATE products SET sku = ?, name = ?, brand_id = ?, category_id = ?, model = ?, description = ?,
-         price_centavos = ?, sale_price_centavos = ?, warranty_info = ?, status = ?, is_featured = ?,
-         updated_at = datetime('now') WHERE id = ?`
-      ).run(
-        sku,
-        name,
-        brandId,
-        categoryId,
-        model,
-        description,
-        priceCentavos,
-        salePriceCentavos,
-        warrantyInfo,
-        effectiveStatus,
-        isFeatured,
-        pid
-      );
+      if (targetPid > 0) {
+        db.prepare(
+          `UPDATE products SET sku = ?, name = ?, brand_id = ?, category_id = ?, model = ?, description = ?,
+           price_centavos = ?, sale_price_centavos = ?, warranty_info = ?, status = ?, is_featured = ?,
+           updated_at = datetime('now') WHERE id = ?`
+        ).run(
+          sku,
+          name,
+          brandId,
+          categoryId,
+          model,
+          description,
+          priceCentavos,
+          salePriceCentavos,
+          warrantyInfo,
+          effectiveStatus,
+          isFeatured,
+          targetPid
+        );
+      } else {
+        const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'product';
+        const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
+        const info = db
+          .prepare(
+            `INSERT INTO products (sku, name, slug, brand_id, category_id, model, description, price_centavos, sale_price_centavos, warranty_info, status, is_featured)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            sku,
+            name,
+            slug,
+            brandId,
+            categoryId,
+            model,
+            description,
+            priceCentavos,
+            salePriceCentavos,
+            warrantyInfo,
+            effectiveStatus,
+            isFeatured
+          );
+        targetPid = Number(info.lastInsertRowid);
+      }
 
-      db.prepare('DELETE FROM product_categories WHERE product_id = ?').run(pid);
+      db.prepare('DELETE FROM product_categories WHERE product_id = ?').run(targetPid);
       const insertProdCat = db.prepare(
         'INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)'
       );
       for (const cid of categoryIds) {
-        insertProdCat.run(pid, cid);
+        insertProdCat.run(targetPid, cid);
       }
 
       if (hasStockQty && parsedStockQty !== null) {
         const inv = db
           .prepare('SELECT stock_qty FROM inventory WHERE product_id = ?')
-          .get(pid) as { stock_qty: number } | undefined;
+          .get(targetPid) as { stock_qty: number } | undefined;
         if (!inv) {
           db.prepare('INSERT INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)').run(
-            pid,
+            targetPid,
             parsedStockQty
           );
           db.prepare(
             `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
              VALUES (?, 0, ?, ?, 'Direct Stock Update', ?)`
-          ).run(pid, parsedStockQty, parsedStockQty, req.authUser!.id);
+          ).run(targetPid, parsedStockQty, parsedStockQty, req.authUser!.id);
         } else if (inv.stock_qty !== parsedStockQty) {
           db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
             parsedStockQty,
-            pid
+            targetPid
           );
           db.prepare(
             `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
              VALUES (?, ?, ?, ?, 'Direct Stock Update', ?)`
-          ).run(pid, inv.stock_qty, parsedStockQty, parsedStockQty - inv.stock_qty, req.authUser!.id);
+          ).run(targetPid, inv.stock_qty, parsedStockQty, parsedStockQty - inv.stock_qty, req.authUser!.id);
         }
       }
 
       if (imageUrl) {
         const upd = db
           .prepare('UPDATE product_images SET image_url = ?, alt_text = ? WHERE product_id = ? AND is_primary = 1')
-          .run(imageUrl, name, pid);
+          .run(imageUrl, name, targetPid);
         if (upd.changes === 0) {
           const existingImg = db
             .prepare('SELECT id FROM product_images WHERE product_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1')
-            .get(pid) as { id: number } | undefined;
+            .get(targetPid) as { id: number } | undefined;
           if (existingImg) {
             db.prepare('UPDATE product_images SET image_url = ?, alt_text = ?, is_primary = 1 WHERE id = ?').run(
               imageUrl,
@@ -501,21 +535,21 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
           } else {
             db.prepare(
               'INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)'
-            ).run(pid, imageUrl, name);
+            ).run(targetPid, imageUrl, name);
           }
         }
       }
     })();
 
     checkpointDatabase();
-    logAudit(req, 'UPDATE_PRODUCT', 'products', String(pid), {
+    logAudit(req, 'UPDATE_PRODUCT', 'products', String(targetPid), {
       sku,
       status: effectiveStatus,
       stockQty: parsedStockQty,
       imageUpdated: Boolean(imageUrl),
     });
-    emitLiveSync(['products', 'inventory'], { source: 'admin', productId: pid });
-    res.json({ id: pid, sku, message: 'Product updated.', imageUrl });
+    emitLiveSync(['products', 'inventory'], { source: 'admin', productId: targetPid });
+    res.json({ id: targetPid, sku, message: 'Product updated.', imageUrl });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update product.' });
   }
@@ -947,7 +981,9 @@ adminRouter.delete('/categories/:id', requirePermission('products.manage'), (req
 adminRouter.get('/inventory', requirePermission('inventory.manage'), (_req, res) => {
   const stockList = db
     .prepare(
-      `SELECT p.id, p.sku, p.name, p.status,
+      `SELECT p.id, p.sku, p.name, p.slug, p.brand_id, p.category_id, p.model, p.description, p.warranty_info,
+              p.price_centavos, p.sale_price_centavos, p.status, p.is_featured,
+              (SELECT image_url FROM product_images WHERE product_id = p.id ORDER BY is_primary DESC, sort_order ASC, id DESC LIMIT 1) as primary_image,
               COALESCE(NULLIF((SELECT GROUP_CONCAT(c2.name, ', ') FROM product_categories pc JOIN categories c2 ON c2.id = pc.category_id WHERE pc.product_id = p.id), ''), c.name) as category_name,
               b.name as brand_name,
               i.stock_qty, i.reserved_qty, i.low_stock_threshold, i.warehouse_location, i.updated_at
@@ -972,8 +1008,111 @@ adminRouter.get('/inventory', requirePermission('inventory.manage'), (_req, res)
   res.json({ stockList, logs });
 });
 
+function resolveOrHydrateProductForInventory(
+  rawProductId: unknown,
+  rawSku: unknown,
+  fallbackProduct: Record<string, unknown> | undefined
+): { id: number; name: string; status: string; sku: string; stock_qty: number; low_stock_threshold: number } | undefined {
+  const numericId = Number(rawProductId);
+  const skuUpper = sanitizeText(rawSku || fallbackProduct?.sku, 64).toUpperCase();
+
+  let prod = (
+    Number.isInteger(numericId) && numericId > 0
+      ? db.prepare('SELECT id, name, status, sku FROM products WHERE id = ?').get(numericId)
+      : undefined
+  ) as { id: number; name: string; status: string; sku: string } | undefined;
+
+  if (!prod && skuUpper) {
+    prod = db
+      .prepare('SELECT id, name, status, sku FROM products WHERE UPPER(sku) = UPPER(?) LIMIT 1')
+      .get(skuUpper) as typeof prod;
+  }
+
+  if (!prod && fallbackProduct && skuUpper) {
+    const fbName = sanitizeText(fallbackProduct.name, 160);
+    const fbPrice = Math.max(100, Math.round(Number(fallbackProduct.price_centavos ?? fallbackProduct.priceCentavos ?? 0)));
+    if (fbName && fbPrice > 0) {
+      const defaultBrand = (db.prepare('SELECT id FROM brands ORDER BY id ASC LIMIT 1').get() as { id: number } | undefined)?.id || 1;
+      const defaultCat = (db.prepare('SELECT id FROM categories ORDER BY id ASC LIMIT 1').get() as { id: number } | undefined)?.id || 1;
+      const reqBrand = Number(fallbackProduct.brand_id ?? fallbackProduct.brandId ?? defaultBrand);
+      const reqCat = Number(fallbackProduct.category_id ?? fallbackProduct.categoryId ?? defaultCat);
+      const brandExists = db.prepare('SELECT id FROM brands WHERE id = ?').get(reqBrand) as { id: number } | undefined;
+      const catExists = db.prepare('SELECT id FROM categories WHERE id = ?').get(reqCat) as { id: number } | undefined;
+      const brandId = brandExists?.id || defaultBrand;
+      const categoryId = catExists?.id || defaultCat;
+      const slugBase = sanitizeText(fallbackProduct.slug, 140) || fbName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'product';
+      const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
+      const rawStatus = String(fallbackProduct.status || 'Active');
+      const fbStatus = ['Active', 'Inactive', 'Out of Stock'].includes(rawStatus) ? rawStatus : 'Active';
+      const fbSale = fallbackProduct.sale_price_centavos ?? fallbackProduct.salePriceCentavos;
+      const saleCentavos = fbSale && Number(fbSale) > 0 ? Math.round(Number(fbSale)) : null;
+      const fbStock = Math.max(0, Math.floor(Number(fallbackProduct.stock_qty ?? fallbackProduct.stockQty ?? 0)));
+      const fbImg = resolveSafeImageUrl(fallbackProduct.primary_image ?? fallbackProduct.primaryImageUrl, '');
+
+      const info = db
+        .prepare(
+          `INSERT INTO products (sku, name, slug, brand_id, category_id, model, description, price_centavos, sale_price_centavos, warranty_info, status, is_featured)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          skuUpper,
+          fbName,
+          slug,
+          brandId,
+          categoryId,
+          sanitizeText(fallbackProduct.model, 100),
+          sanitizeText(fallbackProduct.description, 2000),
+          fbPrice,
+          saleCentavos,
+          sanitizeText(fallbackProduct.warranty_info ?? fallbackProduct.warrantyInfo, 160),
+          fbStatus,
+          fallbackProduct.is_featured || fallbackProduct.isFeatured ? 1 : 0
+        );
+      const newPid = Number(info.lastInsertRowid);
+      db.prepare('INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)').run(newPid, categoryId);
+      db.prepare('INSERT OR IGNORE INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)').run(newPid, fbStock);
+      if (fbImg) {
+        db.prepare('INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)').run(
+          newPid,
+          fbImg,
+          fbName
+        );
+      }
+      prod = { id: newPid, name: fbName, status: fbStatus, sku: skuUpper };
+    }
+  }
+
+  if (!prod) return undefined;
+
+  let inv = db
+    .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
+    .get(prod.id) as { stock_qty: number; low_stock_threshold: number } | undefined;
+  if (!inv) {
+    const initialStock = Math.max(0, Math.floor(Number(fallbackProduct?.stock_qty ?? fallbackProduct?.stockQty ?? 0)));
+    db.prepare('INSERT OR IGNORE INTO inventory (product_id, stock_qty, low_stock_threshold) VALUES (?, ?, 5)').run(
+      prod.id,
+      initialStock
+    );
+    inv = { stock_qty: initialStock, low_stock_threshold: 5 };
+  }
+
+  return {
+    id: prod.id,
+    name: prod.name,
+    status: prod.status,
+    sku: prod.sku,
+    stock_qty: inv.stock_qty,
+    low_stock_threshold: inv.low_stock_threshold,
+  };
+}
+
 adminRouter.post('/inventory/adjust', requirePermission('inventory.manage'), (req: AuthedRequest, res) => {
-  const productId = Number(req.body?.productId);
+  const rawProductId = req.body?.productId;
+  const rawSku = req.body?.sku;
+  const fallbackProduct =
+    req.body?.fallbackProduct && typeof req.body.fallbackProduct === 'object'
+      ? (req.body.fallbackProduct as Record<string, unknown>)
+      : undefined;
   const actionType = req.body?.actionType as 'in' | 'out' | 'set';
   const rawQty = Number(req.body?.quantity);
   const qty = Number.isFinite(rawQty) ? Math.floor(rawQty) : NaN;
@@ -981,8 +1120,9 @@ adminRouter.post('/inventory/adjust', requirePermission('inventory.manage'), (re
     sanitizeText(req.body?.reason, 200) ||
     (actionType === 'in' ? 'Stock In' : actionType === 'out' ? 'Stock Out' : 'Direct Stock Update');
 
+  const hasIdOrSku = (Number(rawProductId) > 0) || Boolean(sanitizeText(rawSku || fallbackProduct?.sku, 64));
   if (
-    !productId ||
+    !hasIdOrSku ||
     !['in', 'out', 'set'].includes(actionType) ||
     !Number.isFinite(qty) ||
     qty < 0 ||
@@ -993,56 +1133,52 @@ adminRouter.post('/inventory/adjust', requirePermission('inventory.manage'), (re
 
   try {
     const result = db.transaction(() => {
-      const inv = db
-        .prepare('SELECT stock_qty, low_stock_threshold FROM inventory WHERE product_id = ?')
-        .get(productId) as { stock_qty: number; low_stock_threshold: number } | undefined;
-      const prod = db.prepare('SELECT name, status FROM products WHERE id = ?').get(productId) as
-        | { name: string; status: string }
-        | undefined;
-      if (!inv || !prod) throw new Error('Product inventory record not found.');
+      const target = resolveOrHydrateProductForInventory(rawProductId, rawSku, fallbackProduct);
+      if (!target) throw new Error('Product inventory record not found.');
 
-      let nextStock = inv.stock_qty;
-      if (actionType === 'in') nextStock = inv.stock_qty + qty;
-      else if (actionType === 'out') nextStock = inv.stock_qty - qty;
+      let nextStock = target.stock_qty;
+      if (actionType === 'in') nextStock = target.stock_qty + qty;
+      else if (actionType === 'out') nextStock = target.stock_qty - qty;
       else nextStock = qty;
 
       if (nextStock < 0) {
-        throw new Error(`Cannot reduce stock below 0 (current stock: ${inv.stock_qty}).`);
+        throw new Error(`Cannot reduce stock below 0 (current stock: ${target.stock_qty}).`);
       }
 
       db.prepare("UPDATE inventory SET stock_qty = ?, updated_at = datetime('now') WHERE product_id = ?").run(
         nextStock,
-        productId
+        target.id
       );
 
-      if (nextStock === 0 && prod.status === 'Active') {
+      if (nextStock === 0 && target.status === 'Active') {
         db.prepare("UPDATE products SET status = 'Out of Stock', updated_at = datetime('now') WHERE id = ?").run(
-          productId
+          target.id
         );
-      } else if (nextStock > 0 && prod.status === 'Out of Stock') {
-        db.prepare("UPDATE products SET status = 'Active', updated_at = datetime('now') WHERE id = ?").run(productId);
+      } else if (nextStock > 0 && target.status === 'Out of Stock') {
+        db.prepare("UPDATE products SET status = 'Active', updated_at = datetime('now') WHERE id = ?").run(target.id);
       }
 
       db.prepare(
         `INSERT INTO inventory_logs (product_id, previous_stock, new_stock, quantity_changed, reason, staff_user_id)
          VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(productId, inv.stock_qty, nextStock, nextStock - inv.stock_qty, reason, req.authUser!.id);
+      ).run(target.id, target.stock_qty, nextStock, nextStock - target.stock_qty, reason, req.authUser!.id);
 
-      if (nextStock <= inv.low_stock_threshold) {
+      if (nextStock <= target.low_stock_threshold) {
         db.prepare(
           `INSERT INTO notifications (target_audience, title, message, type, link_url)
            VALUES ('admin', ?, ?, 'warning', '/admin?tab=inventory')`
         ).run(
           nextStock === 0 ? 'Out of Stock Alert' : 'Low Stock Alert',
-          `${prod.name} stock adjusted to ${nextStock} units.`
+          `${target.name} stock adjusted to ${nextStock} units.`
         );
       }
 
-      return { previousStock: inv.stock_qty, newStock: nextStock };
+      return { productId: target.id, sku: target.sku, previousStock: target.stock_qty, newStock: nextStock };
     })();
 
-    logAudit(req, 'ADJUST_INVENTORY', 'inventory', String(productId), { actionType, qty, ...result });
-    emitLiveSync(['inventory', 'products'], { source: 'admin', productId });
+    checkpointDatabase();
+    logAudit(req, 'ADJUST_INVENTORY', 'inventory', String(result.productId), { actionType, qty, ...result });
+    emitLiveSync(['inventory', 'products'], { source: 'admin', productId: result.productId });
     res.json(result);
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Inventory adjustment failed.' });
@@ -1090,8 +1226,96 @@ adminRouter.get('/orders', requirePermission('orders.manage'), (_req, res) => {
   res.json(enriched);
 });
 
+function resolveOrHydrateOrderRecord(
+  rawId: unknown,
+  rawOrderNumber: unknown,
+  fallbackOrder?: Record<string, unknown>
+): { id: number; order_number: string; user_id: number | null; order_status: string; payment_status: string } | undefined {
+  const oid = Number(rawId);
+  const orderNum = sanitizeText(rawOrderNumber || fallbackOrder?.order_number || fallbackOrder?.orderNumber, 64).toUpperCase();
+
+  let order = (
+    Number.isInteger(oid) && oid > 0
+      ? db.prepare('SELECT id, order_number, user_id, order_status, payment_status FROM orders WHERE id = ?').get(oid)
+      : undefined
+  ) as { id: number; order_number: string; user_id: number | null; order_status: string; payment_status: string } | undefined;
+
+  if (!order && orderNum) {
+    order = db
+      .prepare('SELECT id, order_number, user_id, order_status, payment_status FROM orders WHERE UPPER(order_number) = UPPER(?) LIMIT 1')
+      .get(orderNum) as typeof order;
+  }
+
+  if (!order && orderNum && /^[A-Z0-9_-]{4,64}$/.test(orderNum)) {
+    const fb = fallbackOrder || {};
+    const custName = sanitizeText(fb.customer_name || fb.customerName, 120) || 'Customer';
+    const custEmail = sanitizeText(fb.customer_email || fb.customerEmail, 160) || 'customer@davaotechbargain.local';
+    const custPhone = sanitizeText(fb.customer_phone || fb.customerPhone, 40);
+    const shipAddr = sanitizeText(fb.shipping_address || fb.shippingAddress, 300) || 'Davao City';
+    const city = sanitizeText(fb.city, 80) || 'Davao City';
+    const province = sanitizeText(fb.province, 80) || 'Davao del Sur';
+    const postal = sanitizeText(fb.postal_code || fb.postalCode, 20) || '8000';
+    const notes = sanitizeText(fb.order_notes || fb.orderNotes, 600);
+    const subtotal = Math.max(0, Math.round(Number(fb.subtotal_centavos ?? fb.subtotalCentavos ?? 0)));
+    const discount = Math.max(0, Math.round(Number(fb.discount_centavos ?? fb.discountCentavos ?? 0)));
+    const shippingFee = Math.max(0, Math.round(Number(fb.shipping_fee_centavos ?? fb.shippingFeeCentavos ?? 0)));
+    const total = Math.max(0, Math.round(Number(fb.total_centavos ?? fb.totalCentavos ?? subtotal - discount + shippingFee)));
+    const payStatusRaw = sanitizeText(fb.payment_status || fb.paymentStatus, 40);
+    const payStatus = ['Pending', 'Paid', 'Failed', 'Cancelled', 'Refunded', 'Partially Refunded'].includes(payStatusRaw)
+      ? payStatusRaw
+      : 'Pending';
+    const ordStatusRaw = sanitizeText(fb.order_status || fb.orderStatus, 40);
+    const ordStatus = [
+      'Pending Payment',
+      'Paid',
+      'Processing',
+      'Preparing Order',
+      'Ready for Pickup',
+      'Shipped',
+      'Out for Delivery',
+      'Delivered',
+      'Cancelled',
+      'Refunded',
+    ].includes(ordStatusRaw)
+      ? ordStatusRaw
+      : 'Processing';
+
+    const info = db
+      .prepare(
+        `INSERT INTO orders (
+           order_number, user_id, customer_name, customer_email, customer_phone,
+           shipping_address, city, province, postal_code, order_notes,
+           subtotal_centavos, discount_centavos, shipping_fee_centavos, tax_centavos, total_centavos,
+           payment_status, order_status
+         ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+      .run(orderNum, custName, custEmail, custPhone, shipAddr, city, province, postal, notes, subtotal, discount, shippingFee, total, payStatus, ordStatus);
+    const newOid = Number(info.lastInsertRowid);
+
+    db.prepare(
+      `INSERT OR IGNORE INTO shipping (order_id, carrier, tracking_number, shipping_method, estimated_delivery)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(
+      newOid,
+      sanitizeText(fb.carrier, 80) || 'DTB Express Dispatch',
+      sanitizeText(fb.tracking_number || fb.trackingNumber, 120),
+      sanitizeText(fb.shipping_method || fb.shippingMethod, 80) || 'Door-to-Door Delivery',
+      sanitizeText(fb.estimated_delivery || fb.estimatedDelivery, 80)
+    );
+
+    order = {
+      id: newOid,
+      order_number: orderNum,
+      user_id: null,
+      order_status: ordStatus,
+      payment_status: payStatus,
+    };
+  }
+
+  return order;
+}
+
 adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: AuthedRequest, res) => {
-  const oid = Number(req.params.id);
   const nextStatus = req.body?.orderStatus as OrderStatus;
   const allowed: OrderStatus[] = [
     'Pending Payment',
@@ -1109,10 +1333,13 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
     return res.status(400).json({ error: 'Invalid order status.' });
   }
 
-  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(oid) as
-    | { id: number; order_number: string; user_id: number | null; order_status: string; payment_status: string }
-    | undefined;
+  const order = resolveOrHydrateOrderRecord(
+    req.params.id,
+    req.body?.orderNumber,
+    req.body?.fallbackOrder && typeof req.body.fallbackOrder === 'object' ? req.body.fallbackOrder : undefined
+  );
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const oid = order.id;
 
   const now = new Date().toISOString();
 
@@ -1135,7 +1362,8 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
       for (const item of items) {
         const inv = db.prepare('SELECT stock_qty FROM inventory WHERE product_id = ?').get(item.product_id) as {
           stock_qty: number;
-        };
+        } | undefined;
+        if (!inv) continue;
         const restored = inv.stock_qty + item.quantity;
         db.prepare('UPDATE inventory SET stock_qty = ?, updated_at = ? WHERE product_id = ?').run(
           restored,
@@ -1189,6 +1417,7 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
     }
   })();
 
+  checkpointDatabase();
   void sendPushNotification({
     audience: 'customer',
     userId: order.user_id,
@@ -1208,18 +1437,21 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
     nextStatus === 'Cancelled' ? ['orders', 'inventory', 'products'] : ['orders'],
     { source: 'admin', orderId: oid }
   );
-  res.json({ message: `Order updated to ${nextStatus}.` });
+  res.json({ message: `Order updated to ${nextStatus}.`, orderId: oid });
 });
 
 adminRouter.put('/orders/:id/shipping', requirePermission('orders.manage'), (req: AuthedRequest, res) => {
-  const oid = Number(req.params.id);
   const carrier = sanitizeText(req.body?.carrier, 80);
   const trackingNumber = sanitizeText(req.body?.trackingNumber, 120);
   const estimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 80);
 
-  const order = db.prepare('SELECT id, order_number, user_id FROM orders WHERE id = ?').get(oid) as
-    | { id: number; order_number: string; user_id: number | null }
-    | undefined;
+  const order = resolveOrHydrateOrderRecord(
+    req.params.id,
+    req.body?.orderNumber,
+    req.body?.fallbackOrder && typeof req.body.fallbackOrder === 'object' ? req.body.fallbackOrder : undefined
+  );
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const oid = order.id;
 
   db.prepare(
     `INSERT INTO shipping (order_id, carrier, tracking_number, estimated_delivery, updated_at)
@@ -1231,23 +1463,22 @@ adminRouter.put('/orders/:id/shipping', requirePermission('orders.manage'), (req
        updated_at = datetime('now')`
   ).run(oid, carrier, trackingNumber, estimatedDelivery);
 
-  if (order) {
-    void sendPushNotification({
-      audience: 'customer',
-      userId: order.user_id,
-      orderNumber: order.order_number,
-      title: `Shipping Update (${order.order_number})`,
-      body: trackingNumber
-        ? `Courier: ${carrier || 'Assigned'} · Tracking #${trackingNumber}`
-        : `Delivery details updated for order ${order.order_number}.`,
-      url: `/track/${order.order_number}`,
-      tag: `dtb-ship-${order.order_number}`,
-    });
-  }
+  checkpointDatabase();
+  void sendPushNotification({
+    audience: 'customer',
+    userId: order.user_id,
+    orderNumber: order.order_number,
+    title: `Shipping Update (${order.order_number})`,
+    body: trackingNumber
+      ? `Courier: ${carrier || 'Assigned'} · Tracking #${trackingNumber}`
+      : `Delivery details updated for order ${order.order_number}.`,
+    url: `/track/${order.order_number}`,
+    tag: `dtb-ship-${order.order_number}`,
+  });
 
   logAudit(req, 'UPDATE_SHIPPING', 'shipping', String(oid), { carrier, trackingNumber });
   emitLiveSync(['orders'], { source: 'admin', orderId: oid });
-  res.json({ message: 'Shipping tracking details updated.' });
+  res.json({ message: 'Shipping tracking details updated.', orderId: oid });
 });
 
 function parseValidAdminCoord(latRaw: unknown, lngRaw: unknown): { lat: number; lng: number } | null {
@@ -1262,11 +1493,13 @@ function parseValidAdminCoord(latRaw: unknown, lngRaw: unknown): { lat: number; 
 }
 
 adminRouter.put('/orders/:id/location', requirePermission('orders.manage'), (req: AuthedRequest, res) => {
-  const oid = Number(req.params.id);
-  const order = db.prepare('SELECT id, order_number, user_id, order_status FROM orders WHERE id = ?').get(oid) as
-    | { id: number; order_number: string; user_id: number | null; order_status: string }
-    | undefined;
+  const order = resolveOrHydrateOrderRecord(
+    req.params.id,
+    req.body?.orderNumber,
+    req.body?.fallbackOrder && typeof req.body.fallbackOrder === 'object' ? req.body.fallbackOrder : undefined
+  );
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const oid = order.id;
 
   const riderCoords = parseValidAdminCoord(req.body?.riderLat, req.body?.riderLng);
   const customerCoords = parseValidAdminCoord(req.body?.customerLat, req.body?.customerLng);

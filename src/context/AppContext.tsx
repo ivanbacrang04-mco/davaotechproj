@@ -4,6 +4,7 @@ import {
   deriveProductDocId,
   getAdminCatalogVault,
   getAdminSettingsVault,
+  getAdminStockOverrides,
   getCatalogDeletedMap,
   getLocalStockOverrides,
 } from '../lib/storeVault.ts';
@@ -808,6 +809,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const fallbackCatalogProducts = useMemo<Product[]>(() => {
     const deletedMap = getCatalogDeletedMap();
     const localVault = getAdminCatalogVault();
+    const adminStockMap = getAdminStockOverrides();
     const catById = new Map(mergedCategories.map((c) => [c.id, c]));
     const brandById = new Map(mergedBrands.map((b) => [b.id, b]));
 
@@ -861,6 +863,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const brandMeta = brandById.get(src.brandId);
       const saleCentavos = src.salePriceCentavos && src.salePriceCentavos > 0 ? src.salePriceCentavos : null;
       const imgUrl = String(src.primaryImageUrl || '/src/assets/images/pc_chassis_airflow_1796350821547.jpg').trim();
+      const adminOverride = adminStockMap[sku];
+      const resolvedStockQty = adminOverride ? adminOverride.stockQty : src.stockQty;
+      const resolvedStatus: Product['status'] = adminOverride
+        ? src.status === 'Inactive'
+          ? 'Inactive'
+          : resolvedStockQty <= 0
+          ? 'Out of Stock'
+          : 'Active'
+        : src.status;
 
       return {
         id: numericId,
@@ -881,13 +892,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         price_centavos: src.priceCentavos,
         sale_price_centavos: saleCentavos,
         warranty_info: src.warrantyInfo || '1 Year Local Warranty',
-        status: src.status,
+        status: resolvedStatus,
         is_featured: src.isFeatured ? 1 : 0,
         is_bestseller: 0,
         is_new_arrival: 1,
         rating_avg: 5,
         review_count: 0,
-        stock_qty: src.stockQty,
+        stock_qty: resolvedStockQty,
         reserved_qty: 0,
         low_stock_threshold: 5,
         warehouse_location: 'Main Hub',
@@ -930,6 +941,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     ): Product[] => {
       const deletedMap = getCatalogDeletedMap();
+      const adminStockMap = getAdminStockOverrides();
       const localStockMap = getLocalStockOverrides();
       const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
       const cloudById = new Map(cloudCatalog.map((c) => [deriveProductDocId(c.productId), c]));
@@ -938,18 +950,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const applyLocalStockOverlay = (product: Product): Product => {
         const skuUpper = product.sku.toUpperCase();
+        const adminOverride = adminStockMap[skuUpper];
+        let baseProduct = product;
+        if (adminOverride) {
+          const adminNextStatus: Product['status'] =
+            baseProduct.status === 'Inactive'
+              ? 'Inactive'
+              : adminOverride.stockQty <= 0
+              ? 'Out of Stock'
+              : 'Active';
+          baseProduct = {
+            ...baseProduct,
+            stock_qty: adminOverride.stockQty,
+            status: adminNextStatus,
+          };
+        }
+
         const override = localStockMap[skuUpper];
-        if (!override) return product;
-        if (override.baselineStock !== product.stock_qty) return product;
-        const nextStock = Math.max(0, product.stock_qty - override.deductedQty);
+        if (!override) return baseProduct;
+        if (adminOverride && adminOverride.updatedAt > override.updatedAt) {
+          return baseProduct;
+        }
+        if (override.baselineStock !== baseProduct.stock_qty) return baseProduct;
+        const nextStock = Math.max(0, baseProduct.stock_qty - override.deductedQty);
         const nextStatus: Product['status'] =
-          product.status === 'Inactive'
+          baseProduct.status === 'Inactive'
             ? 'Inactive'
             : nextStock <= 0
             ? 'Out of Stock'
             : 'Active';
         return {
-          ...product,
+          ...baseProduct,
           stock_qty: nextStock,
           status: nextStatus,
         };

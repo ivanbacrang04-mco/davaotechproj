@@ -605,9 +605,11 @@ service cloud.firestore {
             isVerifiedUser() &&
             emailKey == staffDirectoryIdForCaller() &&
             incoming().email == request.auth.token.email.lower() &&
-            incoming().role == 'Staff' &&
             incoming().status == 'active' &&
-            exists(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey))
+            exists(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey)) &&
+            get(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey)).data.email.lower() == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey)).data.status == 'active' &&
+            incoming().role == get(/databases/$(database)/documents/staffAccounts/$(incoming().staffKey)).data.role
           )
         );
       allow delete: if isValidId(emailKey) && isAdmin();

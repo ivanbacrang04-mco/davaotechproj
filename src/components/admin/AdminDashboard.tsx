@@ -74,10 +74,12 @@ import {
   deriveProductDocId,
   getAdminCatalogVault,
   getAdminSettingsVault,
+  getAdminStockOverrides,
   getCatalogDeletedMap,
   getPendingCatalogCloudDeletes,
   markCatalogDeletedInVault,
   saveAdminSettingsVault,
+  setAdminStockOverride,
   upsertAdminCatalogVault,
 } from '../../lib/storeVault.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
@@ -1413,8 +1415,8 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
               </button>
             </div>
           </div>
-          {overview.recentOrders.map((o) => (
-            <div key={String(o.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+          {overview.recentOrders.map((o, idx) => (
+            <div key={String(o.order_number || o.id || idx)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
               <div>
                 <p className="font-mono text-white">
                   {String(o.order_number)}
@@ -1434,8 +1436,8 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
               View Ledger
             </button>
           </div>
-          {overview.recentPayments.map((p) => (
-            <div key={String(p.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+          {overview.recentPayments.map((p, idx) => (
+            <div key={String(p.transaction_ref || p.order_number || p.id || idx)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
               <div>
                 <p className="font-mono text-white">{String(p.transaction_ref)}</p>
                 <p className="text-slate-400">
@@ -1449,8 +1451,8 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
 
         <div className="bg-[#0F131C] border border-white/10 rounded-xl p-5 space-y-3">
           <h3 className="text-sm font-semibold text-white">Top-Selling Products</h3>
-          {overview.topProducts.map((tp) => (
-            <div key={String(tp.sku)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+          {overview.topProducts.map((tp, idx) => (
+            <div key={String(tp.sku || tp.product_name || idx)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
               <div>
                 <p className="text-white font-medium">{String(tp.product_name)}</p>
                 <p className="font-mono text-slate-400">{String(tp.sku)} · {String(tp.units_sold)} sold</p>
@@ -1472,8 +1474,8 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
           {overview.inventoryAlerts.length === 0 ? (
             <p className="text-xs text-slate-400">All SKUs are above low-stock thresholds.</p>
           ) : (
-            overview.inventoryAlerts.map((al) => (
-              <div key={String(al.id)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
+            overview.inventoryAlerts.map((al, idx) => (
+              <div key={String(al.sku || al.id || al.name || idx)} className="flex justify-between text-xs border-t border-white/8 pt-2.5">
                 <span className="text-slate-200">{String(al.name)}</span>
                 <span className="font-mono text-amber-400 tabular-nums">
                   {String(al.stock_qty)} left
@@ -1495,16 +1497,39 @@ const OFFICIAL_CATEGORY_GROUPS = [
 ] as const;
 
 function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
-  const { categories, refreshCategories, brands, notify } = useApp();
+  const { categories, refreshCategories, brands, notify, settings, refreshSettings } = useApp();
   const {
     isBootstrapAdmin,
     cloudCatalog,
+    loginWithGoogle,
     syncSingleProductToCloudCatalog,
     deleteProductsFromCloudCatalog,
     syncCategoriesToCloud,
     deleteCategoryFromCloud,
+    syncStoreContactToCloud,
   } = useFirebase();
   const [sqlProducts, setSqlProducts] = useState<Record<string, unknown>[]>([]);
+  const [stockRevision, setStockRevision] = useState(0);
+  const [connectingCloud, setConnectingCloud] = useState(false);
+
+  const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
+    settings.shipping_mode === 'flat'
+      ? 'flat'
+      : settings.shipping_mode === 'distance'
+      ? 'distance'
+      : 'free'
+  );
+  const [baseShippingFeePeso, setBaseShippingFeePeso] = useState(() =>
+    String(Number(settings.shipping_base_fee_centavos ?? '0') / 100)
+  );
+  const [shippingFeePeso, setShippingFeePeso] = useState(() =>
+    String(Number(settings.shipping_flat_fee_centavos ?? '0') / 100)
+  );
+  const [freeThresholdPeso, setFreeThresholdPeso] = useState(() =>
+    String(Number(settings.free_shipping_threshold_centavos ?? '0') / 100)
+  );
+  const [savingShippingFee, setSavingShippingFee] = useState(false);
+
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingCloudId, setEditingCloudId] = useState<string | null>(null);
@@ -1573,6 +1598,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   const products = useMemo(() => {
     const deletedMap = getCatalogDeletedMap();
+    const adminStockMap = getAdminStockOverrides();
     const bySku = new Map<string, Record<string, unknown>>();
     for (const p of sqlProducts) {
       const skuUpper = String(p.sku || '').trim().toUpperCase();
@@ -1628,17 +1654,115 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         primary_image: c.primaryImageUrl,
       });
     }
+
+    for (const [skuKey, entry] of bySku.entries()) {
+      const ovr = adminStockMap[skuKey];
+      if (!ovr) continue;
+      const curStatus = String(entry.status || 'Active');
+      const nextStatus =
+        curStatus === 'Inactive'
+          ? 'Inactive'
+          : ovr.stockQty <= 0
+          ? 'Out of Stock'
+          : 'Active';
+      bySku.set(skuKey, {
+        ...entry,
+        stock_qty: ovr.stockQty,
+        status: nextStatus,
+      });
+    }
     return Array.from(bySku.values());
-  }, [sqlProducts, cloudCatalog]);
+  }, [sqlProducts, cloudCatalog, stockRevision]);
 
   useEffect(() => {
     load();
+    apiFetch<{ settings: Record<string, string> }>('/api/admin/settings')
+      .then((res) => {
+        if (!res?.settings) return;
+        setShippingMode(
+          res.settings.shipping_mode === 'flat'
+            ? 'flat'
+            : res.settings.shipping_mode === 'distance'
+            ? 'distance'
+            : 'free'
+        );
+        setBaseShippingFeePeso(
+          String(Number(res.settings.shipping_base_fee_centavos ?? '0') / 100)
+        );
+        setShippingFeePeso(
+          String(Number(res.settings.shipping_flat_fee_centavos ?? '0') / 100)
+        );
+        setFreeThresholdPeso(
+          String(Number(res.settings.free_shipping_threshold_centavos ?? '0') / 100)
+        );
+      })
+      .catch(() => {});
+
     const onSynced = () => load();
+    const onStockUpdated = () => setStockRevision((r) => r + 1);
     window.addEventListener('dtb:catalog-synced', onSynced);
-    return () => window.removeEventListener('dtb:catalog-synced', onSynced);
+    window.addEventListener('dtb:stock-updated', onStockUpdated);
+    return () => {
+      window.removeEventListener('dtb:catalog-synced', onSynced);
+      window.removeEventListener('dtb:stock-updated', onStockUpdated);
+    };
   }, []);
 
   useLiveSync(['products', 'inventory'], load);
+
+  const handleSaveShippingRates = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingShippingFee(true);
+    try {
+      const shippingPayload = {
+        shipping_mode: shippingMode,
+        shipping_base_fee_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
+        ),
+        shipping_flat_fee_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(shippingFeePeso) || 0) * 100)
+        ),
+        free_shipping_threshold_centavos: String(
+          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
+        ),
+      };
+      const res = await apiFetch<{ settings?: Record<string, string> }>('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify(shippingPayload),
+      });
+      const mergedSnapshot: Record<string, string> = {
+        ...(getAdminSettingsVault()?.settings || {}),
+        ...(Object.fromEntries(
+          Object.entries(settings).map(([k, v]) => [k, String(v ?? '')])
+        ) as Record<string, string>),
+        ...(res.settings || {}),
+        ...shippingPayload,
+      };
+      saveAdminSettingsVault(mergedSnapshot);
+      if (isBootstrapAdmin) {
+        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
+      }
+      await refreshSettings();
+      notify('Shipping fee settings saved.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to save shipping settings.', 'error');
+    } finally {
+      setSavingShippingFee(false);
+    }
+  };
+
+  const handleConnectGoogleSync = async () => {
+    if (connectingCloud) return;
+    setConnectingCloud(true);
+    try {
+      await loginWithGoogle();
+      notify('Google Cloud Sync connected.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Google Cloud Sync cancelled.', 'error');
+    } finally {
+      setConnectingCloud(false);
+    }
+  };
 
   const toggleCategoryId = (cid: number) => {
     setCategoryIds((prev) =>
@@ -1745,6 +1869,13 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setSavingProduct(true);
     try {
       const cleanSku = sku.trim().toUpperCase();
+      const normalizedStockQty = Math.max(0, Math.round(Number(stockQty) || 0));
+      const effectiveStatus =
+        normalizedStockQty === 0 && status === 'Active'
+          ? 'Out of Stock'
+          : normalizedStockQty > 0 && status === 'Out of Stock'
+          ? 'Active'
+          : status;
       const chosenBrandName = brands.find((b) => b.id === brandId)?.name || 'Davao Tech Bargain';
       const chosenCatNames =
         categories
@@ -1756,6 +1887,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       let savedSlug = '';
       let savedImageUrl = imageUrl.trim();
       let savedInSql = false;
+      let sqlErrorMsg = '';
 
       if (editingId) {
         try {
@@ -1772,9 +1904,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                 model,
                 pricePeso: Number(pricePeso),
                 salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-                stockQty: Number(stockQty),
+                stockQty: normalizedStockQty,
                 warrantyInfo,
-                status,
+                status: effectiveStatus,
                 isFeatured,
                 imageUrl: savedImageUrl,
                 description,
@@ -1783,15 +1915,18 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           );
           savedId = res.id || editingId;
           savedImageUrl = res.imageUrl || savedImageUrl;
-          const existingRow = products.find((p) => Number(p.id) === Number(savedId));
+          const existingRow = products.find(
+            (p) => Number(p.id) === Number(savedId) || String(p.sku || '').toUpperCase() === cleanSku
+          );
           savedSlug = String(existingRow?.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`);
           savedInSql = true;
-        } catch {
+        } catch (err: unknown) {
+          sqlErrorMsg = err instanceof Error ? err.message : '';
           savedInSql = false;
         }
       }
 
-      if (!savedInSql) {
+      if (!savedInSql && (!editingId || !sqlErrorMsg.toLowerCase().includes('required'))) {
         try {
           const res = await apiFetch<{ id: number; sku?: string; slug?: string; imageUrl?: string }>(
             '/api/admin/products',
@@ -1806,9 +1941,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                 model,
                 pricePeso: Number(pricePeso),
                 salePricePeso: salePricePeso ? Number(salePricePeso) : null,
-                stockQty: Number(stockQty),
+                stockQty: normalizedStockQty,
                 warrantyInfo,
-                status,
+                status: effectiveStatus,
                 isFeatured,
                 imageUrl: savedImageUrl,
                 description,
@@ -1819,49 +1954,69 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           savedSlug = res.slug || `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${savedId}`;
           savedImageUrl = res.imageUrl || savedImageUrl;
           savedInSql = true;
-        } catch {
+        } catch (err: unknown) {
+          if (!sqlErrorMsg && err instanceof Error) sqlErrorMsg = err.message;
           savedSlug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`;
           if (!savedId) savedId = cleanSku;
         }
       }
 
       clearCatalogDeletedTombstone(savedId, cleanSku);
-      const vaultEntries = upsertAdminCatalogVault([
-        {
-          id: savedId,
-          sku: cleanSku,
-          name,
-          slug: savedSlug,
-          brand_id: brandId,
-          brand_name: chosenBrandName,
-          category_id: categoryIds[0],
-          category_ids: categoryIds,
-          category_name: chosenCatNames,
-          model,
-          description,
-          warranty_info: warrantyInfo,
-          price_centavos: Math.round(Number(pricePeso) * 100),
-          sale_price_centavos: salePricePeso ? Math.round(Number(salePricePeso) * 100) : null,
-          stock_qty: Number(stockQty),
-          status,
-          is_featured: isFeatured ? 1 : 0,
-          primary_image: savedImageUrl,
-        },
-      ]);
+      setAdminStockOverride(cleanSku, normalizedStockQty, effectiveStatus);
+
+      const vaultRecord = {
+        id: savedId,
+        sku: cleanSku,
+        name,
+        slug: savedSlug,
+        brand_id: brandId,
+        brand_name: chosenBrandName,
+        category_id: categoryIds[0],
+        category_ids: categoryIds,
+        category_name: chosenCatNames,
+        model,
+        description,
+        warranty_info: warrantyInfo,
+        price_centavos: Math.round(Number(pricePeso) * 100),
+        sale_price_centavos: salePricePeso ? Math.round(Number(salePricePeso) * 100) : null,
+        stock_qty: normalizedStockQty,
+        status: effectiveStatus,
+        is_featured: isFeatured ? 1 : 0,
+        primary_image: savedImageUrl,
+      };
+      const vaultEntries = upsertAdminCatalogVault([vaultRecord]);
+
+      setSqlProducts((prev) => {
+        const nextRow = { ...vaultRecord, cloud_id: editingCloudId || undefined };
+        const idx = prev.findIndex(
+          (p) =>
+            (Number(savedId) > 0 && Number(p.id) === Number(savedId)) ||
+            String(p.sku || '').toUpperCase() === cleanSku
+        );
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], ...nextRow };
+          return copy;
+        }
+        return [nextRow, ...prev];
+      });
 
       let syncedToCloud = false;
       if (isBootstrapAdmin && vaultEntries[0]) {
-        syncedToCloud = await syncSingleProductToCloudCatalog(vaultEntries[0]).catch(() => false);
+        const cloudInput = editingCloudId
+          ? { ...vaultEntries[0], productId: editingCloudId }
+          : vaultEntries[0];
+        syncedToCloud = await syncSingleProductToCloudCatalog(cloudInput).catch(() => false);
       }
 
       if (!savedInSql && !syncedToCloud) {
-        throw new Error('Unable to save product to local or cloud database.');
+        throw new Error(sqlErrorMsg || 'Unable to save product to local or cloud database.');
       }
 
       notify(
         editingId || editingCloudId
-          ? 'Product updated permanently.'
-          : 'Product created permanently.',
+          ? 'Product and stock updated.'
+          : 'Product created and saved.',
         'success'
       );
 
@@ -2041,6 +2196,168 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         </div>
       </div>
 
+      {!isBootstrapAdmin && (
+        <div className="bg-[#0F131C] border border-amber-500/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-amber-200">
+            Connect Google Cloud Sync so product & stock edits sync automatically across all devices and Vercel deployments.
+          </span>
+          <button
+            type="button"
+            disabled={connectingCloud}
+            onClick={() => void handleConnectGoogleSync()}
+            className="px-3 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50 shrink-0"
+          >
+            {connectingCloud ? 'Connecting...' : 'Connect Google Cloud Sync'}
+          </button>
+        </div>
+      )}
+
+      {/* Shipping Fee Configuration (Moved from Orders & Settings into Products UI) */}
+      <form
+        onSubmit={handleSaveShippingRates}
+        className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Shipping Fee Settings</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {shippingMode === 'free'
+                ? 'Customer checkout totals equal exact product subtotal directly with ₱0.00 shipping fee.'
+                : shippingMode === 'distance'
+                ? 'Auto-computes courier fee based on buyer distance from Davao City Hub.'
+                : 'Charges a fixed flat shipping fee for all Door-to-Door Delivery orders.'}
+            </p>
+          </div>
+          <button
+            type="submit"
+            disabled={savingShippingFee}
+            className="px-4 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+          >
+            {savingShippingFee ? 'Saving...' : 'Save Shipping Fee'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">Shipping Fee Calculation Mode</label>
+            <select
+              value={shippingMode}
+              onChange={(e) => {
+                const next =
+                  e.target.value === 'flat'
+                    ? 'flat'
+                    : e.target.value === 'distance'
+                    ? 'distance'
+                    : 'free';
+                setShippingMode(next);
+                if (next === 'distance' && Number(baseShippingFeePeso) === 0) {
+                  setBaseShippingFeePeso('300');
+                }
+                if (next === 'flat' && Number(shippingFeePeso) === 0) {
+                  setShippingFeePeso('150');
+                }
+              }}
+              className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white"
+            >
+              <option value="free">No Shipping Fee (Direct Total — ₱0.00)</option>
+              <option value="distance">Automatic Distance-Based (Shopee/TikTok Style from Davao City)</option>
+              <option value="flat">Fixed Flat Rate Nationwide</option>
+            </select>
+          </div>
+
+          {shippingMode === 'free' ? (
+            <div className="md:col-span-2 bg-[#07090E] border border-emerald-500/25 rounded-lg p-3.5 text-xs text-slate-300 flex items-center">
+              <div>
+                <p className="font-semibold text-emerald-400">Direct Total Enabled (₱0.00 Shipping Fee)</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  No shipping fee is added on customer Cart, Checkout, or Orders dashboard.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div>
+                <label className="block text-slate-400 mb-1">
+                  {shippingMode === 'distance' ? 'Local Davao Base Fee (₱ PHP)' : 'Flat Delivery Fee (₱ PHP)'}
+                </label>
+                {shippingMode === 'distance' ? (
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    value={baseShippingFeePeso}
+                    onChange={(e) => setBaseShippingFeePeso(e.target.value)}
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono tabular-nums"
+                  />
+                ) : (
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={shippingFeePeso}
+                    onChange={(e) => setShippingFeePeso(e.target.value)}
+                    className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono tabular-nums"
+                  />
+                )}
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {shippingMode === 'distance'
+                    ? 'Starting local rate in Davao City; scales automatically for Region, Mindanao, Visayas & Luzon.'
+                    : 'Applied to all Door-to-Door Delivery orders (Store Pick Up is always ₱0.00).'}
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">Free Shipping Min. Order (₱ PHP)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={freeThresholdPeso}
+                  onChange={(e) => setFreeThresholdPeso(e.target.value)}
+                  className="w-full bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-sm text-white font-mono tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Orders at or above this amount get free delivery.
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+
+        {shippingMode === 'distance' && (
+          <div className="bg-[#07090E] border border-white/10 rounded-lg p-3 space-y-1.5 text-[11px] text-slate-300">
+            <p className="font-semibold text-white">
+              Auto Distance Tiers Preview (Base ₱{Number(baseShippingFeePeso) || 45})
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1 font-mono text-slate-400">
+              <div className="flex justify-between gap-2">
+                <span>Davao City (~5–25 km):</span>
+                <span className="text-white">₱{(Number(baseShippingFeePeso) || 45) + 5} – ₱{(Number(baseShippingFeePeso) || 45) + 35}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Davao Region (~30–160 km):</span>
+                <span className="text-white">₱{(Number(baseShippingFeePeso) || 45) + 40} – ₱{(Number(baseShippingFeePeso) || 45) + 100}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Mindanao (~170–520 km):</span>
+                <span className="text-white">₱{(Number(baseShippingFeePeso) || 45) + 80} – ₱{(Number(baseShippingFeePeso) || 45) + 140}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Visayas (Air/Sea):</span>
+                <span className="text-white">₱{(Number(baseShippingFeePeso) || 45) + 140} – ₱{(Number(baseShippingFeePeso) || 45) + 155}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span>Metro Manila & Luzon:</span>
+                <span className="text-white">₱{(Number(baseShippingFeePeso) || 45) + 195} – ₱{(Number(baseShippingFeePeso) || 45) + 225}</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </form>
+
       {/* Mobile, Tablet & Compact Laptop Stacked Product Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.length === 0 ? (
@@ -2050,61 +2367,68 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
               : 'No products match your search.'}
           </div>
         ) : (
-          filtered.map((p) => (
-            <div
-              key={String(p.id)}
-              className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between"
-            >
-              <div className="flex items-start gap-3">
-                <div className="w-14 h-11 rounded-md overflow-hidden bg-[#07090E] border border-white/10 shrink-0">
-                  <ProductImage
-                    key={`${String(p.id)}-${String(p.primary_image || '')}`}
-                    src={String(p.primary_image || '')}
-                    alt={String(p.name)}
-                    className="w-full h-full object-cover"
-                  />
+          filtered.map((p, idx) => {
+            const rowKey = String(p.cloud_id || p.sku || p.id || idx);
+            const itemDeleteKey =
+              Number.isFinite(Number(p.id)) && Number(p.id) > 0
+                ? Number(p.id)
+                : String(p.cloud_id || p.id || p.sku || '');
+            return (
+              <div
+                key={rowKey}
+                className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-14 h-11 rounded-md overflow-hidden bg-[#07090E] border border-white/10 shrink-0">
+                    <ProductImage
+                      key={`${rowKey}-${String(p.primary_image || '')}`}
+                      src={String(p.primary_image || '')}
+                      alt={String(p.name)}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-mono text-[11px] text-slate-400">{String(p.sku)}</p>
+                    <p className="font-semibold text-white line-clamp-2 leading-snug">
+                      {String(p.name)}
+                      {Number(p.is_featured) === 1 && (
+                        <span className="ml-1.5 text-[10px] text-[#0088FF]">Featured</span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-slate-400 line-clamp-2">{String(p.category_name)}</p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <p className="font-mono font-bold text-white tabular-nums">
+                      {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
+                    </p>
+                    <p className="text-[11px] text-slate-300 tabular-nums">
+                      Stock: {String(p.stock_qty ?? 0)}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <p className="font-mono text-[11px] text-slate-400">{String(p.sku)}</p>
-                  <p className="font-semibold text-white line-clamp-2 leading-snug">
-                    {String(p.name)}
-                    {Number(p.is_featured) === 1 && (
-                      <span className="ml-1.5 text-[10px] text-[#0088FF]">Featured</span>
-                    )}
-                  </p>
-                  <p className="text-[11px] text-slate-400 line-clamp-2">{String(p.category_name)}</p>
-                </div>
-                <div className="text-right shrink-0">
-                  <p className="font-mono font-bold text-white tabular-nums">
-                    {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
-                  </p>
-                  <p className="text-[11px] text-slate-300 tabular-nums">
-                    Stock: {String(p.stock_qty ?? 0)}
-                  </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+                  <span className="text-[11px] text-slate-300">Status: {String(p.status)}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(p)}
+                      className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingProductId === itemDeleteKey}
+                      onClick={() => void handleDeleteProduct(p)}
+                      className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium disabled:opacity-50"
+                    >
+                      {deletingProductId === itemDeleteKey ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
-                <span className="text-[11px] text-slate-300">Status: {String(p.status)}</span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openEdit(p)}
-                    className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    disabled={deletingProductId === Number(p.id)}
-                    onClick={() => void handleDeleteProduct(p)}
-                    className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium disabled:opacity-50"
-                  >
-                    {deletingProductId === Number(p.id) ? 'Deleting...' : 'Delete'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -2132,48 +2456,55 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                 </td>
               </tr>
             ) : (
-              filtered.map((p) => (
-                <tr key={String(p.id)} className="hover:bg-white/[0.02]">
-                <td className="py-2.5 px-4">
-                  <div className="w-12 h-9 rounded-md overflow-hidden bg-[#07090E] border border-white/10">
-                    <ProductImage
-                      key={`${String(p.id)}-${String(p.primary_image || '')}`}
-                      src={String(p.primary_image || '')}
-                      alt={String(p.name)}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                </td>
-                <td className="py-3 px-4 font-mono text-slate-300">{String(p.sku)}</td>
-                <td className="py-3 px-4 font-medium text-white">
-                  {String(p.name)}
-                  {Number(p.is_featured) === 1 && (
-                    <span className="ml-2 text-[11px] text-[#0088FF]">Featured</span>
-                  )}
-                </td>
-                <td className="py-3 px-4 text-slate-400 max-w-[220px]">{String(p.category_name)}</td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
-                  {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
-                </td>
-                <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
-                  {String(p.stock_qty ?? 0)}
-                </td>
-                <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
-                <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
-                  <button onClick={() => openEdit(p)} className="text-[#0088FF] hover:underline">
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    disabled={deletingProductId === Number(p.id)}
-                    onClick={() => void handleDeleteProduct(p)}
-                    className="text-red-400 hover:underline disabled:opacity-50"
-                  >
-                    {deletingProductId === Number(p.id) ? 'Deleting...' : 'Delete'}
-                  </button>
-                </td>
-              </tr>
-              ))
+              filtered.map((p, idx) => {
+                const rowKey = String(p.cloud_id || p.sku || p.id || idx);
+                const itemDeleteKey =
+                  Number.isFinite(Number(p.id)) && Number(p.id) > 0
+                    ? Number(p.id)
+                    : String(p.cloud_id || p.id || p.sku || '');
+                return (
+                  <tr key={rowKey} className="hover:bg-white/[0.02]">
+                    <td className="py-2.5 px-4">
+                      <div className="w-12 h-9 rounded-md overflow-hidden bg-[#07090E] border border-white/10">
+                        <ProductImage
+                          key={`${rowKey}-${String(p.primary_image || '')}`}
+                          src={String(p.primary_image || '')}
+                          alt={String(p.name)}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-300">{String(p.sku)}</td>
+                    <td className="py-3 px-4 font-medium text-white">
+                      {String(p.name)}
+                      {Number(p.is_featured) === 1 && (
+                        <span className="ml-2 text-[11px] text-[#0088FF]">Featured</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-400 max-w-[220px]">{String(p.category_name)}</td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
+                      {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                      {String(p.stock_qty ?? 0)}
+                    </td>
+                    <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
+                    <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
+                      <button onClick={() => openEdit(p)} className="text-[#0088FF] hover:underline">
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingProductId === itemDeleteKey}
+                        onClick={() => void handleDeleteProduct(p)}
+                        className="text-red-400 hover:underline disabled:opacity-50"
+                      >
+                        {deletingProductId === itemDeleteKey ? 'Deleting...' : 'Delete'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -2187,7 +2518,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display text-base font-bold text-white">
-                {editingId ? 'Edit Product' : 'Add New Product'}
+                {editingId || editingCloudId ? 'Edit Product' : 'Add New Product'}
               </h3>
               <button
                 type="button"
@@ -2794,13 +3125,15 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     isBootstrapAdmin,
     cloudCatalog,
     cloudInventoryLogs,
-    syncSingleProductToCloudCatalog,
+    loginWithGoogle,
     adjustCatalogStockInCloud,
   } = useFirebase();
   const [sqlData, setSqlData] = useState<{
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
   }>({ stockList: [], logs: [] });
+  const [stockRevision, setStockRevision] = useState(0);
+  const [connectingCloud, setConnectingCloud] = useState(false);
   const [adjustTarget, setAdjustTarget] = useState<Record<string, unknown> | null>(null);
   const [actionType, setActionType] = useState<'in' | 'out' | 'set'>('in');
   const [quantity, setQuantity] = useState('5');
@@ -2811,11 +3144,15 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
 
   useEffect(() => {
     load();
+    const onStockUpdated = () => setStockRevision((r) => r + 1);
+    window.addEventListener('dtb:stock-updated', onStockUpdated);
+    return () => window.removeEventListener('dtb:stock-updated', onStockUpdated);
   }, []);
 
   useLiveSync(['inventory', 'products'], load);
 
   const data = useMemo(() => {
+    const adminStockMap = getAdminStockOverrides();
     const stockMap = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
       const key = String(s.sku || s.id || '').trim().toUpperCase();
@@ -2834,15 +3171,38 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         });
         continue;
       }
+      const numericId = Number(c.productId);
       stockMap.set(key, {
-        id: Number(c.productId) || 0,
+        id: Number.isFinite(numericId) && numericId > 0 ? numericId : c.productId,
         cloud_id: c.productId,
         sku: c.sku,
         name: c.name,
+        category_id: c.categoryId || 1,
         category_name: c.categoryName || 'Hardware',
+        brand_id: c.brandId || 1,
+        brand_name: c.brandName || 'Davao Tech Bargain',
+        price_centavos: c.priceCentavos,
+        sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
         stock_qty: c.stockQty,
         low_stock_threshold: 5,
         status: c.status,
+        primary_image: c.primaryImageUrl,
+      });
+    }
+
+    for (const [skuKey, entry] of stockMap.entries()) {
+      const ovr = adminStockMap[skuKey];
+      if (!ovr) continue;
+      const curStatus = String(entry.status || 'Active');
+      stockMap.set(skuKey, {
+        ...entry,
+        stock_qty: ovr.stockQty,
+        status:
+          curStatus === 'Inactive'
+            ? 'Inactive'
+            : ovr.stockQty <= 0
+            ? 'Out of Stock'
+            : 'Active',
       });
     }
 
@@ -2872,12 +3232,13 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         String(b.created_at || '').localeCompare(String(a.created_at || ''))
       ),
     };
-  }, [sqlData, cloudCatalog, cloudInventoryLogs]);
+  }, [sqlData, cloudCatalog, cloudInventoryLogs, stockRevision]);
 
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustTarget) return;
     const adjustedId = Number(adjustTarget.id);
+    const sku = String(adjustTarget.sku || '').trim().toUpperCase();
     const qtyVal = Math.max(0, Math.round(Number(quantity) || 0));
     const prevStock = Number(adjustTarget.stock_qty ?? 0);
     const nextStock =
@@ -2887,18 +3248,26 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         ? Math.max(0, prevStock - qtyVal)
         : qtyVal;
     const delta = nextStock - prevStock;
+    const nextStatus =
+      String(adjustTarget.status || 'Active') === 'Inactive'
+        ? 'Inactive'
+        : nextStock <= 0
+        ? 'Out of Stock'
+        : 'Active';
     const changeType: 'Restock' | 'Sale' | 'Adjustment' =
       actionType === 'in' ? 'Restock' : actionType === 'out' ? 'Sale' : 'Adjustment';
 
     let sqlOk = false;
     try {
-      if (Number.isFinite(adjustedId) && adjustedId > 0) {
+      if ((Number.isFinite(adjustedId) && adjustedId > 0) || sku) {
         await apiFetch('/api/admin/inventory/adjust', {
           method: 'POST',
           body: JSON.stringify({
-            productId: adjustedId,
+            productId: Number.isFinite(adjustedId) && adjustedId > 0 ? adjustedId : 0,
+            sku,
             actionType,
             quantity: qtyVal,
+            fallbackProduct: adjustTarget,
           }),
         });
         sqlOk = true;
@@ -2907,15 +3276,19 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       sqlOk = false;
     }
 
+    if (sku) {
+      setAdminStockOverride(sku, nextStock, nextStock <= 0 ? 'Out of Stock' : 'Active');
+    }
+
     const cloudMatch = cloudCatalog.find(
       (c) =>
-        c.sku.toUpperCase() === String(adjustTarget.sku || '').toUpperCase() ||
+        c.sku.toUpperCase() === sku ||
         c.productId === String(adjustTarget.cloud_id || adjustedId)
     );
     const cloudOk = await adjustCatalogStockInCloud({
-      productId: String(adjustTarget.cloud_id || adjustedId || adjustTarget.sku),
+      productId: String(adjustTarget.cloud_id || adjustedId || sku),
       productName: String(adjustTarget.name || cloudMatch?.name || 'Product'),
-      sku: String(adjustTarget.sku || cloudMatch?.sku || ''),
+      sku: String(sku || cloudMatch?.sku || ''),
       changeType,
       quantityChange: delta,
       previousStock: prevStock,
@@ -2926,21 +3299,16 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       fallbackProduct: cloudMatch ? ({ ...cloudMatch } as Record<string, unknown>) : adjustTarget,
     }).catch(() => false);
 
-    if (sqlOk) {
-      apiFetch<Record<string, unknown>[]>('/api/admin/products')
-        .then((prods) => {
-          const updated = prods.find((p) => Number(p.id) === adjustedId);
-          if (updated) {
-            const entries = upsertAdminCatalogVault([updated]);
-            if (isBootstrapAdmin && entries[0]) {
-              void syncSingleProductToCloudCatalog(entries[0]).catch(() => false);
-            }
-          }
-        })
-        .catch(() => {});
-    }
-
     if (sqlOk || cloudOk) {
+      setSqlData((prev) => ({
+        ...prev,
+        stockList: prev.stockList.map((row) =>
+          String(row.sku || '').toUpperCase() === sku ||
+          (Number(adjustedId) > 0 && Number(row.id) === adjustedId)
+            ? { ...row, stock_qty: nextStock, status: nextStatus }
+            : row
+        ),
+      }));
       notify('Inventory updated and logged.', 'success');
       setAdjustTarget(null);
       load();
@@ -2957,7 +3325,27 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
 
   return (
     <div className="space-y-8">
-      <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
+        {!isBootstrapAdmin && (
+          <button
+            type="button"
+            disabled={connectingCloud}
+            onClick={() => {
+              setConnectingCloud(true);
+              void loginWithGoogle()
+                .then(() => notify('Google Cloud Sync connected.', 'success'))
+                .catch((err: unknown) =>
+                  notify(err instanceof Error ? err.message : 'Google Cloud Sync cancelled.', 'error')
+                )
+                .finally(() => setConnectingCloud(false));
+            }}
+            className="px-3.5 py-2 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/45 text-xs font-semibold text-[#70BEFF] hover:bg-[#0088FF]/25 disabled:opacity-50"
+          >
+            {connectingCloud ? 'Connecting...' : 'Connect Google Cloud Sync'}
+          </button>
+        )}
+      </div>
 
       {/* Mobile, Tablet & Compact Laptop Stacked Inventory Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -2966,11 +3354,11 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
             No inventory records yet.
           </div>
         ) : (
-          filtered.map((item) => {
+          filtered.map((item, idx) => {
             const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
             return (
               <div
-                key={String(item.id)}
+                key={String(item.cloud_id || item.sku || item.id || idx)}
                 className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
               >
                 <div className="flex items-start justify-between gap-2">
@@ -3029,10 +3417,10 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
                 </td>
               </tr>
             ) : (
-              filtered.map((item) => {
+              filtered.map((item, idx) => {
                 const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
                 return (
-                  <tr key={String(item.id)}>
+                  <tr key={String(item.cloud_id || item.sku || item.id || idx)}>
                   <td className="py-3 px-4 font-mono text-slate-300">{String(item.sku)}</td>
                   <td className="py-3 px-4 text-white font-medium">{String(item.name)}</td>
                   <td className="py-3 px-4 text-slate-400">{String(item.category_name)}</td>
@@ -3066,8 +3454,8 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-5 space-y-3">
         <h3 className="text-sm font-semibold text-white">Immutable Inventory Movement Logs</h3>
         <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {data.logs.slice(0, 15).map((l) => (
-            <div key={String(l.id)} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
+          {data.logs.slice(0, 15).map((l, idx) => (
+            <div key={`${String(l.id || l.sku)}-${String(l.created_at || idx)}-${idx}`} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-[11px] text-slate-300 truncate">{String(l.sku)}</span>
                 <span className="font-mono font-semibold text-[#0088FF] shrink-0">
@@ -3095,8 +3483,8 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8">
-              {data.logs.slice(0, 25).map((l) => (
-                <tr key={String(l.id)}>
+              {data.logs.slice(0, 25).map((l, idx) => (
+                <tr key={`${String(l.id || l.sku)}-${String(l.created_at || idx)}-${idx}`}>
                   <td className="py-2 pr-3 font-mono text-slate-400">
                     {new Date(String(l.created_at)).toLocaleString('en-PH')}
                   </td>
@@ -3189,13 +3577,11 @@ function AdminOrdersModule({
   searchFilter: string;
   onOpenTracking: (orderNumber?: string) => void;
 }) {
-  const { notify, settings, refreshSettings } = useApp();
+  const { notify } = useApp();
   const {
-    isBootstrapAdmin,
     cloudOrders,
     reconcileOrdersToCloud,
     updateCloudOrderTracking,
-    syncStoreContactToCloud,
   } = useFirebase();
   const [sqlOrders, setSqlOrders] = useState<Record<string, unknown>[]>([]);
   const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
@@ -3208,24 +3594,6 @@ function AdminOrdersModule({
   const [modalPinMode, setModalPinMode] = useState<'rider' | 'customer'>('rider');
   const [geocodingModalCustomer, setGeocodingModalCustomer] = useState(false);
   const [savingModalTracking, setSavingModalTracking] = useState(false);
-
-  const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
-    settings.shipping_mode === 'flat'
-      ? 'flat'
-      : settings.shipping_mode === 'distance'
-      ? 'distance'
-      : 'free'
-  );
-  const [baseShippingFeePeso, setBaseShippingFeePeso] = useState(() =>
-    String(Number(settings.shipping_base_fee_centavos ?? '0') / 100)
-  );
-  const [shippingFeePeso, setShippingFeePeso] = useState(() =>
-    String(Number(settings.shipping_flat_fee_centavos ?? '0') / 100)
-  );
-  const [freeThresholdPeso, setFreeThresholdPeso] = useState(() =>
-    String(Number(settings.free_shipping_threshold_centavos ?? '0') / 100)
-  );
-  const [savingShippingFee, setSavingShippingFee] = useState(false);
 
   const orders = useMemo(
     () => mergeAdminOrdersWithCloud(sqlOrders, cloudOrders),
@@ -3256,29 +3624,9 @@ function AdminOrdersModule({
         }
       })
       .catch(() => {});
-    apiFetch<{ settings: Record<string, string> }>('/api/admin/settings')
-      .then((res) => {
-        setShippingMode(
-          res.settings.shipping_mode === 'flat'
-            ? 'flat'
-            : res.settings.shipping_mode === 'distance'
-            ? 'distance'
-            : 'free'
-        );
-        setBaseShippingFeePeso(
-          String(Number(res.settings.shipping_base_fee_centavos ?? '0') / 100)
-        );
-        setShippingFeePeso(
-          String(Number(res.settings.shipping_flat_fee_centavos ?? '0') / 100)
-        );
-        setFreeThresholdPeso(
-          String(Number(res.settings.free_shipping_threshold_centavos ?? '0') / 100)
-        );
-      })
-      .catch(() => {});
   }, []);
 
-  useLiveSync(['orders', 'payments', 'settings'], load);
+  useLiveSync(['orders', 'payments'], load);
 
   const openOrderModal = (o: Record<string, unknown>) => {
     setSelectedOrderNumber(String(o.order_number));
@@ -3295,13 +3643,15 @@ function AdminOrdersModule({
     const orderNum = String(order.order_number || '');
     let sqlOk = false;
     try {
-      if (orderId > 0) {
-        await apiFetch(`/api/admin/orders/${orderId}/status`, {
-          method: 'PUT',
-          body: JSON.stringify({ orderStatus: nextStatus }),
-        });
-        sqlOk = true;
-      }
+      await apiFetch(`/api/admin/orders/${orderId > 0 ? orderId : 0}/status`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          orderStatus: nextStatus,
+          orderNumber: orderNum,
+          fallbackOrder: order,
+        }),
+      });
+      sqlOk = true;
     } catch {
       sqlOk = false;
     }
@@ -3310,6 +3660,13 @@ function AdminOrdersModule({
       fallbackOrder: order,
     });
     if (sqlOk || cloudOk) {
+      setSqlOrders((prev) =>
+        prev.map((row) =>
+          String(row.order_number || '').toUpperCase() === orderNum.toUpperCase()
+            ? { ...row, order_status: nextStatus }
+            : row
+        )
+      );
       notify(`Order updated to ${nextStatus}.`, 'success');
       load();
     } else {
@@ -3340,31 +3697,33 @@ function AdminOrdersModule({
     const nowIso = new Date().toISOString();
     let sqlOk = false;
     try {
-      if (orderId > 0) {
-        if (payload.carrier !== undefined || payload.trackingNumber !== undefined) {
-          await apiFetch(`/api/admin/orders/${orderId}/shipping`, {
-            method: 'PUT',
-            body: JSON.stringify({
-              carrier: payload.carrier ?? carrier,
-              trackingNumber: payload.trackingNumber ?? trackingNumber,
-            }),
-          }).catch(() => {});
-        }
-        await apiFetch(`/api/admin/orders/${orderId}/location`, {
+      if (payload.carrier !== undefined || payload.trackingNumber !== undefined) {
+        await apiFetch(`/api/admin/orders/${orderId > 0 ? orderId : 0}/shipping`, {
           method: 'PUT',
           body: JSON.stringify({
-            riderLat: payload.riderLat,
-            riderLng: payload.riderLng,
-            riderName: payload.riderName,
-            riderPhone: payload.riderPhone,
-            riderStatus: payload.riderStatus,
-            customerLat: payload.customerLat,
-            customerLng: payload.customerLng,
-            orderStatus: payload.orderStatus,
+            carrier: payload.carrier ?? carrier,
+            trackingNumber: payload.trackingNumber ?? trackingNumber,
+            orderNumber: orderNum,
+            fallbackOrder: order,
           }),
-        });
-        sqlOk = true;
+        }).catch(() => {});
       }
+      await apiFetch(`/api/admin/orders/${orderId > 0 ? orderId : 0}/location`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          riderLat: payload.riderLat,
+          riderLng: payload.riderLng,
+          riderName: payload.riderName,
+          riderPhone: payload.riderPhone,
+          riderStatus: payload.riderStatus,
+          customerLat: payload.customerLat,
+          customerLng: payload.customerLng,
+          orderStatus: payload.orderStatus,
+          orderNumber: orderNum,
+          fallbackOrder: order,
+        }),
+      });
+      sqlOk = true;
     } catch {
       sqlOk = false;
     }
@@ -3444,47 +3803,6 @@ function AdminOrdersModule({
       notify(err instanceof Error ? err.message : 'Unable to geocode customer address.', 'error');
     } finally {
       setGeocodingModalCustomer(false);
-    }
-  };
-
-  const handleSaveShippingRates = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingShippingFee(true);
-    try {
-      const shippingPayload = {
-        shipping_mode: shippingMode,
-        shipping_base_fee_centavos: String(
-          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(baseShippingFeePeso) || 0) * 100)
-        ),
-        shipping_flat_fee_centavos: String(
-          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(shippingFeePeso) || 0) * 100)
-        ),
-        free_shipping_threshold_centavos: String(
-          shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
-        ),
-      };
-      const res = await apiFetch<{ settings?: Record<string, string> }>('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify(shippingPayload),
-      });
-      const mergedSnapshot: Record<string, string> = {
-        ...(getAdminSettingsVault()?.settings || {}),
-        ...(Object.fromEntries(
-          Object.entries(settings).map(([k, v]) => [k, String(v ?? '')])
-        ) as Record<string, string>),
-        ...(res.settings || {}),
-        ...shippingPayload,
-      };
-      saveAdminSettingsVault(mergedSnapshot);
-      if (isBootstrapAdmin) {
-        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
-      }
-      await refreshSettings();
-      notify('Delivery shipping settings updated.', 'success');
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Unable to update shipping fee.', 'error');
-    } finally {
-      setSavingShippingFee(false);
     }
   };
 
@@ -3588,101 +3906,6 @@ function AdminOrdersModule({
           Open Live Tracking Console →
         </button>
       </div>
-
-      <form
-        onSubmit={handleSaveShippingRates}
-        className="bg-[#0F131C] border border-white/10 rounded-xl p-5 flex flex-col lg:flex-row lg:items-end justify-between gap-4"
-      >
-        <div className="space-y-1">
-          <h3 className="text-sm font-semibold text-white">Delivery Shipping Configuration</h3>
-          <p className="text-xs text-slate-400">
-            {shippingMode === 'free'
-              ? 'No Shipping Fee (₱0.00) — customer checkout total equals the direct product subtotal.'
-              : shippingMode === 'distance'
-              ? 'Automatic distance-based courier fee from Davao City Hub (Shopee/TikTok style). Store Pick Up is always ₱0.00.'
-              : 'Fixed flat rate for Door-to-Door Delivery checkout. Store Pick Up is always ₱0.00.'}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="block text-[11px] text-slate-400 mb-1">Mode</label>
-            <select
-              value={shippingMode}
-              onChange={(e) => {
-                const next =
-                  e.target.value === 'flat'
-                    ? 'flat'
-                    : e.target.value === 'distance'
-                    ? 'distance'
-                    : 'free';
-                setShippingMode(next);
-                if (next === 'distance' && Number(baseShippingFeePeso) === 0) {
-                  setBaseShippingFeePeso('45');
-                }
-                if (next === 'flat' && Number(shippingFeePeso) === 0) {
-                  setShippingFeePeso('150');
-                }
-              }}
-              className="bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white"
-            >
-              <option value="free">No Shipping Fee (Direct Total — ₱0.00)</option>
-              <option value="distance">Auto Distance</option>
-              <option value="flat">Flat Rate</option>
-            </select>
-          </div>
-          {shippingMode !== 'free' && (
-            <>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  {shippingMode === 'distance' ? 'Davao Base Fee (₱)' : 'Flat Shipping Fee (₱)'}
-                </label>
-                {shippingMode === 'distance' ? (
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    value={baseShippingFeePeso}
-                    onChange={(e) => setBaseShippingFeePeso(e.target.value)}
-                    className="w-32 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
-                  />
-                ) : (
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    required
-                    value={shippingFeePeso}
-                    onChange={(e) => setShippingFeePeso(e.target.value)}
-                    className="w-32 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
-                  />
-                )}
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  Free Shipping Min. Order (₱)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={freeThresholdPeso}
-                  onChange={(e) => setFreeThresholdPeso(e.target.value)}
-                  className="w-40 bg-[#07090E] border border-white/15 rounded-lg px-3 py-2 text-xs text-white font-mono tabular-nums"
-                />
-              </div>
-            </>
-          )}
-          <button
-            type="submit"
-            disabled={savingShippingFee}
-            className="px-4 py-2 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
-          >
-            {savingShippingFee ? 'Saving...' : 'Save Shipping Setting'}
-          </button>
-        </div>
-      </form>
 
       {/* Mobile, Tablet & Compact Laptop Stacked Order Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -4379,16 +4602,18 @@ function AdminTrackingModule({
     let sqlOk = false;
 
     try {
-      if (orderId > 0) {
-        try {
-          await apiFetch(`/api/admin/orders/${orderId}/location`, {
-            method: 'PUT',
-            body: JSON.stringify(payload),
-          });
-          sqlOk = true;
-        } catch {
-          sqlOk = false;
-        }
+      try {
+        await apiFetch(`/api/admin/orders/${orderId > 0 ? orderId : 0}/location`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            ...payload,
+            orderNumber,
+            fallbackOrder: targetOrder,
+          }),
+        });
+        sqlOk = true;
+      } catch {
+        sqlOk = false;
       }
 
       const cloudOk = await updateCloudOrderTracking(orderNumber, {

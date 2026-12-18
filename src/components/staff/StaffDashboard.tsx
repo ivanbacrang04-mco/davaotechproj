@@ -35,7 +35,8 @@ import {
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase, type CloudOrderRecord } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
-import { saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
+import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
+import { getAdminStockOverrides, setAdminStockOverride } from '../../lib/storeVault.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -211,25 +212,86 @@ export function StaffDashboard() {
     try {
       const fbUser = await loginWithGoogle();
       if ((fbUser.email || '').trim().toLowerCase() !== user.email.toLowerCase()) {
-        notify(`Signed in as ${fbUser.email}. Use ${user.email} for Staff Cloud DB access.`, 'info');
+        notify(`Please select your Staff Gmail (${user.email}) for Cloud DB Sync.`, 'error');
+        return;
       }
-      await syncOwnStaffAccountToCloud(
+      let snap = findStaffSelfSnapshot(user.email) || findStaffSelfSnapshot(user.username) || '';
+      if (!snap) {
+        try {
+          const meRes = await apiFetch<{ staffSnapshot?: string; user?: UserSession }>('/api/auth/me');
+          if (meRes.staffSnapshot) {
+            snap = meRes.staffSnapshot;
+            saveStaffSelfSnapshot(meRes.user || user, snap);
+          }
+        } catch {
+          // fallback if backend auth lookup unavailable
+        }
+      }
+      const synced = await syncOwnStaffAccountToCloud(
         {
           fullName: user.fullName,
           username: user.username,
           email: user.email,
           role: user.role,
           status: 'active',
+          staffSnapshot: snap,
         },
         fbUser
       ).catch(() => false);
-      notify('Staff Google Cloud DB Sync connected.', 'success');
+      if (synced) {
+        notify('Staff Google Cloud DB Sync connected.', 'success');
+      } else {
+        notify(`Signed in with ${fbUser.email}, but Cloud DB authorization could not finish. Please refresh or check Staff Settings.`, 'error');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Google Cloud DB connection cancelled.', 'error');
     } finally {
       setConnectingGoogleDb(false);
     }
   };
+
+  useEffect(() => {
+    if (!user || user.role === 'Customer') return;
+    if (
+      !firebaseUser?.emailVerified ||
+      firebaseUser.email?.toLowerCase() !== user.email.toLowerCase() ||
+      isActiveCloudStaff ||
+      isBootstrapAdmin
+    ) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      let snap = findStaffSelfSnapshot(user.email) || findStaffSelfSnapshot(user.username) || '';
+      if (!snap) {
+        try {
+          const meRes = await apiFetch<{ staffSnapshot?: string; user?: UserSession }>('/api/auth/me');
+          if (meRes.staffSnapshot) {
+            snap = meRes.staffSnapshot;
+            saveStaffSelfSnapshot(meRes.user || user, snap);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!cancelled && snap) {
+        await syncOwnStaffAccountToCloud(
+          {
+            fullName: user.fullName,
+            username: user.username,
+            email: user.email,
+            role: user.role,
+            status: 'active',
+            staffSnapshot: snap,
+          },
+          firebaseUser
+        ).catch(() => false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.email, user?.username, user?.fullName, user?.role, firebaseUser, isActiveCloudStaff, isBootstrapAdmin, syncOwnStaffAccountToCloud]);
 
   const loadNotifications = () => {
     if (!user || user.role === 'Customer') return;
@@ -569,6 +631,21 @@ export function StaffDashboard() {
         </div>
 
         <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto min-w-0">
+          {!cloudDbAuthorized && (
+            <div className="mb-5 bg-[#0F131C] border border-amber-500/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="text-amber-200">
+                Connect your Staff Gmail ({user.email}) with Google Cloud DB Sync to access all customer cloud orders and real-time updates across devices.
+              </span>
+              <button
+                type="button"
+                disabled={connectingGoogleDb}
+                onClick={() => void handleQuickConnectCloudDb()}
+                className="px-3.5 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50 shrink-0"
+              >
+                {connectingGoogleDb ? 'Connecting...' : 'Connect Cloud DB Sync'}
+              </button>
+            </div>
+          )}
           {activeTab === 'operations' && (
             <StaffOverviewModule
               role={user.role}
@@ -801,9 +878,9 @@ function StaffOverviewModule({
             <p className="text-xs text-slate-400 py-4">All hardware stock levels are healthy.</p>
           ) : (
             <div className="space-y-2.5 text-xs">
-              {data.lowStockAlerts.map((item) => (
+              {data.lowStockAlerts.map((item, idx) => (
                 <div
-                  key={String(item.id)}
+                  key={String(item.sku || item.id || idx)}
                   className="flex items-center justify-between gap-3 bg-[#07090E] border border-white/8 rounded-lg p-3"
                 >
                   <div className="min-w-0">
@@ -891,13 +968,15 @@ function StaffOrdersModule({
     const orderNum = String(order.order_number || '');
     let sqlOk = false;
     try {
-      if (orderId > 0) {
-        await apiFetch(`/api/staff/orders/${orderId}/status`, {
-          method: 'PUT',
-          body: JSON.stringify({ orderStatus: status }),
-        });
-        sqlOk = true;
-      }
+      await apiFetch(`/api/staff/orders/${orderId > 0 ? orderId : 0}/status`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          orderStatus: status,
+          orderNumber: orderNum,
+          fallbackOrder: order,
+        }),
+      });
+      sqlOk = true;
     } catch {
       sqlOk = false;
     }
@@ -906,6 +985,13 @@ function StaffOrdersModule({
       fallbackOrder: order,
     });
     if (sqlOk || cloudOk) {
+      setSqlOrders((prev) =>
+        prev.map((row) =>
+          String(row.order_number || '').toUpperCase() === orderNum.toUpperCase()
+            ? { ...row, order_status: status }
+            : row
+        )
+      );
       notify(`Order updated to ${status}.`, 'success');
       load();
       setSelectedOrderNumber(null);
@@ -919,13 +1005,16 @@ function StaffOrdersModule({
     const orderNum = String(order.order_number || '');
     let sqlOk = false;
     try {
-      if (orderId > 0) {
-        await apiFetch(`/api/staff/orders/${orderId}/shipping`, {
-          method: 'PUT',
-          body: JSON.stringify({ carrier, trackingNumber }),
-        });
-        sqlOk = true;
-      }
+      await apiFetch(`/api/staff/orders/${orderId > 0 ? orderId : 0}/shipping`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          carrier,
+          trackingNumber,
+          orderNumber: orderNum,
+          fallbackOrder: order,
+        }),
+      });
+      sqlOk = true;
     } catch {
       sqlOk = false;
     }
@@ -1398,16 +1487,18 @@ function StaffTrackingModule({
     let sqlOk = false;
 
     try {
-      if (orderId > 0) {
-        try {
-          await apiFetch(`/api/staff/orders/${orderId}/location`, {
-            method: 'PUT',
-            body: JSON.stringify(payload),
-          });
-          sqlOk = true;
-        } catch {
-          sqlOk = false;
-        }
+      try {
+        await apiFetch(`/api/staff/orders/${orderId > 0 ? orderId : 0}/location`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            ...payload,
+            orderNumber,
+            fallbackOrder: targetOrder,
+          }),
+        });
+        sqlOk = true;
+      } catch {
+        sqlOk = false;
       }
 
       const cloudOk = await updateCloudOrderTracking(orderNumber, {
@@ -1999,6 +2090,7 @@ function StaffInventoryModule({
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
   }>({ stockList: [], logs: [] });
+  const [stockRevision, setStockRevision] = useState(0);
   const [productId, setProductId] = useState('');
   const [actionType, setActionType] = useState<'in' | 'out' | 'set'>('set');
   const [quantity, setQuantity] = useState('0');
@@ -2007,6 +2099,7 @@ function StaffInventoryModule({
   const [modalQty, setModalQty] = useState('0');
 
   const data = React.useMemo(() => {
+    const adminStockMap = getAdminStockOverrides();
     const bySku = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
       const sku = String(s.sku || '').trim().toUpperCase();
@@ -2025,16 +2118,38 @@ function StaffInventoryModule({
         });
         continue;
       }
+      const numericId = Number(c.productId);
       bySku.set(sku, {
-        id: c.productId,
+        id: Number.isFinite(numericId) && numericId > 0 ? numericId : c.productId,
         sku: c.sku,
         name: c.name,
+        category_id: c.categoryId || 1,
+        category_name: c.categoryName || 'Hardware',
+        brand_id: c.brandId || 1,
+        brand_name: c.brandName || 'Davao Tech Bargain',
         price_centavos: c.priceCentavos,
         sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
         stock_qty: c.stockQty,
         low_stock_threshold: 5,
         status: c.status,
+        primary_image: c.primaryImageUrl,
         cloud_product: c,
+      });
+    }
+
+    for (const [skuKey, entry] of bySku.entries()) {
+      const ovr = adminStockMap[skuKey];
+      if (!ovr) continue;
+      const curStatus = String(entry.status || 'Active');
+      bySku.set(skuKey, {
+        ...entry,
+        stock_qty: ovr.stockQty,
+        status:
+          curStatus === 'Inactive'
+            ? 'Inactive'
+            : ovr.stockQty <= 0
+            ? 'Out of Stock'
+            : 'Active',
       });
     }
 
@@ -2067,7 +2182,7 @@ function StaffInventoryModule({
       stockList: Array.from(bySku.values()),
       logs: mergedLogs,
     };
-  }, [sqlData, cloudCatalog, cloudInventoryLogs]);
+  }, [sqlData, cloudCatalog, cloudInventoryLogs, stockRevision]);
 
   const load = () => {
     apiFetch<{ stockList: Record<string, unknown>[]; logs: Record<string, unknown>[] }>('/api/staff/inventory')
@@ -2079,11 +2194,14 @@ function StaffInventoryModule({
 
   useEffect(() => {
     load();
+    const onStockUpdated = () => setStockRevision((r) => r + 1);
+    window.addEventListener('dtb:stock-updated', onStockUpdated);
+    return () => window.removeEventListener('dtb:stock-updated', onStockUpdated);
   }, []);
 
   useEffect(() => {
     if (!productId && data.stockList[0]) {
-      setProductId(String(data.stockList[0].id));
+      setProductId(String(data.stockList[0].sku || data.stockList[0].id || ''));
       setQuantity(String(data.stockList[0].stock_qty ?? 0));
     }
   }, [data.stockList, productId]);
@@ -2105,16 +2223,25 @@ function StaffInventoryModule({
         : Math.max(0, prevStock - qtyVal);
     const delta = nextStock - prevStock;
     const numericId = Number(target.id);
+    const sku = String(target.sku || '').trim().toUpperCase();
+    const nextStatus =
+      String(target.status || 'Active') === 'Inactive'
+        ? 'Inactive'
+        : nextStock <= 0
+        ? 'Out of Stock'
+        : 'Active';
     let sqlOk = false;
 
-    if (Number.isInteger(numericId) && numericId > 0) {
+    if ((Number.isInteger(numericId) && numericId > 0) || sku) {
       try {
         await apiFetch('/api/staff/inventory/adjust', {
           method: 'POST',
           body: JSON.stringify({
-            productId: numericId,
+            productId: Number.isInteger(numericId) && numericId > 0 ? numericId : 0,
+            sku,
             actionType: mode,
             quantity: qtyVal,
+            fallbackProduct: (target.cloud_product as Record<string, unknown> | undefined) || target,
           }),
         });
         sqlOk = true;
@@ -2123,10 +2250,14 @@ function StaffInventoryModule({
       }
     }
 
+    if (sku) {
+      setAdminStockOverride(sku, nextStock, nextStock <= 0 ? 'Out of Stock' : 'Active');
+    }
+
     const cloudOk = await adjustCatalogStockInCloud({
-      productId: String(target.id || target.sku || ''),
+      productId: String(target.id || sku || ''),
       productName: String(target.name || ''),
-      sku: String(target.sku || ''),
+      sku,
       changeType: mode === 'in' ? 'Restock' : 'Adjustment',
       quantityChange: delta,
       previousStock: prevStock,
@@ -2140,11 +2271,23 @@ function StaffInventoryModule({
     if (!sqlOk && !cloudOk) {
       throw new Error('Unable to update stock. Connect Cloud DB Sync or refresh.');
     }
+
+    setSqlData((prev) => ({
+      ...prev,
+      stockList: prev.stockList.map((row) =>
+        String(row.sku || '').toUpperCase() === sku ||
+        (Number.isInteger(numericId) && numericId > 0 && Number(row.id) === numericId)
+          ? { ...row, stock_qty: nextStock, status: nextStatus }
+          : row
+      ),
+    }));
   };
 
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
-    const target = data.stockList.find((item) => String(item.id) === productId);
+    const target = data.stockList.find(
+      (item) => String(item.sku || item.id || '') === productId || String(item.id || '') === productId
+    );
     if (!target) return;
     try {
       await performStockAdjustment(target, actionType, Number(quantity));
@@ -2201,7 +2344,9 @@ function StaffInventoryModule({
                 const nextId = e.target.value;
                 setProductId(nextId);
                 if (actionType === 'set') {
-                  const found = data.stockList.find((item) => String(item.id) === nextId);
+                  const found = data.stockList.find(
+                    (item) => String(item.sku || item.id || '') === nextId
+                  );
                   if (found) setQuantity(String(found.stock_qty ?? 0));
                 }
               }}
@@ -2211,11 +2356,14 @@ function StaffInventoryModule({
               {data.stockList.length === 0 ? (
                 <option value="">No products available</option>
               ) : (
-                data.stockList.map((s) => (
-                  <option key={String(s.id)} value={String(s.id)}>
-                    {String(s.sku)} — {String(s.name)} ({String(s.stock_qty)} in stock)
-                  </option>
-                ))
+                data.stockList.map((s, idx) => {
+                  const optKey = String(s.sku || s.id || idx);
+                  return (
+                    <option key={optKey} value={optKey}>
+                      {String(s.sku)} — {String(s.name)} ({String(s.stock_qty)} in stock)
+                    </option>
+                  );
+                })
               )}
             </select>
           </div>
@@ -2227,7 +2375,9 @@ function StaffInventoryModule({
                 const nextAction = e.target.value as 'in' | 'out' | 'set';
                 setActionType(nextAction);
                 if (nextAction === 'set') {
-                  const found = data.stockList.find((item) => String(item.id) === productId);
+                  const found = data.stockList.find(
+                    (item) => String(item.sku || item.id || '') === productId
+                  );
                   setQuantity(String(found?.stock_qty ?? 0));
                 } else {
                   setQuantity('1');
@@ -2274,9 +2424,9 @@ function StaffInventoryModule({
                 No products in inventory yet.
               </div>
             ) : (
-              filtered.map((s) => (
+              filtered.map((s, idx) => (
                 <div
-                  key={String(s.id)}
+                  key={String(s.sku || s.id || idx)}
                   className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2 text-xs"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -2338,8 +2488,8 @@ function StaffInventoryModule({
                     </td>
                   </tr>
                 ) : (
-                  filtered.map((s) => (
-                    <tr key={String(s.id)}>
+                  filtered.map((s, idx) => (
+                    <tr key={String(s.sku || s.id || idx)}>
                       <td className="py-2.5 px-4 font-mono text-slate-300">{String(s.sku)}</td>
                       <td className="py-2.5 px-4 text-white">{String(s.name)}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">
@@ -2446,8 +2596,8 @@ function StaffInventoryModule({
           {data.logs.length === 0 ? (
             <p className="text-xs text-slate-400 py-4">No stock movement logs yet.</p>
           ) : (
-            data.logs.slice(0, 15).map((l) => (
-              <div key={String(l.id)} className="text-xs border-b border-white/8 pb-2.5">
+            data.logs.slice(0, 15).map((l, idx) => (
+              <div key={`${String(l.id || l.sku)}-${String(l.created_at || idx)}-${idx}`} className="text-xs border-b border-white/8 pb-2.5">
                 <div className="flex justify-between font-medium text-white">
                   <span className="truncate pr-2">{String(l.product_name)}</span>
                   <span
@@ -2579,7 +2729,7 @@ function StaffPaymentsModule() {
 
       {/* Mobile, Tablet & Compact Laptop Stacked Payment Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
-        {data.transactions.map((t) => {
+        {data.transactions.map((t, idx) => {
           let meta: { paymentReference?: string } = {};
           try {
             meta = JSON.parse(String(t.raw_metadata_json || '{}'));
@@ -2588,7 +2738,7 @@ function StaffPaymentsModule() {
           }
           return (
             <div
-              key={String(t.transaction_ref || t.id)}
+              key={String(t.cloud_payment_id || t.transaction_ref || t.order_number || t.id || idx)}
               className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2 text-xs"
             >
               <div className="flex items-start justify-between gap-2">
@@ -2657,7 +2807,7 @@ function StaffPaymentsModule() {
             </tr>
           </thead>
           <tbody className="divide-y divide-white/8">
-            {data.transactions.map((t) => {
+            {data.transactions.map((t, idx) => {
               let meta: { paymentReference?: string } = {};
               try {
                 meta = JSON.parse(String(t.raw_metadata_json || '{}'));
@@ -2665,7 +2815,7 @@ function StaffPaymentsModule() {
                 meta = {};
               }
               return (
-                <tr key={String(t.transaction_ref || t.id)}>
+                <tr key={String(t.cloud_payment_id || t.transaction_ref || t.order_number || t.id || idx)}>
                   <td className="py-3 px-4 font-mono text-slate-300">{String(t.transaction_ref)}</td>
                   <td className="py-3 px-4 font-mono text-white">{String(t.order_number)}</td>
                   <td className="py-3 px-4 text-slate-200">{String(t.customer_name)}</td>
