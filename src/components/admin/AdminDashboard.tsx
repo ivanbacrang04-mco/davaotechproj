@@ -1510,7 +1510,6 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const {
     isBootstrapAdmin,
     cloudCatalog,
-    loginWithGoogle,
     syncSingleProductToCloudCatalog,
     deleteProductsFromCloudCatalog,
     syncCategoriesToCloud,
@@ -1519,7 +1518,6 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   } = useFirebase();
   const [sqlProducts, setSqlProducts] = useState<Record<string, unknown>[]>([]);
   const [stockRevision, setStockRevision] = useState(0);
-  const [connectingCloud, setConnectingCloud] = useState(false);
 
   const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
     settings.shipping_mode === 'flat'
@@ -1757,19 +1755,6 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       notify(err instanceof Error ? err.message : 'Unable to save shipping settings.', 'error');
     } finally {
       setSavingShippingFee(false);
-    }
-  };
-
-  const handleConnectGoogleSync = async () => {
-    if (connectingCloud) return;
-    setConnectingCloud(true);
-    try {
-      await loginWithGoogle();
-      notify('Google Cloud Sync connected.', 'success');
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Google Cloud Sync cancelled.', 'error');
-    } finally {
-      setConnectingCloud(false);
     }
   };
 
@@ -2204,22 +2189,6 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           </button>
         </div>
       </div>
-
-      {!isBootstrapAdmin && (
-        <div className="bg-[#0F131C] border border-amber-500/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="text-amber-200">
-            Connect Google Cloud Sync so product & stock edits sync automatically across all devices and Vercel deployments.
-          </span>
-          <button
-            type="button"
-            disabled={connectingCloud}
-            onClick={() => void handleConnectGoogleSync()}
-            className="px-3 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50 shrink-0"
-          >
-            {connectingCloud ? 'Connecting...' : 'Connect Google Cloud Sync'}
-          </button>
-        </div>
-      )}
 
       {/* Shipping Fee Configuration (Moved from Orders & Settings into Products UI) */}
       <form
