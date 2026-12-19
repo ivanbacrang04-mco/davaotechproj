@@ -356,6 +356,7 @@ interface FirebaseContextValue {
   resetCloudStoreData: (options?: {
     includeStaff?: boolean;
     resetSettings?: boolean;
+    userOverride?: User;
   }) => Promise<{ deletedCount: number; skippedImmutable: boolean }>;
   deductCatalogStockOnCheckout: (
     items: Array<{ productId: string | number; sku?: string; quantity: number }>,
@@ -1510,8 +1511,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     async (options?: {
       includeStaff?: boolean;
       resetSettings?: boolean;
+      userOverride?: User;
     }): Promise<{ deletedCount: number; skippedImmutable: boolean }> => {
-      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
+      const activeUser = options?.userOverride || firebaseUser;
+      if (!activeUser || !activeUser.emailVerified || (!isRecognizedAdminEmail(activeUser.email) && !hasAdminCloudDoc)) {
         return { deletedCount: 0, skippedImmutable: false };
       }
 

@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, ShieldCheck, UserPlus } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, MailCheck, RotateCcw, ShieldCheck, UserPlus } from 'lucide-react';
 import { useApp } from '../../context/AppContext.tsx';
-import { useFirebase } from '../../context/FirebaseContext.tsx';
+import { isRecognizedAdminEmail, useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, getClientAuthEpoch, syncClientAuthEpoch } from '../../lib/api.ts';
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
 import { findAdminSelfSnapshot, saveAdminSelfSnapshot } from '../../lib/adminVault.ts';
+import { clearAllStoreVaults } from '../../lib/storeVault.ts';
 import type { UserSession } from '../../shared/types.ts';
 
 type ApiErr = Error & {
@@ -23,10 +24,15 @@ export function AdminLoginPage() {
   const {
     firebaseUser,
     authReady,
+    cloudCatalog,
+    cloudStoreContact,
     loginWithGoogle,
     fetchAdminAccountFromCloud,
     syncAdminAccountToCloud,
+    resetCloudStoreData,
+    deleteAdminAccountFromCloud,
   } = useFirebase();
+  const [cleaningCloud, setCleaningCloud] = useState(false);
   const [bootstrapStatus, setBootstrapStatus] = useState<{
     needsFirstRunSetup: boolean;
     envPasscodeConfigured: boolean;
@@ -550,6 +556,75 @@ export function AdminLoginPage() {
             Storefront
           </button>
         </div>
+
+        {(() => {
+          const leftoverCount = cloudCatalog.length;
+          const hasOldAddress = Boolean(cloudStoreContact?.storeAddress && cloudStoreContact.storeAddress.trim().length > 0);
+          if (leftoverCount === 0 && !hasOldAddress) return null;
+          const canWipeNow = Boolean(firebaseUser?.emailVerified && isRecognizedAdminEmail(firebaseUser.email));
+          return (
+            <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-start gap-2 text-amber-200">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold">May natitira pang lumang data sa Cloud DB</p>
+                  <p className="text-amber-200/80">
+                    {leftoverCount > 0 ? `${leftoverCount} product(s)` : 'Old store settings'} ang naka-save pa sa Firebase Firestore. I-click ito para maging 100% brand new at walang laman ang system.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={cleaningCloud}
+                onClick={async () => {
+                  setCleaningCloud(true);
+                  setError('');
+                  try {
+                    const activeUser = canWipeNow ? firebaseUser : await loginWithGoogle();
+                    if (!activeUser?.emailVerified || !isRecognizedAdminEmail(activeUser.email)) {
+                      setError('Sign in with your authorized Admin Gmail (ivanbacrang04@gmail.com) to clear old Cloud DB data.');
+                      return;
+                    }
+                    const res = await resetCloudStoreData({
+                      includeStaff: true,
+                      resetSettings: true,
+                      userOverride: activeUser,
+                    });
+                    await deleteAdminAccountFromCloud(activeUser).catch(() => false);
+                    clearAllStoreVaults();
+                    try {
+                      window.localStorage.removeItem('dtb_admin_vault');
+                      window.localStorage.removeItem('dtb_admin_self_snapshots');
+                      window.localStorage.removeItem('dtb_admin_staff_vault');
+                      window.localStorage.removeItem('dtb_admin_staff_deleted');
+                      window.localStorage.removeItem('dtb_admin_staff_pending_cloud_deletes');
+                      window.localStorage.removeItem('dtb_staff_self_snapshots');
+                    } catch {
+                      // Ignore storage errors
+                    }
+                    notify(
+                      `Cloud DB cleared (${res.deletedCount} record(s) deleted). Brand new na ang system!`,
+                      'success'
+                    );
+                    void refreshBootstrapStatus();
+                  } catch (err: unknown) {
+                    setError(err instanceof Error ? err.message : 'Unable to clear Cloud DB data.');
+                  } finally {
+                    setCleaningCloud(false);
+                  }
+                }}
+                className="w-full py-2 px-3 rounded-lg bg-amber-500 text-black font-semibold hover:bg-amber-400 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {cleaningCloud
+                  ? 'Clearing Cloud DB...'
+                  : canWipeNow
+                  ? 'Wipe Cloud DB Now (Brand New)'
+                  : 'Sign In & Wipe Cloud DB (Brand New)'}
+              </button>
+            </div>
+          );
+        })()}
 
         <div className="bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-6">
           {checkingBootstrap ? (

@@ -52,13 +52,29 @@ export function syncClientAuthEpoch(serverEpoch?: string | null): boolean {
     const prev = window.localStorage.getItem(AUTH_EPOCH_STORAGE_KEY);
     if (prev === serverEpoch) return false;
     setAuthToken(null);
-    window.localStorage.removeItem('dtb_admin_vault');
-    window.localStorage.removeItem('dtb_admin_self_snapshots');
-    window.localStorage.removeItem('dtb_admin_staff_vault');
-    window.localStorage.removeItem('dtb_admin_staff_deleted');
-    window.localStorage.removeItem('dtb_admin_staff_pending_cloud_deletes');
-    window.localStorage.removeItem('dtb_staff_self_snapshots');
+    const keysToClear = [
+      'dtb_admin_vault',
+      'dtb_admin_self_snapshots',
+      'dtb_admin_staff_vault',
+      'dtb_admin_staff_deleted',
+      'dtb_admin_staff_pending_cloud_deletes',
+      'dtb_staff_self_snapshots',
+      'dtb_admin_settings_vault',
+      'dtb_settings_pending_cloud_sync',
+      'dtb_admin_catalog_vault',
+      'dtb_admin_catalog_deleted',
+      'dtb_admin_catalog_pending_cloud_deletes',
+      'dtb_admin_catalog_dirty_skus',
+      'dtb_local_stock_overrides',
+      'dtb_local_order_stock_receipts',
+      'dtb_admin_stock_overrides',
+      'dtb_admin_featured_overrides',
+    ];
+    for (const k of keysToClear) {
+      window.localStorage.removeItem(k);
+    }
     window.localStorage.setItem(AUTH_EPOCH_STORAGE_KEY, serverEpoch);
+    window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
     return true;
   } catch {
     return false;
