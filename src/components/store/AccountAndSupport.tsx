@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
+import { GooglePopupBlockedError, isGoogleAuthInEmbeddedFrame } from '../../lib/firebase.ts';
 import { apiFetch, formatPHP } from '../../lib/api.ts';
 import { ProductCard } from './ProductCard.tsx';
 import { StoreContactCards } from './StoreContactCards.tsx';
@@ -32,6 +33,7 @@ export function CustomerAccountPage() {
     customerCloudOrders,
     customerCloudPayments,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     logoutGoogle,
     saveCloudAddress,
     removeCloudAddress,
@@ -39,6 +41,7 @@ export function CustomerAccountPage() {
   const [guestCatalog, setGuestCatalog] = useState<Product[]>([]);
   const [quickTrackOrder, setQuickTrackOrder] = useState('');
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [googlePopupBlocked, setGooglePopupBlocked] = useState(false);
   const [cloudAddrForm, setCloudAddrForm] = useState({
     label: 'Home',
     recipientName: '',
@@ -271,24 +274,54 @@ export function CustomerAccountPage() {
                   Sign Out Google
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={googleBusy}
-                  onClick={async () => {
-                    setGoogleBusy(true);
-                    try {
-                      await loginWithGoogle();
-                      notify('Signed in with Google. Cloud sync enabled.', 'success');
-                    } catch (err: unknown) {
-                      notify(err instanceof Error ? err.message : 'Google sign-in cancelled or failed.', 'error');
-                    } finally {
-                      setGoogleBusy(false);
-                    }
-                  }}
-                  className="px-4 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 whitespace-nowrap shrink-0 self-start"
-                >
-                  {googleBusy ? 'Connecting...' : 'Sign in with Google'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 self-start">
+                  <button
+                    type="button"
+                    disabled={googleBusy}
+                    onClick={async () => {
+                      setGoogleBusy(true);
+                      try {
+                        await loginWithGoogle();
+                        setGooglePopupBlocked(false);
+                        notify('Signed in with Google. Cloud sync enabled.', 'success');
+                      } catch (err: unknown) {
+                        if (err instanceof GooglePopupBlockedError) {
+                          setGooglePopupBlocked(true);
+                        }
+                        notify(err instanceof Error ? err.message : 'Google sign-in cancelled or failed.', 'error');
+                      } finally {
+                        setGoogleBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2.5 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0073DB] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {googleBusy ? 'Connecting...' : 'Sign in with Google'}
+                  </button>
+                  {googlePopupBlocked && (
+                    isGoogleAuthInEmbeddedFrame() ? (
+                      <a
+                        href={typeof window !== 'undefined' ? window.location.href : '/account'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3.5 py-2.5 rounded-lg border border-[#0088FF]/50 bg-[#0088FF]/15 text-xs font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25 whitespace-nowrap"
+                      >
+                        Open in New Tab
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void loginWithGoogleRedirect().catch((err: unknown) => {
+                            notify(err instanceof Error ? err.message : 'Full-page sign-in failed.', 'error');
+                          })
+                        }
+                        className="px-3.5 py-2.5 rounded-lg border border-[#0088FF]/50 bg-[#0088FF]/15 text-xs font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25 whitespace-nowrap"
+                      >
+                        Use Full-Page Sign-In
+                      </button>
+                    )
+                  )}
+                </div>
               )
             )}
           </div>
@@ -542,24 +575,54 @@ export function CustomerAccountPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start">
           {authReady && !firebaseUser?.emailVerified && (
-            <button
-              type="button"
-              disabled={googleBusy}
-              onClick={async () => {
-                setGoogleBusy(true);
-                try {
-                  await loginWithGoogle();
-                  notify('Google Cloud Sync connected.', 'success');
-                } catch (err: unknown) {
-                  notify(err instanceof Error ? err.message : 'Google sign-in cancelled.', 'info');
-                } finally {
-                  setGoogleBusy(false);
-                }
-              }}
-              className="px-3.5 py-2 rounded-lg border border-[#0088FF]/50 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10"
-            >
-              {googleBusy ? 'Connecting...' : 'Connect Google Sync'}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={googleBusy}
+                onClick={async () => {
+                  setGoogleBusy(true);
+                  try {
+                    await loginWithGoogle();
+                    setGooglePopupBlocked(false);
+                    notify('Google Cloud Sync connected.', 'success');
+                  } catch (err: unknown) {
+                    if (err instanceof GooglePopupBlockedError) {
+                      setGooglePopupBlocked(true);
+                    }
+                    notify(err instanceof Error ? err.message : 'Google sign-in cancelled.', 'info');
+                  } finally {
+                    setGoogleBusy(false);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg border border-[#0088FF]/50 text-xs font-medium text-[#0088FF] hover:bg-[#0088FF]/10"
+              >
+                {googleBusy ? 'Connecting...' : 'Connect Google Sync'}
+              </button>
+              {googlePopupBlocked && (
+                isGoogleAuthInEmbeddedFrame() ? (
+                  <a
+                    href={typeof window !== 'undefined' ? window.location.href : '/account'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                  >
+                    Open in New Tab
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void loginWithGoogleRedirect().catch((err: unknown) => {
+                        notify(err instanceof Error ? err.message : 'Full-page sign-in failed.', 'error');
+                      })
+                    }
+                    className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                  >
+                    Use Full-Page Sign-In
+                  </button>
+                )
+              )}
+            </>
           )}
           <button
             onClick={() => {

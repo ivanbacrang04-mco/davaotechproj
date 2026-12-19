@@ -17,6 +17,7 @@ import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVau
 import { validateRealGmailAddress } from '../../shared/gmail.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
+import { GooglePopupBlockedError, isGoogleAuthInEmbeddedFrame } from '../../lib/firebase.ts';
 import type { UserSession } from '../../shared/types.ts';
 
 const STAFF_ROLES = ['Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff'];
@@ -32,7 +33,14 @@ type ApiErr = Error & {
 
 export function StaffLoginPage() {
   const { user, loginSession, logoutSession, navigate, notify } = useApp();
-  const { firebaseUser, loginWithGoogle, fetchStaffAccountFromCloudByEmail, syncOwnStaffAccountToCloud } = useFirebase();
+  const {
+    firebaseUser,
+    loginWithGoogle,
+    loginWithGoogleRedirect,
+    fetchStaffAccountFromCloudByEmail,
+    syncOwnStaffAccountToCloud,
+  } = useFirebase();
+  const [staffPopupBlocked, setStaffPopupBlocked] = useState(false);
   const [viewMode, setViewMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -119,8 +127,14 @@ export function StaffLoginPage() {
         setRegFullName(fbUser.displayName);
       }
       setInvalidModal((prev) => ({ ...prev, open: false }));
+      setStaffPopupBlocked(false);
       notify(`Verified Gmail connected: ${check.email}`, 'success');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setStaffPopupBlocked(true);
+        setError(err.message);
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
       if (
         msg.includes('popup') ||
@@ -192,10 +206,16 @@ export function StaffLoginPage() {
           fbUser
         ).catch(() => false);
       }
+      setStaffPopupBlocked(false);
       loginSession(res.token, res.user);
       notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
       navigate('/staff');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setStaffPopupBlocked(true);
+        setError(err.message);
+        return;
+      }
       const apiErr = err as ApiErr;
       const msg = err instanceof Error ? err.message : 'Google Staff Sign-In failed.';
       if (
@@ -282,10 +302,16 @@ export function StaffLoginPage() {
       }
       setPendingGmailLink(null);
       setInvalidModal((prev) => ({ ...prev, open: false }));
+      setStaffPopupBlocked(false);
       loginSession(res.token, res.user);
       notify(`Gmail ${res.user.email} verified & linked. Welcome!`, 'success');
       navigate('/staff');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setStaffPopupBlocked(true);
+        setError(err.message);
+        return;
+      }
       const apiErr = err as ApiErr;
       const msg = err instanceof Error ? err.message : 'Unable to connect Google Gmail.';
       if (apiErr.invalidGmail) {
@@ -674,6 +700,36 @@ export function StaffLoginPage() {
             Storefront
           </button>
         </div>
+
+        {staffPopupBlocked && (
+          <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3.5 space-y-2 text-xs">
+            <p className="text-amber-200 leading-relaxed">
+              {error || 'Pop-up sign-in was blocked. Use Full-Page Sign-In below without pop-ups.'}
+            </p>
+            {isGoogleAuthInEmbeddedFrame() ? (
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '/staff/login'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+              >
+                Open in New Tab
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  void loginWithGoogleRedirect().catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                  })
+                }
+                className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+              >
+                Use Full-Page Sign-In
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="bg-[#0F131C] border border-emerald-500/25 rounded-xl p-6 sm:p-8 space-y-6">
           {viewMode === 'forgot' ? (

@@ -1908,10 +1908,13 @@ export function AdminStaffModule() {
   const {
     isBootstrapAdmin,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
     syncAdminAccountToCloud,
   } = useFirebase();
+  const [staffPopupBlocked, setStaffPopupBlocked] = useState(false);
+  const [staffPopupMsg, setStaffPopupMsg] = useState('');
   const [data, setData] = useState<{
     staff: Record<string, unknown>[];
     staffMembers?: Record<string, unknown>[];
@@ -2000,9 +2003,17 @@ export function AdminStaffModule() {
         setStaffFullName(fbUser.displayName);
       }
       setInvalidModal((prev) => ({ ...prev, open: false }));
+      setStaffPopupBlocked(false);
+      setStaffPopupMsg('');
       notify(`Staff Gmail verified via Google: ${check.email}`, 'success');
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Google verification cancelled.', 'error');
+      if (err instanceof GooglePopupBlockedError) {
+        setStaffPopupBlocked(true);
+        setStaffPopupMsg(err.message);
+        notify(err.message, 'error');
+      } else {
+        notify(err instanceof Error ? err.message : 'Google verification cancelled.', 'error');
+      }
     } finally {
       setVerifyingStaffGoogle(false);
     }
@@ -2205,20 +2216,53 @@ export function AdminStaffModule() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {!isBootstrapAdmin ? (
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await loginWithGoogle();
-                  notify('Cloud DB connected via Google.', 'success');
-                } catch (err: unknown) {
-                  notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
-                }
-              }}
-              className="px-3.5 py-2 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-xs font-medium text-[#70BEFF] hover:bg-[#0088FF]/20"
-            >
-              Connect Cloud DB
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await loginWithGoogle();
+                    setStaffPopupBlocked(false);
+                    setStaffPopupMsg('');
+                    notify('Cloud DB connected via Google.', 'success');
+                  } catch (err: unknown) {
+                    if (err instanceof GooglePopupBlockedError) {
+                      setStaffPopupBlocked(true);
+                      setStaffPopupMsg(err.message);
+                    }
+                    notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-xs font-medium text-[#70BEFF] hover:bg-[#0088FF]/20"
+              >
+                Connect Cloud DB
+              </button>
+              {staffPopupBlocked && (
+                isGoogleAuthInEmbeddedFrame() ? (
+                  <a
+                    href={typeof window !== 'undefined' ? window.location.href : '/admin'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                  >
+                    Open in New Tab
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void loginWithGoogleRedirect().catch((err: unknown) => {
+                        setStaffPopupMsg(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                        notify(err instanceof Error ? err.message : 'Full-page sign-in failed.', 'error');
+                      })
+                    }
+                    className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                  >
+                    Use Full-Page Sign-In
+                  </button>
+                )
+              )}
+            </div>
           ) : (
             <span className="px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[11px] font-medium text-emerald-300">
               Cloud DB Synced
@@ -2233,6 +2277,12 @@ export function AdminStaffModule() {
           </button>
         </div>
       </div>
+
+      {staffPopupBlocked && staffPopupMsg && (
+        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200">
+          {staffPopupMsg}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 bg-[#0F131C] border border-white/10 rounded-xl p-6 space-y-4">
@@ -3486,20 +3536,53 @@ export function AdminSettingsModule() {
                 </button>
               </>
             ) : (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await loginWithGoogle();
-                    notify('Connected Google account to Firebase.', 'success');
-                  } catch (err: unknown) {
-                    notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
-                  }
-                }}
-                className="px-4 py-2 rounded-lg border border-[#0088FF]/50 bg-[#0088FF]/10 text-xs font-semibold text-white hover:bg-[#0088FF]/20"
-              >
-                Connect Store Admin Google Account
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setSettingsError('');
+                    try {
+                      await loginWithGoogle();
+                      setSettingsPopupBlocked(false);
+                      notify('Connected Google account to Firebase.', 'success');
+                    } catch (err: unknown) {
+                      if (err instanceof GooglePopupBlockedError) {
+                        setSettingsPopupBlocked(true);
+                        setSettingsError(err.message);
+                      } else {
+                        notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
+                      }
+                    }
+                  }}
+                  className="px-4 py-2 rounded-lg border border-[#0088FF]/50 bg-[#0088FF]/10 text-xs font-semibold text-white hover:bg-[#0088FF]/20"
+                >
+                  Connect Store Admin Google Account
+                </button>
+                {settingsPopupBlocked && (
+                  isGoogleAuthInEmbeddedFrame() ? (
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '/admin'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                    >
+                      Open in New Tab
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void loginWithGoogleRedirect().catch((err: unknown) => {
+                          setSettingsError(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                        })
+                      }
+                      className="px-3.5 py-2 rounded-lg bg-[#0088FF] text-white text-xs font-semibold hover:bg-[#0077E0]"
+                    >
+                      Use Full-Page Sign-In
+                    </button>
+                  )
+                )}
+              </div>
             )}
           </div>
         </div>

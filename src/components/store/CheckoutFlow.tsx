@@ -2399,8 +2399,11 @@ export function OrderConfirmationPage({ orderNumber }: { orderNumber: string }) 
                     );
                     notify('Order synced to Cloud DB for live tracking!', 'success');
                   }
-                } catch {
-                  notify('Google sync cancelled.', 'info');
+                } catch (err: unknown) {
+                  notify(
+                    err instanceof Error ? err.message : 'Google sync cancelled.',
+                    'info'
+                  );
                 }
               }}
               className="px-3.5 py-2 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/45 text-[#60A5FA] hover:bg-[#0088FF]/25 font-semibold shrink-0"
