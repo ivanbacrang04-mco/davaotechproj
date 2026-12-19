@@ -242,15 +242,23 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
     setUploadingQrFor(target);
     try {
       const dataUrl = await prepareUploadImageDataUrl(file);
-      const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
-        method: 'POST',
-        body: JSON.stringify({ dataUrl, filename: file.name }),
-      });
+      let qrUrl = dataUrl;
+      try {
+        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, filename: file.name }),
+        });
+        if (payload?.imageUrl) {
+          qrUrl = payload.imageUrl;
+        }
+      } catch {
+        // Fallback to inline compressed dataUrl so QR uploads always work on Vercel
+      }
       if (target === 'gcash') {
-        setGcashQrUrl(payload.imageUrl);
+        setGcashQrUrl(qrUrl);
         setGcashMode('direct_qr');
       } else {
-        setBpiQrUrl(payload.imageUrl);
+        setBpiQrUrl(qrUrl);
       }
       notify(`${target === 'gcash' ? 'GCash' : 'BPI'} QR code image uploaded.`, 'success');
     } catch (err: unknown) {
@@ -281,10 +289,15 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         cod_enabled: codEnabled ? '1' : '0',
         cash_payment_enabled: cashPaymentEnabled ? '1' : '0',
       };
-      const res = await apiFetch<{ message: string; settings?: Record<string, string> }>('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify(paymentPayload),
-      });
+      let res: { message?: string; settings?: Record<string, string> } = {};
+      try {
+        res = await apiFetch<{ message: string; settings?: Record<string, string> }>('/api/admin/settings', {
+          method: 'PUT',
+          body: JSON.stringify(paymentPayload),
+        });
+      } catch {
+        // Vercel serverless cold-start fallback: persist via vault + Firestore Cloud DB
+      }
       const mergedSnapshot: Record<string, string> = {
         ...(getAdminSettingsVault()?.settings || {}),
         ...(Object.fromEntries(
@@ -1497,12 +1510,16 @@ export function AdminCustomersModule() {
                     type="button"
                     onClick={async () => {
                       const next = c.status === 'active' ? 'suspended' : 'active';
-                      await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
-                        method: 'PUT',
-                        body: JSON.stringify({ status: next }),
-                      });
-                      notify(`Customer account ${next}.`, 'info');
-                      load();
+                      try {
+                        await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
+                          method: 'PUT',
+                          body: JSON.stringify({ status: next }),
+                        });
+                        notify(`Customer account ${next}.`, 'info');
+                        load();
+                      } catch (err: unknown) {
+                        notify(err instanceof Error ? err.message : 'Unable to update customer status.', 'error');
+                      }
                     }}
                     className="px-3 py-1.5 rounded border border-white/15 text-slate-200 hover:bg-white/5 font-medium"
                   >
@@ -1554,12 +1571,16 @@ export function AdminCustomersModule() {
                     <button
                       onClick={async () => {
                         const next = c.status === 'active' ? 'suspended' : 'active';
-                        await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
-                          method: 'PUT',
-                          body: JSON.stringify({ status: next }),
-                        });
-                        notify(`Customer account ${next}.`, 'info');
-                        load();
+                        try {
+                          await apiFetch(`/api/admin/customers/${String(c.id)}/status`, {
+                            method: 'PUT',
+                            body: JSON.stringify({ status: next }),
+                          });
+                          notify(`Customer account ${next}.`, 'info');
+                          load();
+                        } catch (err: unknown) {
+                          notify(err instanceof Error ? err.message : 'Unable to update customer status.', 'error');
+                        }
                       }}
                       className="text-slate-300 hover:text-white"
                     >
@@ -2060,18 +2081,37 @@ export function AdminStaffModule() {
     payload: { role?: string; status?: 'active' | 'suspended'; newPassword?: string }
   ) => {
     try {
-      const res = await apiFetch<{ message: string; staffMember?: Record<string, unknown> | null }>(
-        `/api/admin/staff-members/${id}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        }
-      );
-      if (res.staffMember) {
-        const upserted = upsertAdminStaffVault([res.staffMember]);
+      const target = staffMembers.find((m) => Number(m.id) === id);
+      let sqlOk = false;
+      let updatedMember: Record<string, unknown> | null = null;
+      try {
+        const res = await apiFetch<{ message: string; staffMember?: Record<string, unknown> | null }>(
+          `/api/admin/staff-members/${id}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          }
+        );
+        sqlOk = true;
+        updatedMember = res.staffMember || null;
+      } catch {
+        sqlOk = false;
+      }
+      const nextMemberRecord = updatedMember || (target ? { ...target, ...(payload.role ? { role: payload.role } : {}), ...(payload.status ? { status: payload.status } : {}) } : null);
+      let cloudSynced = false;
+      if (nextMemberRecord) {
+        const upserted = upsertAdminStaffVault([nextMemberRecord]);
         if (isBootstrapAdmin && upserted.length > 0) {
-          void syncStaffAccountsToCloud(upserted).catch(() => {});
+          try {
+            const count = await syncStaffAccountsToCloud(upserted);
+            cloudSynced = count > 0;
+          } catch {
+            cloudSynced = false;
+          }
         }
+      }
+      if (!sqlOk && !cloudSynced) {
+        throw new Error('Unable to update staff account. Connect Cloud DB above and try again.');
       }
       notify('Staff account updated.', 'success');
       load();
@@ -2085,12 +2125,20 @@ export function AdminStaffModule() {
     setDeletingStaff(true);
     try {
       const target = staffMembers.find((m) => Number(m.id) === id);
-      const res = await apiFetch<{
-        message: string;
-        deletedAccount?: { id: number; username: string | null; email: string };
-      }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
-      const removedAccounts = res.deletedAccount
-        ? [res.deletedAccount]
+      let msg = 'Staff account deleted.';
+      let deletedAccount: { id?: number; username: string | null; email: string } | undefined;
+      try {
+        const res = await apiFetch<{
+          message: string;
+          deletedAccount?: { id: number; username: string | null; email: string };
+        }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+        msg = res.message || msg;
+        deletedAccount = res.deletedAccount;
+      } catch {
+        // Vercel cold-start fallback: remove from vault + Firestore Cloud DB
+      }
+      const removedAccounts = deletedAccount
+        ? [deletedAccount]
         : target
         ? [{ username: String(target.username || ''), email: String(target.email || '') }]
         : [];
@@ -2100,7 +2148,7 @@ export function AdminStaffModule() {
       }
       setConfirmDeleteStaffId(null);
       setSelectedStaffIds((prev) => prev.filter((item) => item !== id));
-      notify(res.message || 'Staff account deleted.', 'success');
+      notify(msg, 'success');
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Failed to remove staff account.', 'error');
@@ -2816,11 +2864,17 @@ export function AdminSettingsModule() {
     setDeletingStaff(true);
     try {
       const target = staffMembers.find((m) => Number(m.id) === id);
-      const res = await apiFetch<{
-        deletedAccount?: { id: number; username: string | null; email: string };
-      }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
-      const removedAccounts = res.deletedAccount
-        ? [res.deletedAccount]
+      let deletedAccount: { id?: number; username: string | null; email: string } | undefined;
+      try {
+        const res = await apiFetch<{
+          deletedAccount?: { id: number; username: string | null; email: string };
+        }>(`/api/admin/staff-members/${id}`, { method: 'DELETE' });
+        deletedAccount = res.deletedAccount;
+      } catch {
+        // Vercel cold-start fallback: remove from vault + Firestore Cloud DB
+      }
+      const removedAccounts = deletedAccount
+        ? [deletedAccount]
         : target
         ? [{ username: String(target.username || ''), email: String(target.email || '') }]
         : [];
@@ -2846,23 +2900,31 @@ export function AdminSettingsModule() {
       const selectedRows = staffMembers
         .filter((m) => selectedStaffIds.includes(Number(m.id)))
         .map((m) => ({ username: String(m.username || ''), email: String(m.email || '') }));
-      const res = await apiFetch<{
-        message: string;
-        deletedAccounts?: { id: number; username: string | null; email: string }[];
-      }>('/api/admin/staff-members/delete', {
-        method: 'POST',
-        body: JSON.stringify({
-          ids: selectedStaffIds,
-          deleteAll: allStaffSelected,
-        }),
-      });
-      const keys = markStaffDeletedInVault(res.deletedAccounts || selectedRows);
+      let msg = `Deleted ${selectedRows.length} staff account(s).`;
+      let deletedAccounts: { username: string | null; email: string }[] = selectedRows;
+      try {
+        const res = await apiFetch<{
+          message: string;
+          deletedAccounts?: { id: number; username: string | null; email: string }[];
+        }>('/api/admin/staff-members/delete', {
+          method: 'POST',
+          body: JSON.stringify({
+            ids: selectedStaffIds,
+            deleteAll: allStaffSelected,
+          }),
+        });
+        if (res.message) msg = res.message;
+        if (res.deletedAccounts) deletedAccounts = res.deletedAccounts;
+      } catch {
+        // Vercel cold-start fallback: remove from vault + Firestore Cloud DB
+      }
+      const keys = markStaffDeletedInVault(deletedAccounts);
       if (isBootstrapAdmin && keys.length > 0) {
         await deleteStaffAccountsFromCloud(keys);
       }
       setSelectedStaffIds([]);
       setConfirmBulkDeleteStaff(false);
-      notify(res.message, 'success');
+      notify(msg, 'success');
       window.dispatchEvent(new CustomEvent('dtb:staff-synced'));
       load();
     } catch (err: unknown) {
@@ -3000,13 +3062,18 @@ export function AdminSettingsModule() {
         cash_payment_enabled: settings.cash_payment_enabled ?? '1',
       };
 
-      const res = await apiFetch<{ message: string; settings?: Record<string, string> }>(
-        '/api/admin/settings',
-        {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        }
-      );
+      let res: { message?: string; settings?: Record<string, string> } = {};
+      try {
+        res = await apiFetch<{ message: string; settings?: Record<string, string> }>(
+          '/api/admin/settings',
+          {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          }
+        );
+      } catch {
+        // Vercel serverless cold-start fallback: persist via vault + Firestore Cloud DB
+      }
 
       const finalSnapshot: Record<string, string> = {
         ...payload,

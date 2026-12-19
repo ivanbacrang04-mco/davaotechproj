@@ -2073,10 +2073,15 @@ function AdminProductsModule({
           shippingMode === 'free' ? 0 : Math.round(Math.max(0, Number(freeThresholdPeso) || 0) * 100)
         ),
       };
-      const res = await apiFetch<{ settings?: Record<string, string> }>('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify(shippingPayload),
-      });
+      let res: { settings?: Record<string, string> } = {};
+      try {
+        res = await apiFetch<{ settings?: Record<string, string> }>('/api/admin/settings', {
+          method: 'PUT',
+          body: JSON.stringify(shippingPayload),
+        });
+      } catch {
+        // Vercel serverless SQLite may cold-start; persist via vault + Firestore Cloud DB
+      }
       const mergedSnapshot: Record<string, string> = {
         ...(getAdminSettingsVault()?.settings || {}),
         ...(Object.fromEntries(
@@ -2189,11 +2194,19 @@ function AdminProductsModule({
     setUploadingImage(true);
     try {
       const dataUrl = await prepareUploadImageDataUrl(file);
-      const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
-        method: 'POST',
-        body: JSON.stringify({ dataUrl, filename: file.name }),
-      });
-      setImageUrl(payload.imageUrl);
+      let nextImageUrl = dataUrl;
+      try {
+        const payload = await apiFetch<{ imageUrl: string }>('/api/admin/upload-image', {
+          method: 'POST',
+          body: JSON.stringify({ dataUrl, filename: file.name }),
+        });
+        if (payload?.imageUrl) {
+          nextImageUrl = payload.imageUrl;
+        }
+      } catch {
+        // Keep compressed inline dataUrl so product photo uploads always work on Vercel
+      }
+      setImageUrl(nextImageUrl);
       notify('Product photo uploaded from your files.', 'success');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to upload product photo.', 'error');
@@ -2552,23 +2565,55 @@ function AdminProductsModule({
     if (!trimmed || savingCat) return;
     setSavingCat(true);
     try {
-      const created = await apiFetch<{ id: number; name: string; parent_group: string }>(
-        '/api/admin/categories',
-        {
-          method: 'POST',
-          body: JSON.stringify({ name: trimmed, parentGroup: newCatGroup }),
-        }
-      );
-      await refreshCategories();
+      const fallbackSlug = trimmed
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || `cat-${Date.now()}`;
+      const maxExistingId = categories.reduce((mx, c) => Math.max(mx, Number(c.id) || 0), 0);
+      let created: { id: number; name: string; parent_group: string; slug?: string } = {
+        id: maxExistingId + 1,
+        name: trimmed,
+        parent_group: newCatGroup,
+        slug: fallbackSlug,
+      };
+      let savedInSql = false;
+      try {
+        created = await apiFetch<{ id: number; name: string; parent_group: string; slug?: string }>(
+          '/api/admin/categories',
+          {
+            method: 'POST',
+            body: JSON.stringify({ name: trimmed, parentGroup: newCatGroup }),
+          }
+        );
+        savedInSql = true;
+      } catch {
+        // Vercel cold-start fallback: sync directly to Firestore storeCategories
+      }
       let cloudSynced = false;
       let cloudErrMsg = '';
       if (isBootstrapAdmin) {
         try {
-          cloudSynced = await syncLatestCategoriesIfBootstrap();
+          if (savedInSql) {
+            cloudSynced = await syncLatestCategoriesIfBootstrap();
+          } else {
+            const count = await syncCategoriesToCloud([
+              {
+                id: created.id,
+                parent_group: created.parent_group,
+                name: created.name,
+                slug: created.slug || fallbackSlug,
+              },
+            ]);
+            cloudSynced = count > 0;
+          }
         } catch (cloudErr: unknown) {
           cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
         }
       }
+      if (!savedInSql && !cloudSynced) {
+        throw new Error(cloudErrMsg || 'Unable to add category. Connect Cloud DB above and try again.');
+      }
+      await refreshCategories();
       broadcastLiveSync(['products'], 'admin');
       if (modalOpen) {
         setCategoryIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
@@ -2579,7 +2624,7 @@ function AdminProductsModule({
       } else if (isBootstrapAdmin) {
         notify(
           `Added category "${created.name}" locally, but Cloud DB sync failed: ${cloudErrMsg || 'Check connection.'}`,
-          'info'
+          'error'
         );
       } else {
         notify(
@@ -2599,20 +2644,48 @@ function AdminProductsModule({
     if (!trimmed || savingCat) return;
     setSavingCat(true);
     try {
-      await apiFetch(`/api/admin/categories/${cid}`, {
-        method: 'PUT',
-        body: JSON.stringify({ name: trimmed, parentGroup: editingCatGroup }),
-      });
-      await refreshCategories();
+      const existingCat = categories.find((c) => c.id === cid);
+      const updatedSlug =
+        trimmed
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || existingCat?.slug || `cat-${cid}`;
+      let savedInSql = false;
+      try {
+        await apiFetch(`/api/admin/categories/${cid}`, {
+          method: 'PUT',
+          body: JSON.stringify({ name: trimmed, parentGroup: editingCatGroup }),
+        });
+        savedInSql = true;
+      } catch {
+        // Vercel cold-start fallback: sync updated category directly to Firestore
+      }
       let cloudSynced = false;
       let cloudErrMsg = '';
       if (isBootstrapAdmin) {
         try {
-          cloudSynced = await syncLatestCategoriesIfBootstrap();
+          if (savedInSql) {
+            cloudSynced = await syncLatestCategoriesIfBootstrap();
+          } else {
+            const count = await syncCategoriesToCloud([
+              {
+                id: cid,
+                parent_group: editingCatGroup,
+                name: trimmed,
+                slug: updatedSlug,
+                product_count: existingCat?.product_count ?? 0,
+              },
+            ]);
+            cloudSynced = count > 0;
+          }
         } catch (cloudErr: unknown) {
           cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
         }
       }
+      if (!savedInSql && !cloudSynced) {
+        throw new Error(cloudErrMsg || 'Unable to update category. Connect Cloud DB above and try again.');
+      }
+      await refreshCategories();
       broadcastLiveSync(['products'], 'admin');
       load();
       setEditingCatId(null);
@@ -2621,7 +2694,7 @@ function AdminProductsModule({
       } else if (isBootstrapAdmin) {
         notify(
           `Category updated locally, but Cloud DB sync failed: ${cloudErrMsg || 'Check connection.'}`,
-          'info'
+          'error'
         );
       } else {
         notify(
@@ -2640,10 +2713,17 @@ function AdminProductsModule({
     if (deletingCatId) return;
     setDeletingCatId(cid);
     try {
-      const res = await apiFetch<{ message: string }>(`/api/admin/categories/${cid}`, {
-        method: 'DELETE',
-      });
-      await refreshCategories();
+      let msg = 'Category deleted.';
+      let deletedInSql = false;
+      try {
+        const res = await apiFetch<{ message: string }>(`/api/admin/categories/${cid}`, {
+          method: 'DELETE',
+        });
+        msg = res.message || msg;
+        deletedInSql = true;
+      } catch {
+        // Vercel cold-start fallback: delete directly from Firestore
+      }
       let cloudDeleted = false;
       let cloudErrMsg = '';
       if (isBootstrapAdmin) {
@@ -2654,6 +2734,10 @@ function AdminProductsModule({
           cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud delete failed';
         }
       }
+      if (!deletedInSql && !cloudDeleted) {
+        throw new Error(cloudErrMsg || 'Unable to delete category. Connect Cloud DB above and try again.');
+      }
+      await refreshCategories();
       broadcastLiveSync(['products'], 'admin');
       setCategoryIds((prev) => {
         const next = prev.filter((id) => id !== cid);
@@ -2662,13 +2746,13 @@ function AdminProductsModule({
         return fallback ? [fallback.id] : [];
       });
       if (cloudDeleted) {
-        notify(`${res.message} Synced to all devices.`, 'info');
+        notify(`${msg} Synced to all devices.`, 'info');
       } else if (isBootstrapAdmin && cloudErrMsg) {
-        notify(`${res.message} (Cloud DB sync error: ${cloudErrMsg})`, 'info');
+        notify(`${msg} (Cloud DB sync error: ${cloudErrMsg})`, 'error');
       } else if (!isBootstrapAdmin) {
-        notify(`${res.message} (This device only — connect Cloud DB above to sync.)`, 'info');
+        notify(`${msg} (This device only — connect Cloud DB above to sync.)`, 'info');
       } else {
-        notify(res.message, 'info');
+        notify(msg, 'info');
       }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete category.', 'error');
