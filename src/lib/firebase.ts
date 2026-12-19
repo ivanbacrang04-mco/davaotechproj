@@ -139,7 +139,7 @@ export async function signInWithGoogle(): Promise<User> {
         }
       }
       throw new Error(
-        'Pop-up sign-in was blocked by your browser. Click the pop-up blocked icon in your browser address bar to allow pop-ups for this site (or open the app in a new full browser tab) and click Connect Google Cloud Sync again.'
+        'Pop-up sign-in was blocked by your browser. Click the pop-up blocked icon in your browser address bar to allow pop-ups for this site (or open the app in a new full browser tab) and click Connect Cloud DB again.'
       );
     }
 

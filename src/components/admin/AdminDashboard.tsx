@@ -27,6 +27,7 @@ import {
   Shield,
   ShoppingBag,
   Square,
+  Star,
   Store,
   Trash2,
   Truck,
@@ -69,19 +70,28 @@ import {
 } from '../../lib/staffVault.ts';
 import { getAdminVault } from '../../lib/adminVault.ts';
 import {
+  clearAdminProductDirty,
   clearCatalogDeletedTombstone,
+  clearLocalStockOverride,
   clearPendingCatalogCloudDeletes,
   deriveProductDocId,
   getAdminCatalogVault,
+  getAdminFeaturedOverrides,
+  getAdminProductDirtyMap,
   getAdminSettingsVault,
   getAdminStockOverrides,
   getCatalogDeletedMap,
   getPendingCatalogCloudDeletes,
+  isSettingsPendingCloudSync,
+  markAdminProductDirty,
   markCatalogDeletedInVault,
+  markSettingsPendingCloudSync,
   saveAdminSettingsVault,
+  setAdminFeaturedOverride,
   setAdminStockOverride,
   upsertAdminCatalogVault,
 } from '../../lib/storeVault.ts';
+import { broadcastLiveSync } from '../../lib/liveBroadcast.ts';
 import { BrandLogoMark, ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -267,6 +277,7 @@ export function AdminDashboard() {
     fetchAdminAccountFromCloud,
     syncAdminAccountToCloud,
     cloudCatalog,
+    cloudCatalogLoaded,
     syncProductsToCloudCatalog,
     deleteProductsFromCloudCatalog,
     cloudStoreContact,
@@ -332,7 +343,7 @@ export function AdminDashboard() {
   useEffect(() => {
     const onCloudConnected = (ev: Event) => {
       const email = (ev as CustomEvent<{ email?: string }>).detail?.email || 'Google';
-      notify(`Google Cloud Sync connected (${email}).`, 'success');
+      notify(`Cloud DB connected (${email}).`, 'success');
     };
     window.addEventListener('dtb:google-cloud-connected', onCloudConnected);
     return () => window.removeEventListener('dtb:google-cloud-connected', onCloudConnected);
@@ -478,22 +489,31 @@ export function AdminDashboard() {
           }
         }
 
-        // 2. Seed catalog vault from cloud catalog (excluding explicitly deleted products)
+        // 2. Seed catalog vault from cloud catalog (excluding explicitly deleted or locally dirty products)
         const deletedMap = getCatalogDeletedMap();
-        const validCloudCatalog = isBootstrapAdmin
-          ? cloudCatalog.filter((c) => {
-              const docKey = deriveProductDocId(c.productId || c.id);
-              const skuKey = `sku_${deriveProductDocId(c.sku.toUpperCase())}`;
-              return !(docKey in deletedMap) && !(skuKey in deletedMap);
-            })
-          : [];
-        if (validCloudCatalog.length > 0) {
-          upsertAdminCatalogVault(validCloudCatalog);
+        const dirtyMap = getAdminProductDirtyMap();
+        const reconcileStockMap = getAdminStockOverrides();
+        const reconcileFeaturedMap = getAdminFeaturedOverrides();
+        const validCloudCatalog = cloudCatalog.filter((c) => {
+          const docKey = deriveProductDocId(c.productId || c.id);
+          const skuKey = `sku_${deriveProductDocId(c.sku.toUpperCase())}`;
+          return !(docKey in deletedMap) && !(skuKey in deletedMap);
+        });
+        const cleanCloudSeeds = validCloudCatalog.filter((c) => {
+          const skuUpper = c.sku.trim().toUpperCase();
+          const hasDirty =
+            (skuUpper in dirtyMap) &&
+            (!c.updatedAtMs || dirtyMap[skuUpper] >= c.updatedAtMs);
+          return !hasDirty;
+        });
+        if (cleanCloudSeeds.length > 0) {
+          upsertAdminCatalogVault(cleanCloudSeeds);
         }
 
         const dbProducts = await apiFetch<Record<string, unknown>[]>('/api/admin/products');
         if (cancelled) return;
         const vaultItems = getAdminCatalogVault();
+        const vaultBySku = new Map(vaultItems.map((v) => [v.sku.toUpperCase(), v]));
         const dbBySku = new Map(
           dbProducts.map((p) => [String(p.sku || '').trim().toUpperCase(), p])
         );
@@ -506,25 +526,51 @@ export function AdminDashboard() {
             const skuUpper = v.sku.toUpperCase();
             const existing = dbBySku.get(skuUpper);
             const cloudMatch = cloudBySku.get(skuUpper);
+            const hasDirty = Boolean(
+              (skuUpper in dirtyMap) &&
+                (!cloudMatch?.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)
+            );
+            const ovr = reconcileStockMap[skuUpper];
+            const fOvr = reconcileFeaturedMap[skuUpper];
+            const useOvr = Boolean(ovr && (!cloudMatch?.updatedAtMs || ovr.updatedAt >= cloudMatch.updatedAtMs));
+            const useFeaturedOvr = Boolean(fOvr && (!cloudMatch?.updatedAtMs || fOvr.updatedAt >= cloudMatch.updatedAtMs));
             if (!existing) {
-              return cloudMatch ? { ...cloudMatch, syncStock: true } : v;
+              return cloudMatch && !hasDirty ? { ...cloudMatch, syncStock: !useOvr } : v;
             }
             const dbImg = String(existing.primary_image || '').trim();
             const vaultImg = String(v.primaryImageUrl || '').trim();
+            const cloudImg = String(cloudMatch?.primaryImageUrl || '').trim();
             const needsImage = Boolean(
-              vaultImg &&
+              (vaultImg &&
                 !vaultImg.startsWith('/uploads/') &&
-                (!dbImg || dbImg.startsWith('/uploads/'))
+                (!dbImg || dbImg.startsWith('/uploads/'))) ||
+                (cloudMatch &&
+                  !hasDirty &&
+                  cloudImg &&
+                  !cloudImg.startsWith('/uploads/') &&
+                  dbImg !== cloudImg)
             );
-            const needsStockSync = Boolean(
+            const existingSale = Number(existing.sale_price_centavos ?? 0) || 0;
+            const needsCloudHeal = Boolean(
               cloudMatch &&
+                !hasDirty &&
+                !useOvr &&
                 (Number(existing.stock_qty ?? 0) !== cloudMatch.stockQty ||
-                  String(existing.status || '') !== cloudMatch.status)
+                  String(existing.status || '') !== cloudMatch.status ||
+                  (!useFeaturedOvr && (Number(existing.is_featured ?? 0) === 1) !== cloudMatch.isFeatured) ||
+                  String(existing.name || '') !== cloudMatch.name ||
+                  (cloudMatch.priceCentavos > 0 && Number(existing.price_centavos ?? 0) !== cloudMatch.priceCentavos) ||
+                  existingSale !== cloudMatch.salePriceCentavos ||
+                  String(existing.model || '') !== cloudMatch.model ||
+                  String(existing.warranty_info || '') !== cloudMatch.warrantyInfo ||
+                  Number(existing.brand_id ?? 0) !== cloudMatch.brandId ||
+                  Number(existing.category_id ?? 0) !== cloudMatch.categoryId)
             );
-            if (!needsImage && !needsStockSync) return null;
+            if (!needsImage && !needsCloudHeal) return null;
             return {
-              ...(cloudMatch || v),
-              syncStock: Boolean(cloudMatch),
+              ...(cloudMatch && !hasDirty ? cloudMatch : v),
+              ...(useFeaturedOvr && fOvr ? { isFeatured: fOvr.isFeatured } : {}),
+              syncStock: Boolean(cloudMatch && !hasDirty) && !useOvr,
             };
           })
           .filter(Boolean);
@@ -548,30 +594,114 @@ export function AdminDashboard() {
           latestProducts
             .filter((p) => {
               const docKey = deriveProductDocId(String(p.id));
-              const skuKey = `sku_${deriveProductDocId(String(p.sku || '').toUpperCase())}`;
-              return !(docKey in deletedMap) && !(skuKey in deletedMap);
+              const skuUpper = String(p.sku || '').trim().toUpperCase();
+              const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
+              if ((docKey in deletedMap) || (skuKey in deletedMap)) return false;
+              const cloudMatch = cloudBySku.get(skuUpper);
+              const hasDirty = Boolean(
+                (skuUpper in dirtyMap) &&
+                  (!cloudMatch?.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)
+              );
+              if (cloudCatalogLoaded && cloudCatalog.length > 0 && !cloudMatch && !hasDirty) {
+                return false;
+              }
+              return true;
             })
             .map((p) => {
               const skuUpper = String(p.sku || '').trim().toUpperCase();
               const cloudMatch = cloudBySku.get(skuUpper);
-              return cloudMatch
-                ? {
-                    ...p,
-                    stock_qty: cloudMatch.stockQty,
-                    status: cloudMatch.status,
-                  }
-                : p;
+              const vaultMatch = vaultBySku.get(skuUpper);
+              const ovr = reconcileStockMap[skuUpper];
+              const fOvr = reconcileFeaturedMap[skuUpper];
+              const hasDirty = Boolean(
+                (skuUpper in dirtyMap) &&
+                  (!cloudMatch?.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)
+              );
+              const useOvr = Boolean(ovr && (!cloudMatch?.updatedAtMs || ovr.updatedAt >= cloudMatch.updatedAtMs));
+              const useFeaturedOvr = Boolean(fOvr && (!cloudMatch?.updatedAtMs || fOvr.updatedAt >= cloudMatch.updatedAtMs));
+              const parsedCloudCats = cloudMatch
+                ? (cloudMatch.categoryIdsCsv || '')
+                    .split(',')
+                    .map(Number)
+                    .filter((n) => Number.isInteger(n) && n > 0)
+                : [];
+              return {
+                ...p,
+                ...(hasDirty && vaultMatch
+                  ? {
+                      name: vaultMatch.name,
+                      slug: vaultMatch.slug,
+                      brand_id: vaultMatch.brandId,
+                      brand_name: vaultMatch.brandName,
+                      category_id: vaultMatch.categoryId,
+                      category_ids: vaultMatch.categoryIds,
+                      category_name: vaultMatch.categoryName,
+                      model: vaultMatch.model,
+                      description: vaultMatch.description,
+                      warranty_info: vaultMatch.warrantyInfo,
+                      price_centavos: vaultMatch.priceCentavos,
+                      sale_price_centavos: vaultMatch.salePriceCentavos,
+                      stock_qty: vaultMatch.stockQty,
+                      status: vaultMatch.status,
+                      is_featured: vaultMatch.isFeatured ? 1 : 0,
+                      primary_image: vaultMatch.primaryImageUrl || p.primary_image,
+                    }
+                  : cloudMatch
+                  ? {
+                      name: cloudMatch.name || p.name,
+                      slug: cloudMatch.slug || p.slug,
+                      brand_id: cloudMatch.brandId || p.brand_id,
+                      brand_name: cloudMatch.brandName || p.brand_name,
+                      category_id: cloudMatch.categoryId || parsedCloudCats[0] || p.category_id,
+                      category_ids: parsedCloudCats.length > 0 ? parsedCloudCats : p.category_ids,
+                      category_name: cloudMatch.categoryName || p.category_name,
+                      model: cloudMatch.model ?? p.model,
+                      description: cloudMatch.description ?? p.description,
+                      warranty_info: cloudMatch.warrantyInfo ?? p.warranty_info,
+                      price_centavos: cloudMatch.priceCentavos > 0 ? cloudMatch.priceCentavos : p.price_centavos,
+                      sale_price_centavos: cloudMatch.salePriceCentavos > 0 ? cloudMatch.salePriceCentavos : null,
+                      stock_qty: cloudMatch.stockQty,
+                      status: cloudMatch.status,
+                      is_featured: cloudMatch.isFeatured ? 1 : 0,
+                      primary_image:
+                        cloudMatch.primaryImageUrl && !cloudMatch.primaryImageUrl.startsWith('/uploads/')
+                          ? cloudMatch.primaryImageUrl
+                          : p.primary_image,
+                    }
+                  : {}),
+                ...(useOvr && ovr
+                  ? {
+                      stock_qty: ovr.stockQty,
+                      status: ovr.status,
+                    }
+                  : {}),
+                ...(useFeaturedOvr && fOvr
+                  ? {
+                      is_featured: fOvr.isFeatured ? 1 : 0,
+                    }
+                  : {}),
+              };
             })
         );
 
-        if (isBootstrapAdmin && upsertedCatalog.length > 0) {
+        if (isBootstrapAdmin && cloudCatalogLoaded && upsertedCatalog.length > 0) {
           const cloudById = new Map(cloudCatalog.map((c) => [c.productId, c]));
           const dirtyForCloud = upsertedCatalog.filter((item) => {
+            const skuUpper = item.sku.trim().toUpperCase();
             const docId = deriveProductDocId(item.id ?? item.sku);
-            const cloudMatch =
-              cloudById.get(docId) || cloudBySku.get(item.sku.trim().toUpperCase());
+            const cloudMatch = cloudById.get(docId) || cloudBySku.get(skuUpper);
             if (!cloudMatch) return true;
-            // Never overwrite cloud stock/price from potentially stale serverless SQLite; only heal missing images
+            if ((skuUpper in dirtyMap) && (!cloudMatch.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)) {
+              return true;
+            }
+            const ovr = reconcileStockMap[skuUpper];
+            if (ovr && (!cloudMatch.updatedAtMs || ovr.updatedAt > cloudMatch.updatedAtMs)) {
+              return true;
+            }
+            const fOvr = reconcileFeaturedMap[skuUpper];
+            if (fOvr && (!cloudMatch.updatedAtMs || fOvr.updatedAt > cloudMatch.updatedAtMs)) {
+              return true;
+            }
             return Boolean(
               item.primaryImageUrl &&
                 !item.primaryImageUrl.startsWith('/uploads/') &&
@@ -588,6 +718,7 @@ export function AdminDashboard() {
         if (cancelled) return;
         const dbSettings = settingsRes.settings || {};
         const localVaultSettings = getAdminSettingsVault()?.settings;
+        const pendingSettingsSync = isSettingsPendingCloudSync();
         const dbMissingContactOrQr =
           !dbSettings.store_email &&
           !dbSettings.store_phone &&
@@ -596,33 +727,64 @@ export function AdminDashboard() {
           !dbSettings.gcash_qr_url &&
           !dbSettings.bpi_qr_url;
 
-        if (dbMissingContactOrQr && (cloudStoreContact || localVaultSettings)) {
+        if ((dbMissingContactOrQr || (cloudStoreContact && !pendingSettingsSync)) && (cloudStoreContact || localVaultSettings)) {
+          const preferCloudSettings = Boolean(cloudStoreContact && !pendingSettingsSync);
           const restorePayload: Record<string, string> = {
-            store_name: cloudStoreContact?.storeName || localVaultSettings?.store_name || dbSettings.store_name || 'DAVAO TECH BARGAIN',
-            store_tagline: cloudStoreContact?.storeTagline || localVaultSettings?.store_tagline || dbSettings.store_tagline || '',
-            store_email: cloudStoreContact?.storeEmail || localVaultSettings?.store_email || '',
-            store_phone: cloudStoreContact?.storePhone || localVaultSettings?.store_phone || '',
-            store_address: cloudStoreContact?.storeAddress || localVaultSettings?.store_address || '',
-            facebook_url: cloudStoreContact?.facebookUrl || localVaultSettings?.facebook_url || '',
-            messenger_url: cloudStoreContact?.messengerUrl || localVaultSettings?.messenger_url || '',
-            shipping_mode: cloudStoreContact?.shippingMode || localVaultSettings?.shipping_mode || dbSettings.shipping_mode || 'free',
-            shipping_base_fee_centavos: String(cloudStoreContact?.shippingBaseFeeCentavos ?? localVaultSettings?.shipping_base_fee_centavos ?? dbSettings.shipping_base_fee_centavos ?? '0'),
-            shipping_flat_fee_centavos: String(cloudStoreContact?.shippingFlatFeeCentavos ?? localVaultSettings?.shipping_flat_fee_centavos ?? dbSettings.shipping_flat_fee_centavos ?? '0'),
-            free_shipping_threshold_centavos: String(cloudStoreContact?.freeShippingThresholdCentavos ?? localVaultSettings?.free_shipping_threshold_centavos ?? dbSettings.free_shipping_threshold_centavos ?? '0'),
-            paymongo_mode: cloudStoreContact?.paymongoMode || localVaultSettings?.paymongo_mode || dbSettings.paymongo_mode || 'test',
-            gcash_enabled: cloudStoreContact ? (cloudStoreContact.gcashEnabled ? '1' : '0') : (localVaultSettings?.gcash_enabled ?? dbSettings.gcash_enabled ?? '1'),
-            gcash_mode: cloudStoreContact?.gcashMode || localVaultSettings?.gcash_mode || dbSettings.gcash_mode || 'direct_qr',
-            gcash_account_name: cloudStoreContact?.gcashAccountName || localVaultSettings?.gcash_account_name || '',
-            gcash_account_number: cloudStoreContact?.gcashAccountNumber || localVaultSettings?.gcash_account_number || '',
-            gcash_qr_url: cloudStoreContact?.gcashQrUrl || localVaultSettings?.gcash_qr_url || '',
-            gcash_instructions: cloudStoreContact?.gcashInstructions || localVaultSettings?.gcash_instructions || '',
-            bpi_enabled: cloudStoreContact ? (cloudStoreContact.bpiEnabled ? '1' : '0') : (localVaultSettings?.bpi_enabled ?? dbSettings.bpi_enabled ?? '1'),
-            bpi_account_name: cloudStoreContact?.bpiAccountName || localVaultSettings?.bpi_account_name || '',
-            bpi_account_number: cloudStoreContact?.bpiAccountNumber || localVaultSettings?.bpi_account_number || '',
-            bpi_qr_url: cloudStoreContact?.bpiQrUrl || localVaultSettings?.bpi_qr_url || '',
-            bpi_instructions: cloudStoreContact?.bpiInstructions || localVaultSettings?.bpi_instructions || '',
-            cod_enabled: cloudStoreContact ? (cloudStoreContact.codEnabled ? '1' : '0') : (localVaultSettings?.cod_enabled ?? dbSettings.cod_enabled ?? '1'),
-            cash_payment_enabled: cloudStoreContact ? (cloudStoreContact.cashPaymentEnabled ? '1' : '0') : (localVaultSettings?.cash_payment_enabled ?? dbSettings.cash_payment_enabled ?? '1'),
+            store_name: preferCloudSettings
+              ? cloudStoreContact?.storeName || dbSettings.store_name || 'DAVAO TECH BARGAIN'
+              : localVaultSettings?.store_name || dbSettings.store_name || cloudStoreContact?.storeName || 'DAVAO TECH BARGAIN',
+            store_tagline: preferCloudSettings
+              ? cloudStoreContact?.storeTagline ?? dbSettings.store_tagline ?? ''
+              : localVaultSettings?.store_tagline || dbSettings.store_tagline || cloudStoreContact?.storeTagline || '',
+            store_email: preferCloudSettings
+              ? cloudStoreContact?.storeEmail ?? ''
+              : localVaultSettings?.store_email || dbSettings.store_email || cloudStoreContact?.storeEmail || '',
+            store_phone: preferCloudSettings
+              ? cloudStoreContact?.storePhone ?? ''
+              : localVaultSettings?.store_phone || dbSettings.store_phone || cloudStoreContact?.storePhone || '',
+            store_address: preferCloudSettings
+              ? cloudStoreContact?.storeAddress ?? ''
+              : localVaultSettings?.store_address || dbSettings.store_address || cloudStoreContact?.storeAddress || '',
+            facebook_url: preferCloudSettings
+              ? cloudStoreContact?.facebookUrl ?? ''
+              : localVaultSettings?.facebook_url || dbSettings.facebook_url || cloudStoreContact?.facebookUrl || '',
+            messenger_url: preferCloudSettings
+              ? cloudStoreContact?.messengerUrl ?? ''
+              : localVaultSettings?.messenger_url || dbSettings.messenger_url || cloudStoreContact?.messengerUrl || '',
+            shipping_mode: preferCloudSettings
+              ? cloudStoreContact?.shippingMode || 'free'
+              : localVaultSettings?.shipping_mode || dbSettings.shipping_mode || cloudStoreContact?.shippingMode || 'free',
+            shipping_base_fee_centavos: String(
+              preferCloudSettings
+                ? cloudStoreContact?.shippingBaseFeeCentavos ?? '0'
+                : localVaultSettings?.shipping_base_fee_centavos ?? dbSettings.shipping_base_fee_centavos ?? cloudStoreContact?.shippingBaseFeeCentavos ?? '0'
+            ),
+            shipping_flat_fee_centavos: String(
+              preferCloudSettings
+                ? cloudStoreContact?.shippingFlatFeeCentavos ?? '0'
+                : localVaultSettings?.shipping_flat_fee_centavos ?? dbSettings.shipping_flat_fee_centavos ?? cloudStoreContact?.shippingFlatFeeCentavos ?? '0'
+            ),
+            free_shipping_threshold_centavos: String(
+              preferCloudSettings
+                ? cloudStoreContact?.freeShippingThresholdCentavos ?? '0'
+                : localVaultSettings?.free_shipping_threshold_centavos ?? dbSettings.free_shipping_threshold_centavos ?? cloudStoreContact?.freeShippingThresholdCentavos ?? '0'
+            ),
+            paymongo_mode: preferCloudSettings
+              ? cloudStoreContact?.paymongoMode || 'test'
+              : localVaultSettings?.paymongo_mode || dbSettings.paymongo_mode || cloudStoreContact?.paymongoMode || 'test',
+            gcash_enabled: preferCloudSettings && cloudStoreContact ? (cloudStoreContact.gcashEnabled ? '1' : '0') : (localVaultSettings?.gcash_enabled ?? dbSettings.gcash_enabled ?? '1'),
+            gcash_mode: preferCloudSettings ? cloudStoreContact?.gcashMode || 'direct_qr' : localVaultSettings?.gcash_mode || dbSettings.gcash_mode || 'direct_qr',
+            gcash_account_name: preferCloudSettings ? cloudStoreContact?.gcashAccountName ?? '' : localVaultSettings?.gcash_account_name || '',
+            gcash_account_number: preferCloudSettings ? cloudStoreContact?.gcashAccountNumber ?? '' : localVaultSettings?.gcash_account_number || '',
+            gcash_qr_url: preferCloudSettings ? cloudStoreContact?.gcashQrUrl ?? '' : localVaultSettings?.gcash_qr_url || '',
+            gcash_instructions: preferCloudSettings ? cloudStoreContact?.gcashInstructions ?? '' : localVaultSettings?.gcash_instructions || '',
+            bpi_enabled: preferCloudSettings && cloudStoreContact ? (cloudStoreContact.bpiEnabled ? '1' : '0') : (localVaultSettings?.bpi_enabled ?? dbSettings.bpi_enabled ?? '1'),
+            bpi_account_name: preferCloudSettings ? cloudStoreContact?.bpiAccountName ?? '' : localVaultSettings?.bpi_account_name || '',
+            bpi_account_number: preferCloudSettings ? cloudStoreContact?.bpiAccountNumber ?? '' : localVaultSettings?.bpi_account_number || '',
+            bpi_qr_url: preferCloudSettings ? cloudStoreContact?.bpiQrUrl ?? '' : localVaultSettings?.bpi_qr_url || '',
+            bpi_instructions: preferCloudSettings ? cloudStoreContact?.bpiInstructions ?? '' : localVaultSettings?.bpi_instructions || '',
+            cod_enabled: preferCloudSettings && cloudStoreContact ? (cloudStoreContact.codEnabled ? '1' : '0') : (localVaultSettings?.cod_enabled ?? dbSettings.cod_enabled ?? '1'),
+            cash_payment_enabled: preferCloudSettings && cloudStoreContact ? (cloudStoreContact.cashPaymentEnabled ? '1' : '0') : (localVaultSettings?.cash_payment_enabled ?? dbSettings.cash_payment_enabled ?? '1'),
           };
           const hasAnythingToRestore = Boolean(
             restorePayload.store_email ||
@@ -631,7 +793,8 @@ export function AdminDashboard() {
               restorePayload.facebook_url ||
               restorePayload.messenger_url ||
               restorePayload.gcash_qr_url ||
-              restorePayload.bpi_qr_url
+              restorePayload.bpi_qr_url ||
+              pendingSettingsSync
           );
           if (hasAnythingToRestore) {
             await apiFetch('/api/admin/settings', {
@@ -639,19 +802,24 @@ export function AdminDashboard() {
               body: JSON.stringify(restorePayload),
             });
             saveAdminSettingsVault(restorePayload);
+            if (isBootstrapAdmin && pendingSettingsSync) {
+              await syncStoreContactToCloud(restorePayload);
+            }
             await refreshSettings();
           }
-        } else if (!dbMissingContactOrQr) {
-          saveAdminSettingsVault(dbSettings);
+        } else if (!dbMissingContactOrQr || pendingSettingsSync) {
+          const toSave = { ...(localVaultSettings || {}), ...dbSettings };
+          saveAdminSettingsVault(toSave);
           if (
             isBootstrapAdmin &&
-            (!cloudStoreContact ||
+            (pendingSettingsSync ||
+              !cloudStoreContact ||
               (!cloudStoreContact.facebookUrl && Boolean(dbSettings.facebook_url)) ||
               (!cloudStoreContact.messengerUrl && Boolean(dbSettings.messenger_url)) ||
               (!cloudStoreContact.storeEmail && Boolean(dbSettings.store_email)) ||
               (!cloudStoreContact.gcashQrUrl && Boolean(dbSettings.gcash_qr_url)))
           ) {
-            await syncStoreContactToCloud(dbSettings).catch(() => false);
+            await syncStoreContactToCloud(toSave);
           }
         }
       } catch {
@@ -667,6 +835,7 @@ export function AdminDashboard() {
     user,
     isBootstrapAdmin,
     cloudCatalog,
+    cloudCatalogLoaded,
     cloudStoreContact,
     syncProductsToCloudCatalog,
     deleteProductsFromCloudCatalog,
@@ -1069,6 +1238,23 @@ export function AdminDashboard() {
           </div>
         </div>
 
+        {!(firebaseUser?.emailVerified && isBootstrapAdmin) && (
+          <div className="px-3 sm:px-6 py-2.5 bg-amber-500/10 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <p className="text-amber-200">
+              <strong className="font-semibold text-amber-100">Local Device Mode:</strong>{' '}
+              Product, stock, price & store changes save on this browser only until you connect Google Cloud DB to sync automatically across Customer & Staff devices.
+            </p>
+            <button
+              type="button"
+              disabled={connectingCloudDb}
+              onClick={() => void handleQuickConnectCloudDb()}
+              className="px-3 py-1 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] disabled:opacity-50 shrink-0"
+            >
+              {connectingCloudDb ? 'Connecting...' : 'Connect Cloud DB'}
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto min-w-0">
           {activeTab === 'overview' && <AdminOverviewModule onNavigateTab={setActiveTab} />}
           {activeTab === 'products' && <AdminProductsModule searchFilter={globalSearch} />}
@@ -1284,12 +1470,21 @@ function AdminOverviewModule({ onNavigateTab }: { onNavigateTab: (t: AdminTab) =
     }
 
     const alertMap = new Map<string, Record<string, unknown>>();
+    const cloudBySkuOverview = new Map(
+      (cloudCatalog as CloudCatalogProduct[]).map((c) => [c.sku.trim().toUpperCase(), c])
+    );
     for (const al of sqlOverview?.inventoryAlerts || []) {
-      alertMap.set(String(al.sku || al.id || al.name), al);
+      const skuKey = String(al.sku || al.id || al.name).trim().toUpperCase();
+      const cloudMatch = cloudBySkuOverview.get(skuKey);
+      const effectiveQty = cloudMatch ? Number(cloudMatch.stockQty) : Number(al.stock_qty ?? 0);
+      if (effectiveQty <= 5) {
+        alertMap.set(skuKey, { ...al, stock_qty: effectiveQty });
+      }
     }
     for (const c of cloudCatalog as CloudCatalogProduct[]) {
-      if (Number(c.stockQty) <= 5 && !alertMap.has(c.sku)) {
-        alertMap.set(c.sku, {
+      const skuKey = c.sku.trim().toUpperCase();
+      if (Number(c.stockQty) <= 5 && !alertMap.has(skuKey)) {
+        alertMap.set(skuKey, {
           id: c.productId,
           sku: c.sku,
           name: c.name,
@@ -1510,6 +1705,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const {
     isBootstrapAdmin,
     cloudCatalog,
+    cloudCatalogLoaded,
     syncSingleProductToCloudCatalog,
     deleteProductsFromCloudCatalog,
     syncCategoriesToCloud,
@@ -1518,6 +1714,8 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   } = useFirebase();
   const [sqlProducts, setSqlProducts] = useState<Record<string, unknown>[]>([]);
   const [stockRevision, setStockRevision] = useState(0);
+  const [featuredFilter, setFeaturedFilter] = useState<'all' | 'featured' | 'standard'>('all');
+  const [togglingFeaturedSku, setTogglingFeaturedSku] = useState<string | null>(null);
 
   const [shippingMode, setShippingMode] = useState<'free' | 'distance' | 'flat'>(() =>
     settings.shipping_mode === 'flat'
@@ -1568,6 +1766,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   const [savingProduct, setSavingProduct] = useState(false);
   const [description, setDescription] = useState('');
 
+  const cloudCatalogRef = useRef(cloudCatalog);
+  cloudCatalogRef.current = cloudCatalog;
+
   const resolveBestImageForProduct = (p: Record<string, unknown>): string => {
     const raw = String(p.primary_image || '').trim();
     if (raw && !raw.startsWith('/uploads/')) return raw;
@@ -1578,7 +1779,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     if (vaultMatch?.primaryImageUrl && !vaultMatch.primaryImageUrl.startsWith('/uploads/')) {
       return vaultMatch.primaryImageUrl;
     }
-    const cloudMatch = cloudCatalog.find(
+    const cloudMatch = cloudCatalogRef.current.find(
       (c) => c.sku.toUpperCase() === skuUpper || c.productId === deriveProductDocId(String(p.id ?? ''))
     );
     if (cloudMatch?.primaryImageUrl && !cloudMatch.primaryImageUrl.startsWith('/uploads/')) {
@@ -1591,11 +1792,69 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     apiFetch<Record<string, unknown>[]>('/api/admin/products')
       .then((rows) => {
         if (!Array.isArray(rows)) return;
+        const cloudBySku = new Map(cloudCatalogRef.current.map((c) => [c.sku.trim().toUpperCase(), c]));
+        const dirtyMap = getAdminProductDirtyMap();
+        const adminStockMap = getAdminStockOverrides();
+        const adminFeaturedMap = getAdminFeaturedOverrides();
         const healed = rows.map((r) => {
+          const skuUpper = String(r.sku || '').trim().toUpperCase();
           const bestImg = resolveBestImageForProduct(r);
-          return bestImg && bestImg !== String(r.primary_image || '')
-            ? { ...r, primary_image: bestImg }
-            : r;
+          const cloudMatch = skuUpper ? cloudBySku.get(skuUpper) : undefined;
+          const hasDirty = Boolean(
+            skuUpper &&
+              (skuUpper in dirtyMap) &&
+              (!cloudMatch?.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)
+          );
+          const ovr = skuUpper ? adminStockMap[skuUpper] : undefined;
+          const fOvr = skuUpper ? adminFeaturedMap[skuUpper] : undefined;
+          const useOvr = Boolean(ovr && (!cloudMatch?.updatedAtMs || ovr.updatedAt >= cloudMatch.updatedAtMs));
+          const useFeaturedOvr = Boolean(
+            fOvr && (!cloudMatch?.updatedAtMs || fOvr.updatedAt >= cloudMatch.updatedAtMs)
+          );
+          const parsedCloudCats = cloudMatch
+            ? (cloudMatch.categoryIdsCsv || '')
+                .split(',')
+                .map(Number)
+                .filter((n) => Number.isInteger(n) && n > 0)
+            : [];
+          return {
+            ...r,
+            ...(bestImg && bestImg !== String(r.primary_image || '') ? { primary_image: bestImg } : {}),
+            ...(cloudMatch && !hasDirty
+              ? {
+                  name: cloudMatch.name || r.name,
+                  slug: cloudMatch.slug || r.slug,
+                  brand_id: cloudMatch.brandId || r.brand_id,
+                  brand_name: cloudMatch.brandName || r.brand_name,
+                  category_id: cloudMatch.categoryId || parsedCloudCats[0] || r.category_id,
+                  category_ids: parsedCloudCats.length > 0 ? parsedCloudCats : r.category_ids,
+                  category_name: cloudMatch.categoryName || r.category_name,
+                  model: cloudMatch.model ?? r.model,
+                  description: cloudMatch.description ?? r.description,
+                  warranty_info: cloudMatch.warrantyInfo ?? r.warranty_info,
+                  price_centavos: cloudMatch.priceCentavos > 0 ? cloudMatch.priceCentavos : r.price_centavos,
+                  sale_price_centavos: cloudMatch.salePriceCentavos > 0 ? cloudMatch.salePriceCentavos : null,
+                  stock_qty: cloudMatch.stockQty,
+                  status: cloudMatch.status,
+                  is_featured: cloudMatch.isFeatured ? 1 : 0,
+                  primary_image:
+                    cloudMatch.primaryImageUrl && !cloudMatch.primaryImageUrl.startsWith('/uploads/')
+                      ? cloudMatch.primaryImageUrl
+                      : bestImg || r.primary_image,
+                }
+              : {}),
+            ...(useOvr && ovr
+              ? {
+                  stock_qty: ovr.stockQty,
+                  status: ovr.status,
+                }
+              : {}),
+            ...(useFeaturedOvr && fOvr
+              ? {
+                  is_featured: fOvr.isFeatured ? 1 : 0,
+                }
+              : {}),
+          };
         });
         setSqlProducts(healed);
         upsertAdminCatalogVault(healed);
@@ -1605,11 +1864,25 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
 
   const products = useMemo(() => {
     const deletedMap = getCatalogDeletedMap();
+    const dirtyMap = getAdminProductDirtyMap();
     const adminStockMap = getAdminStockOverrides();
+    const adminFeaturedMap = getAdminFeaturedOverrides();
+    const cloudSyncedActive = cloudCatalogLoaded && cloudCatalog.length > 0;
+    const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
     const bySku = new Map<string, Record<string, unknown>>();
     for (const p of sqlProducts) {
       const skuUpper = String(p.sku || '').trim().toUpperCase();
-      if (skuUpper) bySku.set(skuUpper, p);
+      if (!skuUpper) continue;
+      const docKey = deriveProductDocId(String(p.id));
+      const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
+      if ((docKey in deletedMap) || (skuKey in deletedMap)) continue;
+      const cloudMatch = cloudBySku.get(skuUpper);
+      const hasDirty = Boolean(
+        (skuUpper in dirtyMap) &&
+          (!cloudMatch?.updatedAtMs || dirtyMap[skuUpper] >= cloudMatch.updatedAtMs)
+      );
+      if (cloudSyncedActive && !cloudMatch && !hasDirty) continue;
+      bySku.set(skuUpper, p);
     }
     for (const c of cloudCatalog) {
       const docKey = deriveProductDocId(c.productId || c.id);
@@ -1617,7 +1890,21 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       const skuKey = `sku_${deriveProductDocId(skuUpper)}`;
       if ((docKey in deletedMap) || (skuKey in deletedMap)) continue;
       const existingSql = skuUpper ? bySku.get(skuUpper) : undefined;
+      const hasDirty = Boolean(
+        skuUpper &&
+          (skuUpper in dirtyMap) &&
+          (!c.updatedAtMs || dirtyMap[skuUpper] >= c.updatedAtMs)
+      );
+      const numericId = Number(c.productId);
+      const parsedIds = (c.categoryIdsCsv || '')
+        .split(',')
+        .map((n) => Number(n.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0);
       if (existingSql) {
+        if (hasDirty) {
+          bySku.set(skuUpper, { ...existingSql, cloud_id: c.productId });
+          continue;
+        }
         const bestImg =
           c.primaryImageUrl && !c.primaryImageUrl.startsWith('/uploads/')
             ? c.primaryImageUrl
@@ -1625,20 +1912,25 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         bySku.set(skuUpper, {
           ...existingSql,
           cloud_id: c.productId,
+          name: c.name || existingSql.name,
+          slug: c.slug || existingSql.slug,
+          brand_id: c.brandId || existingSql.brand_id,
+          brand_name: c.brandName || existingSql.brand_name,
+          category_id: c.categoryId || parsedIds[0] || existingSql.category_id,
+          category_ids: parsedIds.length > 0 ? parsedIds : existingSql.category_ids,
+          category_name: c.categoryName || existingSql.category_name,
+          model: c.model ?? existingSql.model,
+          description: c.description ?? existingSql.description,
+          warranty_info: c.warrantyInfo ?? existingSql.warranty_info,
           stock_qty: c.stockQty,
           status: c.status,
+          is_featured: c.isFeatured ? 1 : 0,
           price_centavos: c.priceCentavos > 0 ? c.priceCentavos : existingSql.price_centavos,
-          sale_price_centavos:
-            c.salePriceCentavos > 0 ? c.salePriceCentavos : existingSql.sale_price_centavos,
+          sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
           primary_image: bestImg,
         });
         continue;
       }
-      const numericId = Number(c.productId);
-      const parsedIds = (c.categoryIdsCsv || '')
-        .split(',')
-        .map((n) => Number(n.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0);
       bySku.set(skuUpper || c.productId, {
         id: Number.isFinite(numericId) && numericId > 0 ? numericId : c.productId,
         cloud_id: c.productId,
@@ -1662,24 +1954,33 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       });
     }
 
+    const cloudUpdatedBySku = new Map(
+      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c.updatedAtMs || 0])
+    );
     for (const [skuKey, entry] of bySku.entries()) {
       const ovr = adminStockMap[skuKey];
-      if (!ovr) continue;
+      const fOvr = adminFeaturedMap[skuKey];
+      const cloudTs = cloudUpdatedBySku.get(skuKey) || 0;
+      const useStock = Boolean(ovr && (!cloudTs || ovr.updatedAt >= cloudTs));
+      const useFeatured = Boolean(fOvr && (!cloudTs || fOvr.updatedAt >= cloudTs));
+      if (!useStock && !useFeatured) continue;
       const curStatus = String(entry.status || 'Active');
       const nextStatus =
-        curStatus === 'Inactive'
-          ? 'Inactive'
-          : ovr.stockQty <= 0
-          ? 'Out of Stock'
-          : 'Active';
+        useStock && ovr
+          ? curStatus === 'Inactive'
+            ? 'Inactive'
+            : ovr.stockQty <= 0
+            ? 'Out of Stock'
+            : 'Active'
+          : curStatus;
       bySku.set(skuKey, {
         ...entry,
-        stock_qty: ovr.stockQty,
-        status: nextStatus,
+        ...(useStock && ovr ? { stock_qty: ovr.stockQty, status: nextStatus } : {}),
+        ...(useFeatured && fOvr ? { is_featured: fOvr.isFeatured ? 1 : 0 } : {}),
       });
     }
     return Array.from(bySku.values());
-  }, [sqlProducts, cloudCatalog, stockRevision]);
+  }, [sqlProducts, cloudCatalog, cloudCatalogLoaded, stockRevision]);
 
   useEffect(() => {
     load();
@@ -1746,11 +2047,26 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         ...shippingPayload,
       };
       saveAdminSettingsVault(mergedSnapshot);
+      markSettingsPendingCloudSync(true);
+      let syncedCloud = false;
+      let cloudErrText = '';
       if (isBootstrapAdmin) {
-        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
+        try {
+          syncedCloud = await syncStoreContactToCloud(mergedSnapshot);
+          if (syncedCloud) markSettingsPendingCloudSync(false);
+        } catch (cloudErr: unknown) {
+          cloudErrText = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync error';
+        }
       }
       await refreshSettings();
-      notify('Shipping fee settings saved.', 'success');
+      broadcastLiveSync(['settings', 'payments'], 'admin');
+      if (syncedCloud) {
+        notify('Shipping fee settings saved & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin) {
+        notify(`Saved locally, but Cloud DB sync failed: ${cloudErrText || 'Please try again.'}`, 'info');
+      } else {
+        notify('Shipping saved locally only. Click "Connect Cloud DB" to sync other devices.', 'info');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to save shipping settings.', 'error');
     } finally {
@@ -1956,7 +2272,10 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       }
 
       clearCatalogDeletedTombstone(savedId, cleanSku);
+      clearLocalStockOverride(cleanSku);
       setAdminStockOverride(cleanSku, normalizedStockQty, effectiveStatus);
+      setAdminFeaturedOverride(cleanSku, isFeatured);
+      markAdminProductDirty(cleanSku);
 
       const vaultRecord = {
         id: savedId,
@@ -1996,23 +2315,42 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       });
 
       let syncedToCloud = false;
+      let cloudSyncError = '';
       if (isBootstrapAdmin && vaultEntries[0]) {
         const cloudInput = editingCloudId
           ? { ...vaultEntries[0], productId: editingCloudId }
           : vaultEntries[0];
-        syncedToCloud = await syncSingleProductToCloudCatalog(cloudInput).catch(() => false);
+        try {
+          syncedToCloud = await syncSingleProductToCloudCatalog(cloudInput);
+          if (syncedToCloud) clearAdminProductDirty(cleanSku);
+        } catch (cloudErr: unknown) {
+          cloudSyncError = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+        }
       }
 
-      if (!savedInSql && !syncedToCloud) {
-        throw new Error(sqlErrorMsg || 'Unable to save product to local or cloud database.');
+      if (!savedInSql && !syncedToCloud && isBootstrapAdmin) {
+        throw new Error(cloudSyncError || sqlErrorMsg || 'Unable to save product to local or cloud database.');
       }
 
-      notify(
-        editingId || editingCloudId
-          ? 'Product and stock updated.'
-          : 'Product created and saved.',
-        'success'
-      );
+      broadcastLiveSync(['products', 'inventory'], 'admin');
+      if (syncedToCloud) {
+        notify(
+          editingId || editingCloudId
+            ? 'Product updated & synced to all devices.'
+            : 'Product created & synced to all devices.',
+          'success'
+        );
+      } else if (isBootstrapAdmin) {
+        notify(
+          `Saved locally, but Cloud DB sync failed: ${cloudSyncError || 'Check connection and retry.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          'Saved on this device only. Click "Connect Cloud DB" above to sync to Customer & Staff devices.',
+          'info'
+        );
+      }
 
       setCatPickerOpen(false);
       setModalOpen(false);
@@ -2045,16 +2383,105 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         }
       }
       const deletedKeys = markCatalogDeletedInVault(keyId, deletedSku);
-      if (isBootstrapAdmin && deletedKeys.length > 0) {
-        await deleteProductsFromCloudCatalog(deletedKeys).catch(() => {});
-        clearPendingCatalogCloudDeletes(deletedKeys);
+      if (p.cloud_id && !deletedKeys.includes(String(p.cloud_id))) {
+        deletedKeys.push(String(p.cloud_id));
       }
-      notify(msg, 'info');
+      let cloudDeleted = false;
+      let cloudErrText = '';
+      if (isBootstrapAdmin && deletedKeys.length > 0) {
+        try {
+          await deleteProductsFromCloudCatalog(deletedKeys);
+          clearPendingCatalogCloudDeletes(deletedKeys);
+          cloudDeleted = true;
+        } catch (cloudErr: unknown) {
+          cloudErrText = cloudErr instanceof Error ? cloudErr.message : 'Cloud delete failed';
+        }
+      }
+      broadcastLiveSync(['products', 'inventory'], 'admin');
+      if (cloudDeleted) {
+        notify(`${msg} Synced across all devices.`, 'info');
+      } else if (isBootstrapAdmin) {
+        notify(`${msg} (Cloud DB delete queued: ${cloudErrText || 'pending retry'})`, 'info');
+      } else {
+        notify('Deleted on this device only. Connect Cloud DB to remove from all devices.', 'info');
+      }
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete product.', 'error');
     } finally {
       setDeletingProductId(null);
+    }
+  };
+
+  const handleToggleFeatured = async (p: Record<string, unknown>) => {
+    const skuUpper = String(p.sku || '').trim().toUpperCase();
+    if (!skuUpper || togglingFeaturedSku === skuUpper) return;
+    const nextFeatured = Number(p.is_featured) !== 1;
+    setTogglingFeaturedSku(skuUpper);
+
+    try {
+      setAdminFeaturedOverride(skuUpper, nextFeatured);
+      markAdminProductDirty(skuUpper);
+      const updatedRecord = {
+        ...p,
+        is_featured: nextFeatured ? 1 : 0,
+      };
+      const vaultEntries = upsertAdminCatalogVault([updatedRecord]);
+      setSqlProducts((prev) =>
+        prev.map((row) =>
+          String(row.sku || '').trim().toUpperCase() === skuUpper
+            ? { ...row, is_featured: nextFeatured ? 1 : 0 }
+            : row
+        )
+      );
+
+      const numId = Number(p.id);
+      let savedInSql = false;
+      try {
+        await apiFetch(`/api/admin/products/${Number.isFinite(numId) && numId > 0 ? numId : 0}/featured`, {
+          method: 'PATCH',
+          body: JSON.stringify({ isFeatured: nextFeatured, sku: skuUpper }),
+        });
+        savedInSql = true;
+      } catch {
+        // serverless fallback handled via catalog vault & cloud sync
+      }
+
+      let syncedToCloud = false;
+      let cloudErrText = '';
+      if (isBootstrapAdmin && vaultEntries[0]) {
+        const cloudInput = p.cloud_id
+          ? { ...vaultEntries[0], productId: String(p.cloud_id) }
+          : vaultEntries[0];
+        try {
+          syncedToCloud = await syncSingleProductToCloudCatalog(cloudInput);
+          if (syncedToCloud) clearAdminProductDirty(skuUpper);
+        } catch (cloudErr: unknown) {
+          cloudErrText = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+        }
+      }
+
+      if (!savedInSql && !syncedToCloud && isBootstrapAdmin) {
+        throw new Error(cloudErrText || 'Unable to save featured status.');
+      }
+
+      broadcastLiveSync(['products'], 'admin');
+      if (syncedToCloud) {
+        notify(
+          nextFeatured
+            ? `${String(p.name)} is now Featured across all devices.`
+            : `Removed ${String(p.name)} from Featured across all devices.`,
+          'success'
+        );
+      } else if (isBootstrapAdmin) {
+        notify(`Updated locally, but Cloud DB sync failed: ${cloudErrText || 'Retry shortly.'}`, 'info');
+      } else {
+        notify('Updated on this device only. Click "Connect Cloud DB" above to sync other devices.', 'info');
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to update featured status.', 'error');
+    } finally {
+      setTogglingFeaturedSku(null);
     }
   };
 
@@ -2066,18 +2493,16 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     setCatModalOpen(true);
   };
 
-  const syncLatestCategoriesIfBootstrap = async () => {
-    if (!isBootstrapAdmin) return;
-    try {
-      const latest = await apiFetch<
-        Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
-      >('/api/categories');
-      if (Array.isArray(latest) && latest.length > 0) {
-        await syncCategoriesToCloud(latest).catch(() => 0);
-      }
-    } catch {
-      // ignore cloud sync transient error
+  const syncLatestCategoriesIfBootstrap = async (): Promise<boolean> => {
+    if (!isBootstrapAdmin) return false;
+    const latest = await apiFetch<
+      Array<{ id: number; parent_group: string; name: string; slug: string; product_count?: number }>
+    >('/api/categories');
+    if (Array.isArray(latest) && latest.length > 0) {
+      const count = await syncCategoriesToCloud(latest);
+      return count > 0;
     }
+    return false;
   };
 
   const handleCreateCategory = async (e: React.FormEvent) => {
@@ -2094,12 +2519,33 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         }
       );
       await refreshCategories();
-      await syncLatestCategoriesIfBootstrap();
+      let cloudSynced = false;
+      let cloudErrMsg = '';
+      if (isBootstrapAdmin) {
+        try {
+          cloudSynced = await syncLatestCategoriesIfBootstrap();
+        } catch (cloudErr: unknown) {
+          cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+        }
+      }
+      broadcastLiveSync(['products'], 'admin');
       if (modalOpen) {
         setCategoryIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
       }
       setNewCatName('');
-      notify(`Added category "${created.name}".`, 'success');
+      if (cloudSynced) {
+        notify(`Added category "${created.name}" & synced to all devices.`, 'success');
+      } else if (isBootstrapAdmin) {
+        notify(
+          `Added category "${created.name}" locally, but Cloud DB sync failed: ${cloudErrMsg || 'Check connection.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          `Added category "${created.name}" on this device only. Connect Cloud DB above to sync across devices.`,
+          'info'
+        );
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to add category.', 'error');
     } finally {
@@ -2117,10 +2563,31 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         body: JSON.stringify({ name: trimmed, parentGroup: editingCatGroup }),
       });
       await refreshCategories();
-      await syncLatestCategoriesIfBootstrap();
+      let cloudSynced = false;
+      let cloudErrMsg = '';
+      if (isBootstrapAdmin) {
+        try {
+          cloudSynced = await syncLatestCategoriesIfBootstrap();
+        } catch (cloudErr: unknown) {
+          cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+        }
+      }
+      broadcastLiveSync(['products'], 'admin');
       load();
       setEditingCatId(null);
-      notify('Category updated.', 'success');
+      if (cloudSynced) {
+        notify('Category updated & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin) {
+        notify(
+          `Category updated locally, but Cloud DB sync failed: ${cloudErrMsg || 'Check connection.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          'Category updated on this device only. Connect Cloud DB above to sync across devices.',
+          'info'
+        );
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to update category.', 'error');
     } finally {
@@ -2136,16 +2603,32 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         method: 'DELETE',
       });
       await refreshCategories();
+      let cloudDeleted = false;
+      let cloudErrMsg = '';
       if (isBootstrapAdmin) {
-        await deleteCategoryFromCloud(cid).catch(() => {});
+        try {
+          await deleteCategoryFromCloud(cid);
+          cloudDeleted = true;
+        } catch (cloudErr: unknown) {
+          cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud delete failed';
+        }
       }
+      broadcastLiveSync(['products'], 'admin');
       setCategoryIds((prev) => {
         const next = prev.filter((id) => id !== cid);
         if (next.length > 0) return next;
         const fallback = categories.find((c) => c.id !== cid);
         return fallback ? [fallback.id] : [];
       });
-      notify(res.message, 'info');
+      if (cloudDeleted) {
+        notify(`${res.message} Synced to all devices.`, 'info');
+      } else if (isBootstrapAdmin && cloudErrMsg) {
+        notify(`${res.message} (Cloud DB sync error: ${cloudErrMsg})`, 'info');
+      } else if (!isBootstrapAdmin) {
+        notify(`${res.message} (This device only — connect Cloud DB above to sync.)`, 'info');
+      } else {
+        notify(res.message, 'info');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to delete category.', 'error');
     } finally {
@@ -2161,11 +2644,18 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
       )
   );
 
-  const filtered = products.filter(
-    (p) =>
+  const featuredCount = products.filter((p) => Number(p.is_featured) === 1).length;
+  const standardCount = products.length - featuredCount;
+
+  const filtered = products.filter((p) => {
+    const matchesSearch =
       String(p.name).toLowerCase().includes(searchFilter.toLowerCase()) ||
-      String(p.sku).toLowerCase().includes(searchFilter.toLowerCase())
-  );
+      String(p.sku).toLowerCase().includes(searchFilter.toLowerCase());
+    if (!matchesSearch) return false;
+    if (featuredFilter === 'featured') return Number(p.is_featured) === 1;
+    if (featuredFilter === 'standard') return Number(p.is_featured) !== 1;
+    return true;
+  });
 
   return (
     <div className="space-y-6">
@@ -2336,16 +2826,65 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         )}
       </form>
 
+      {/* Featured Filter & Sync Summary Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0F131C] border border-white/10 rounded-xl px-4 py-3">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#07090E] border border-white/10 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setFeaturedFilter('all')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+              featuredFilter === 'all'
+                ? 'bg-[#0088FF] text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            All Products ({products.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFeaturedFilter('featured')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 tabular-nums ${
+              featuredFilter === 'featured'
+                ? 'bg-[#0088FF] text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Star className="w-3 h-3 shrink-0" />
+            <span>Featured ({featuredCount})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setFeaturedFilter('standard')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+              featuredFilter === 'standard'
+                ? 'bg-[#0088FF] text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            Standard ({standardCount})
+          </button>
+        </div>
+        <p className="text-xs text-slate-400 tabular-nums">
+          <span className="text-slate-200 font-medium">{featuredCount}</span> featured{' '}
+          {featuredCount === 1 ? 'product' : 'products'} prioritized first on Customer Catalog
+        </p>
+      </div>
+
       {/* Mobile, Tablet & Compact Laptop Stacked Product Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.length === 0 ? (
           <div className="md:col-span-2 bg-[#0F131C] border border-white/10 rounded-xl p-6 text-center text-xs text-slate-400">
             {products.length === 0
               ? 'No products yet. Tap Add Product to create your first listing.'
-              : 'No products match your search.'}
+              : featuredFilter === 'featured'
+              ? 'No featured products yet. Click Set Featured on any product to highlight it.'
+              : 'No products match your filter.'}
           </div>
         ) : (
           filtered.map((p, idx) => {
+            const skuUpper = String(p.sku || '').trim().toUpperCase();
+            const isProdFeatured = Number(p.is_featured) === 1;
+            const isTogglingFeatured = togglingFeaturedSku === skuUpper;
             const rowKey = String(p.cloud_id || p.sku || p.id || idx);
             const itemDeleteKey =
               Number.isFinite(Number(p.id)) && Number(p.id) > 0
@@ -2369,9 +2908,6 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     <p className="font-mono text-[11px] text-slate-400">{String(p.sku)}</p>
                     <p className="font-semibold text-white line-clamp-2 leading-snug">
                       {String(p.name)}
-                      {Number(p.is_featured) === 1 && (
-                        <span className="ml-1.5 text-[10px] text-[#0088FF]">Featured</span>
-                      )}
                     </p>
                     <p className="text-[11px] text-slate-400 line-clamp-2">{String(p.category_name)}</p>
                   </div>
@@ -2389,8 +2925,21 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      disabled={isTogglingFeatured}
+                      onClick={() => void handleToggleFeatured(p)}
+                      className={`px-2.5 py-1.5 rounded border font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
+                        isProdFeatured
+                          ? 'border-[#0088FF]/50 bg-[#0088FF]/15 text-[#66B8FF] hover:bg-[#0088FF]/25'
+                          : 'border-white/15 text-slate-300 hover:text-white hover:bg-white/5'
+                      }`}
+                    >
+                      <Star className={`w-3 h-3 shrink-0 ${isProdFeatured ? 'fill-[#0088FF] text-[#0088FF]' : ''}`} />
+                      <span>{isTogglingFeatured ? 'Saving...' : isProdFeatured ? 'Featured' : 'Set Featured'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openEdit(p)}
-                      className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium"
+                      className="px-3 py-1.5 rounded border border-[#0088FF]/45 text-[#0088FF] hover:bg-[#0088FF]/10 font-medium whitespace-nowrap"
                     >
                       Edit
                     </button>
@@ -2398,7 +2947,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                       type="button"
                       disabled={deletingProductId === itemDeleteKey}
                       onClick={() => void handleDeleteProduct(p)}
-                      className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium disabled:opacity-50"
+                      className="px-3 py-1.5 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10 font-medium disabled:opacity-50 whitespace-nowrap"
                     >
                       {deletingProductId === itemDeleteKey ? 'Deleting...' : 'Delete'}
                     </button>
@@ -2421,20 +2970,26 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
               <th className="py-3 px-4 text-right">Price</th>
               <th className="py-3 px-4 text-right">Stock</th>
               <th className="py-3 px-4">Status</th>
+              <th className="py-3 px-4">Featured</th>
               <th className="py-3 px-4 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-white/8">
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={8} className="py-10 px-4 text-center text-slate-400">
+                <td colSpan={9} className="py-10 px-4 text-center text-slate-400">
                   {products.length === 0
                     ? 'No products yet. Click Add Product to create your first listing.'
-                    : 'No products match your search.'}
+                    : featuredFilter === 'featured'
+                    ? 'No featured products yet. Click Set Featured on any row to feature it.'
+                    : 'No products match your filter.'}
                 </td>
               </tr>
             ) : (
               filtered.map((p, idx) => {
+                const skuUpper = String(p.sku || '').trim().toUpperCase();
+                const isProdFeatured = Number(p.is_featured) === 1;
+                const isTogglingFeatured = togglingFeaturedSku === skuUpper;
                 const rowKey = String(p.cloud_id || p.sku || p.id || idx);
                 const itemDeleteKey =
                   Number.isFinite(Number(p.id)) && Number(p.id) > 0
@@ -2453,12 +3008,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                       </div>
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-300">{String(p.sku)}</td>
-                    <td className="py-3 px-4 font-medium text-white">
-                      {String(p.name)}
-                      {Number(p.is_featured) === 1 && (
-                        <span className="ml-2 text-[11px] text-[#0088FF]">Featured</span>
-                      )}
-                    </td>
+                    <td className="py-3 px-4 font-medium text-white">{String(p.name)}</td>
                     <td className="py-3 px-4 text-slate-400 max-w-[220px]">{String(p.category_name)}</td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
                       {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
@@ -2466,7 +3016,22 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
                       {String(p.stock_qty ?? 0)}
                     </td>
-                    <td className="py-3 px-4 text-slate-200">{String(p.status)}</td>
+                    <td className="py-3 px-4 text-slate-200 whitespace-nowrap">{String(p.status)}</td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={isTogglingFeatured}
+                        onClick={() => void handleToggleFeatured(p)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 ${
+                          isProdFeatured
+                            ? 'border-[#0088FF]/50 bg-[#0088FF]/15 text-[#66B8FF] hover:bg-[#0088FF]/25'
+                            : 'border-white/15 text-slate-300 hover:text-white hover:bg-white/5'
+                        }`}
+                      >
+                        <Star className={`w-3 h-3 shrink-0 ${isProdFeatured ? 'fill-[#0088FF] text-[#0088FF]' : ''}`} />
+                        <span>{isTogglingFeatured ? 'Saving...' : isProdFeatured ? 'Featured' : 'Set Featured'}</span>
+                      </button>
+                    </td>
                     <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
                       <button onClick={() => openEdit(p)} className="text-[#0088FF] hover:underline">
                         Edit
@@ -2859,13 +3424,13 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="flex items-center gap-2 text-xs text-slate-300">
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={isFeatured}
                   onChange={(e) => setIsFeatured(e.target.checked)}
                 />
-                Feature on Storefront Homepage
+                Featured Product (Shown First in Customer Catalog)
               </label>
               <div className="flex items-center gap-2">
                 <button
@@ -3102,8 +3667,8 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   const {
     isBootstrapAdmin,
     cloudCatalog,
+    cloudCatalogLoaded,
     cloudInventoryLogs,
-    loginWithGoogle,
     adjustCatalogStockInCloud,
   } = useFirebase();
   const [sqlData, setSqlData] = useState<{
@@ -3111,7 +3676,6 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     logs: Record<string, unknown>[];
   }>({ stockList: [], logs: [] });
   const [stockRevision, setStockRevision] = useState(0);
-  const [connectingCloud, setConnectingCloud] = useState(false);
   const [adjustTarget, setAdjustTarget] = useState<Record<string, unknown> | null>(null);
   const [actionType, setActionType] = useState<'in' | 'out' | 'set'>('in');
   const [quantity, setQuantity] = useState('5');
@@ -3130,22 +3694,57 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
   useLiveSync(['inventory', 'products'], load);
 
   const data = useMemo(() => {
+    const deletedMap = getCatalogDeletedMap();
+    const dirtyMap = getAdminProductDirtyMap();
     const adminStockMap = getAdminStockOverrides();
+    const cloudSyncedActive = cloudCatalogLoaded && cloudCatalog.length > 0;
+    const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
     const stockMap = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
       const key = String(s.sku || s.id || '').trim().toUpperCase();
-      if (key) stockMap.set(key, s);
+      if (!key) continue;
+      const docKey = deriveProductDocId(String(s.id));
+      const skuKey = `sku_${deriveProductDocId(key)}`;
+      if ((docKey in deletedMap) || (skuKey in deletedMap)) continue;
+      const cloudMatch = cloudBySku.get(key);
+      const hasDirty = Boolean(
+        (key in dirtyMap) &&
+          (!cloudMatch?.updatedAtMs || dirtyMap[key] >= cloudMatch.updatedAtMs)
+      );
+      if (cloudSyncedActive && !cloudMatch && !hasDirty) continue;
+      stockMap.set(key, s);
     }
     for (const c of cloudCatalog) {
+      const docKey = deriveProductDocId(c.productId || c.id);
       const key = String(c.sku || c.productId || '').trim().toUpperCase();
-      if (!key) continue;
+      const skuKey = `sku_${deriveProductDocId(key)}`;
+      if (!key || (docKey in deletedMap) || (skuKey in deletedMap)) continue;
       const existingSql = stockMap.get(key);
+      const hasDirty = Boolean(
+        (key in dirtyMap) &&
+          (!c.updatedAtMs || dirtyMap[key] >= c.updatedAtMs)
+      );
       if (existingSql) {
+        if (hasDirty) {
+          stockMap.set(key, { ...existingSql, cloud_id: c.productId });
+          continue;
+        }
         stockMap.set(key, {
           ...existingSql,
           cloud_id: c.productId,
+          name: c.name || existingSql.name,
+          category_id: c.categoryId || existingSql.category_id,
+          category_name: c.categoryName || existingSql.category_name,
+          brand_id: c.brandId || existingSql.brand_id,
+          brand_name: c.brandName || existingSql.brand_name,
+          price_centavos: c.priceCentavos > 0 ? c.priceCentavos : existingSql.price_centavos,
+          sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
           stock_qty: c.stockQty,
           status: c.status,
+          primary_image:
+            c.primaryImageUrl && !c.primaryImageUrl.startsWith('/uploads/')
+              ? c.primaryImageUrl
+              : existingSql.primary_image,
         });
         continue;
       }
@@ -3168,9 +3767,13 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       });
     }
 
+    const cloudUpdatedBySku = new Map(
+      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c.updatedAtMs || 0])
+    );
     for (const [skuKey, entry] of stockMap.entries()) {
       const ovr = adminStockMap[skuKey];
-      if (!ovr) continue;
+      const cloudTs = cloudUpdatedBySku.get(skuKey) || 0;
+      if (!ovr || (cloudTs > 0 && ovr.updatedAt < cloudTs)) continue;
       const curStatus = String(entry.status || 'Active');
       stockMap.set(skuKey, {
         ...entry,
@@ -3210,7 +3813,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         String(b.created_at || '').localeCompare(String(a.created_at || ''))
       ),
     };
-  }, [sqlData, cloudCatalog, cloudInventoryLogs, stockRevision]);
+  }, [sqlData, cloudCatalog, cloudCatalogLoaded, cloudInventoryLogs, stockRevision]);
 
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3255,7 +3858,19 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     }
 
     if (sku) {
-      setAdminStockOverride(sku, nextStock, nextStock <= 0 ? 'Out of Stock' : 'Active');
+      clearLocalStockOverride(sku);
+      setAdminStockOverride(sku, nextStock, nextStatus);
+      markAdminProductDirty(sku);
+      upsertAdminCatalogVault([
+        {
+          ...adjustTarget,
+          id: adjustTarget.id as number | string | undefined,
+          sku,
+          name: String(adjustTarget.name || 'Product'),
+          stock_qty: nextStock,
+          status: nextStatus,
+        },
+      ]);
     }
 
     const cloudMatch = cloudCatalog.find(
@@ -3263,21 +3878,30 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         c.sku.toUpperCase() === sku ||
         c.productId === String(adjustTarget.cloud_id || adjustedId)
     );
-    const cloudOk = await adjustCatalogStockInCloud({
-      productId: String(adjustTarget.cloud_id || adjustedId || sku),
-      productName: String(adjustTarget.name || cloudMatch?.name || 'Product'),
-      sku: String(sku || cloudMatch?.sku || ''),
-      changeType,
-      quantityChange: delta,
-      previousStock: prevStock,
-      newStock: nextStock,
-      reason: `Admin inventory ${actionType}: ${prevStock} -> ${nextStock}`,
-      actorName: user?.fullName || 'Admin',
-      actorEmail: user?.email || '',
-      fallbackProduct: cloudMatch ? ({ ...cloudMatch } as Record<string, unknown>) : adjustTarget,
-    }).catch(() => false);
+    let cloudOk = false;
+    let cloudErrText = '';
+    if (isBootstrapAdmin) {
+      try {
+        cloudOk = await adjustCatalogStockInCloud({
+          productId: String(adjustTarget.cloud_id || adjustedId || sku),
+          productName: String(adjustTarget.name || cloudMatch?.name || 'Product'),
+          sku: String(sku || cloudMatch?.sku || ''),
+          changeType,
+          quantityChange: delta,
+          previousStock: prevStock,
+          newStock: nextStock,
+          reason: `Admin inventory ${actionType}: ${prevStock} -> ${nextStock}`,
+          actorName: user?.fullName || 'Admin',
+          actorEmail: user?.email || '',
+          fallbackProduct: cloudMatch ? ({ ...cloudMatch } as Record<string, unknown>) : adjustTarget,
+        });
+        if (cloudOk && sku) clearAdminProductDirty(sku);
+      } catch (cloudErr: unknown) {
+        cloudErrText = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+      }
+    }
 
-    if (sqlOk || cloudOk) {
+    if (sqlOk || cloudOk || sku) {
       setSqlData((prev) => ({
         ...prev,
         stockList: prev.stockList.map((row) =>
@@ -3287,7 +3911,14 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
             : row
         ),
       }));
-      notify('Inventory updated and logged.', 'success');
+      broadcastLiveSync(['inventory', 'products'], 'admin');
+      if (cloudOk) {
+        notify('Inventory updated & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin) {
+        notify(`Stock updated locally, but Cloud DB sync failed: ${cloudErrText || 'Retry shortly.'}`, 'info');
+      } else {
+        notify('Stock saved on this device only. Click "Connect Cloud DB" above to sync other devices.', 'info');
+      }
       setAdjustTarget(null);
       load();
     } else {
@@ -3305,24 +3936,6 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
-        {!isBootstrapAdmin && (
-          <button
-            type="button"
-            disabled={connectingCloud}
-            onClick={() => {
-              setConnectingCloud(true);
-              void loginWithGoogle()
-                .then(() => notify('Google Cloud Sync connected.', 'success'))
-                .catch((err: unknown) =>
-                  notify(err instanceof Error ? err.message : 'Google Cloud Sync cancelled.', 'error')
-                )
-                .finally(() => setConnectingCloud(false));
-            }}
-            className="px-3.5 py-2 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/45 text-xs font-semibold text-[#70BEFF] hover:bg-[#0088FF]/25 disabled:opacity-50"
-          >
-            {connectingCloud ? 'Connecting...' : 'Connect Google Cloud Sync'}
-          </button>
-        )}
       </div>
 
       {/* Mobile, Tablet & Compact Laptop Stacked Inventory Cards */}
@@ -3555,11 +4168,14 @@ function AdminOrdersModule({
   searchFilter: string;
   onOpenTracking: (orderNumber?: string) => void;
 }) {
-  const { notify } = useApp();
+  const { user, notify } = useApp();
   const {
+    isBootstrapAdmin,
+    cloudCatalog,
     cloudOrders,
     reconcileOrdersToCloud,
     updateCloudOrderTracking,
+    adjustCatalogStockInCloud,
   } = useFirebase();
   const [sqlOrders, setSqlOrders] = useState<Record<string, unknown>[]>([]);
   const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
@@ -3620,8 +4236,25 @@ function AdminOrdersModule({
     const orderId = Number(order.id || 0);
     const orderNum = String(order.order_number || '');
     let sqlOk = false;
+    let restoredItems: Array<{
+      productId: number;
+      sku: string;
+      name: string;
+      previousStock: number;
+      newStock: number;
+      quantityChanged: number;
+    }> = [];
     try {
-      await apiFetch(`/api/admin/orders/${orderId > 0 ? orderId : 0}/status`, {
+      const statusRes = await apiFetch<{
+        restoredItems?: Array<{
+          productId: number;
+          sku: string;
+          name: string;
+          previousStock: number;
+          newStock: number;
+          quantityChanged: number;
+        }>;
+      }>(`/api/admin/orders/${orderId > 0 ? orderId : 0}/status`, {
         method: 'PUT',
         body: JSON.stringify({
           orderStatus: nextStatus,
@@ -3629,6 +4262,9 @@ function AdminOrdersModule({
           fallbackOrder: order,
         }),
       });
+      if (Array.isArray(statusRes?.restoredItems)) {
+        restoredItems = statusRes.restoredItems;
+      }
       sqlOk = true;
     } catch {
       sqlOk = false;
@@ -3637,6 +4273,29 @@ function AdminOrdersModule({
       orderStatus: nextStatus,
       fallbackOrder: order,
     });
+    if (isBootstrapAdmin && nextStatus === 'Cancelled' && restoredItems.length > 0) {
+      for (const rItem of restoredItems) {
+        const skuUpper = String(rItem.sku || '').trim().toUpperCase();
+        const cloudMatch = cloudCatalog.find((c) => c.sku.trim().toUpperCase() === skuUpper);
+        if (skuUpper) {
+          setAdminStockOverride(skuUpper, rItem.newStock, rItem.newStock <= 0 ? 'Out of Stock' : 'Active');
+        }
+        await adjustCatalogStockInCloud({
+          productId: cloudMatch?.productId || rItem.productId,
+          productName: cloudMatch?.name || rItem.name,
+          sku: rItem.sku,
+          changeType: 'Return',
+          quantityChange: rItem.quantityChanged,
+          previousStock: rItem.previousStock,
+          newStock: rItem.newStock,
+          reason: `Order Cancelled (${orderNum})`,
+          actorName: user?.fullName || 'Admin',
+          actorEmail: user?.email || '',
+          fallbackProduct: cloudMatch ? ({ ...cloudMatch } as Record<string, unknown>) : undefined,
+        }).catch(() => false);
+      }
+      broadcastLiveSync(['inventory', 'products', 'orders'], 'admin');
+    }
     if (sqlOk || cloudOk) {
       setSqlOrders((prev) =>
         prev.map((row) =>

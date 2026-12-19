@@ -36,7 +36,18 @@ import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase, type CloudOrderRecord } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
 import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
-import { getAdminStockOverrides, setAdminStockOverride } from '../../lib/storeVault.ts';
+import {
+  clearAdminProductDirty,
+  clearLocalStockOverride,
+  deriveProductDocId,
+  getAdminProductDirtyMap,
+  getAdminStockOverrides,
+  getCatalogDeletedMap,
+  markAdminProductDirty,
+  setAdminStockOverride,
+  upsertAdminCatalogVault,
+} from '../../lib/storeVault.ts';
+import { broadcastLiveSync } from '../../lib/liveBroadcast.ts';
 import { BrandLogoMark } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -729,17 +740,28 @@ function StaffOverviewModule({
       cloudOrders
     ).filter((o) => !['Delivered', 'Cancelled', 'Refunded'].includes(String(o.order_status || '')));
 
-    const sqlLowStock = sqlData?.lowStockAlerts || [];
-    const seenSkus = new Set(sqlLowStock.map((s) => String(s.sku || '').toUpperCase()));
-    const cloudLowStock = cloudCatalog
-      .filter((c) => c.stockQty <= 5 && !seenSkus.has(c.sku.toUpperCase()))
-      .map((c) => ({
-        id: c.productId,
-        name: c.name,
-        sku: c.sku,
-        stock_qty: c.stockQty,
-      }));
-    const lowStockAlerts = [...sqlLowStock, ...cloudLowStock];
+    const cloudBySkuStaff = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
+    const lowStockMap = new Map<string, Record<string, unknown>>();
+    for (const s of sqlData?.lowStockAlerts || []) {
+      const skuKey = String(s.sku || s.id || s.name).trim().toUpperCase();
+      const cloudMatch = cloudBySkuStaff.get(skuKey);
+      const effectiveQty = cloudMatch ? Number(cloudMatch.stockQty) : Number(s.stock_qty ?? 0);
+      if (effectiveQty <= 5) {
+        lowStockMap.set(skuKey, { ...s, stock_qty: effectiveQty });
+      }
+    }
+    for (const c of cloudCatalog) {
+      const skuKey = c.sku.trim().toUpperCase();
+      if (c.stockQty <= 5 && !lowStockMap.has(skuKey)) {
+        lowStockMap.set(skuKey, {
+          id: c.productId,
+          name: c.name,
+          sku: c.sku,
+          stock_qty: c.stockQty,
+        });
+      }
+    }
+    const lowStockAlerts = Array.from(lowStockMap.values());
 
     const pendingOrdersCount =
       sqlData && sqlData.activeOrders.length >= cloudOrders.length
@@ -2094,7 +2116,14 @@ function StaffInventoryModule({
   searchFilter: string;
 }) {
   const { notify, user } = useApp();
-  const { cloudCatalog, cloudInventoryLogs, adjustCatalogStockInCloud } = useFirebase();
+  const {
+    cloudCatalog,
+    cloudCatalogLoaded,
+    cloudInventoryLogs,
+    adjustCatalogStockInCloud,
+    isBootstrapAdmin,
+    isActiveCloudStaff,
+  } = useFirebase();
   const [sqlData, setSqlData] = useState<{
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
@@ -2109,20 +2138,63 @@ function StaffInventoryModule({
 
   const data = React.useMemo(() => {
     const adminStockMap = getAdminStockOverrides();
+    const deletedMap = getCatalogDeletedMap();
+    const dirtyMap = getAdminProductDirtyMap();
+    const cloudBySku = new Map(
+      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c])
+    );
+
     const bySku = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
       const sku = String(s.sku || '').trim().toUpperCase();
-      if (sku) bySku.set(sku, s);
+      if (!sku) continue;
+      const docKey = deriveProductDocId(String(s.id ?? sku));
+      const skuKey = `sku_${deriveProductDocId(sku)}`;
+      if (docKey in deletedMap || skuKey in deletedMap) continue;
+      const cloudMatch = cloudBySku.get(sku);
+      const hasDirty = Boolean(
+        sku in dirtyMap &&
+          (!cloudMatch?.updatedAtMs || dirtyMap[sku] >= cloudMatch.updatedAtMs)
+      );
+      if (cloudCatalogLoaded && cloudCatalog.length > 0 && !cloudMatch && !hasDirty) {
+        continue;
+      }
+      bySku.set(sku, s);
     }
+
     for (const c of cloudCatalog) {
       const sku = c.sku.trim().toUpperCase();
       if (!sku) continue;
+      const docKey = deriveProductDocId(c.productId || c.id);
+      const skuKey = `sku_${deriveProductDocId(sku)}`;
+      if (docKey in deletedMap || skuKey in deletedMap) continue;
+
       const existingSql = bySku.get(sku);
+      const hasDirty = Boolean(
+        sku in dirtyMap && (!c.updatedAtMs || dirtyMap[sku] >= c.updatedAtMs)
+      );
+
+      if (existingSql && hasDirty) {
+        bySku.set(sku, {
+          ...existingSql,
+          cloud_product: c,
+        });
+        continue;
+      }
+
       if (existingSql) {
         bySku.set(sku, {
           ...existingSql,
+          name: c.name || existingSql.name,
+          category_id: c.categoryId || existingSql.category_id || 1,
+          category_name: c.categoryName || existingSql.category_name || 'Hardware',
+          brand_id: c.brandId || existingSql.brand_id || 1,
+          brand_name: c.brandName || existingSql.brand_name || 'Davao Tech Bargain',
+          price_centavos: c.priceCentavos > 0 ? c.priceCentavos : existingSql.price_centavos,
+          sale_price_centavos: c.salePriceCentavos > 0 ? c.salePriceCentavos : null,
           stock_qty: c.stockQty,
           status: c.status,
+          primary_image: c.primaryImageUrl || existingSql.primary_image,
           cloud_product: c,
         });
         continue;
@@ -2148,7 +2220,8 @@ function StaffInventoryModule({
 
     for (const [skuKey, entry] of bySku.entries()) {
       const ovr = adminStockMap[skuKey];
-      if (!ovr) continue;
+      const cloudTs = cloudBySku.get(skuKey)?.updatedAtMs || 0;
+      if (!ovr || (cloudTs > 0 && ovr.updatedAt < cloudTs)) continue;
       const curStatus = String(entry.status || 'Active');
       bySku.set(skuKey, {
         ...entry,
@@ -2191,7 +2264,7 @@ function StaffInventoryModule({
       stockList: Array.from(bySku.values()),
       logs: mergedLogs,
     };
-  }, [sqlData, cloudCatalog, cloudInventoryLogs, stockRevision]);
+  }, [sqlData, cloudCatalog, cloudCatalogLoaded, cloudInventoryLogs, stockRevision]);
 
   const load = () => {
     apiFetch<{ stockList: Record<string, unknown>[]; logs: Record<string, unknown>[] }>('/api/staff/inventory')
@@ -2221,7 +2294,7 @@ function StaffInventoryModule({
     target: Record<string, unknown>,
     mode: 'in' | 'out' | 'set',
     rawQty: number
-  ) => {
+  ): Promise<{ syncedToCloud: boolean; cloudError?: string }> => {
     const prevStock = Math.max(0, Number(target.stock_qty ?? 0));
     const qtyVal = Math.max(0, Math.round(rawQty));
     const nextStock =
@@ -2260,25 +2333,49 @@ function StaffInventoryModule({
     }
 
     if (sku) {
-      setAdminStockOverride(sku, nextStock, nextStock <= 0 ? 'Out of Stock' : 'Active');
+      clearLocalStockOverride(sku);
+      setAdminStockOverride(sku, nextStock, nextStatus);
+      markAdminProductDirty(sku);
+      upsertAdminCatalogVault([
+        {
+          ...target,
+          id: target.id as number | string | undefined,
+          sku,
+          name: String(target.name || 'Product'),
+          stock_qty: nextStock,
+          status: nextStatus,
+        },
+      ]);
     }
 
-    const cloudOk = await adjustCatalogStockInCloud({
-      productId: String(target.id || sku || ''),
-      productName: String(target.name || ''),
-      sku,
-      changeType: mode === 'in' ? 'Restock' : 'Adjustment',
-      quantityChange: delta,
-      previousStock: prevStock,
-      newStock: nextStock,
-      reason: mode === 'set' ? 'Staff Exact Stock Count' : mode === 'in' ? 'Staff Restock' : 'Staff Deduction',
-      actorName: user?.fullName || 'Staff',
-      actorEmail: user?.email || '',
-      fallbackProduct: (target.cloud_product as Record<string, unknown> | undefined) || target,
-    }).catch(() => false);
+    const canSyncCloud = Boolean(isBootstrapAdmin || isActiveCloudStaff);
+    let cloudOk = false;
+    let cloudError = '';
+    try {
+      cloudOk = await adjustCatalogStockInCloud({
+        productId: String(target.id || sku || ''),
+        productName: String(target.name || ''),
+        sku,
+        changeType: mode === 'in' ? 'Restock' : 'Adjustment',
+        quantityChange: delta,
+        previousStock: prevStock,
+        newStock: nextStock,
+        reason: mode === 'set' ? 'Staff Exact Stock Count' : mode === 'in' ? 'Staff Restock' : 'Staff Deduction',
+        actorName: user?.fullName || 'Staff',
+        actorEmail: user?.email || '',
+        fallbackProduct: (target.cloud_product as Record<string, unknown> | undefined) || target,
+      });
+      if (cloudOk && sku) {
+        clearAdminProductDirty(sku);
+      }
+    } catch (cloudErr: unknown) {
+      cloudError = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+    }
 
     if (!sqlOk && !cloudOk) {
-      throw new Error('Unable to update stock. Connect Cloud DB Sync or refresh.');
+      throw new Error(
+        cloudError || 'Unable to update stock. Sign in to Cloud DB Sync or refresh.'
+      );
     }
 
     setSqlData((prev) => ({
@@ -2290,6 +2387,11 @@ function StaffInventoryModule({
           : row
       ),
     }));
+    broadcastLiveSync(['inventory', 'products'], 'staff');
+    return {
+      syncedToCloud: cloudOk,
+      cloudError: cloudError || (!canSyncCloud ? 'Cloud DB Sync not connected for this staff session' : undefined),
+    };
   };
 
   const handleAdjust = async (e: React.FormEvent) => {
@@ -2299,8 +2401,20 @@ function StaffInventoryModule({
     );
     if (!target) return;
     try {
-      await performStockAdjustment(target, actionType, Number(quantity));
-      notify('Stock updated and synced.', 'success');
+      const res = await performStockAdjustment(target, actionType, Number(quantity));
+      if (res.syncedToCloud) {
+        notify('Stock updated & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin || isActiveCloudStaff) {
+        notify(
+          `Stock updated locally, but Cloud DB sync failed: ${res.cloudError || 'Check connection.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          'Stock updated on this device only. Sign in with Google Cloud Sync in Staff Settings to sync across devices.',
+          'info'
+        );
+      }
       load();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Stock adjustment failed.', 'error');
@@ -2311,8 +2425,20 @@ function StaffInventoryModule({
     e.preventDefault();
     if (!editTarget) return;
     try {
-      await performStockAdjustment(editTarget, modalAction, Number(modalQty));
-      notify('Stock updated and synced.', 'success');
+      const res = await performStockAdjustment(editTarget, modalAction, Number(modalQty));
+      if (res.syncedToCloud) {
+        notify('Stock updated & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin || isActiveCloudStaff) {
+        notify(
+          `Stock updated locally, but Cloud DB sync failed: ${res.cloudError || 'Check connection.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          'Stock updated on this device only. Sign in with Google Cloud Sync in Staff Settings to sync across devices.',
+          'info'
+        );
+      }
       setEditTarget(null);
       load();
     } catch (err: unknown) {

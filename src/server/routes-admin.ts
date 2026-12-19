@@ -555,6 +555,45 @@ adminRouter.put('/products/:id', requirePermission('products.manage'), (req: Aut
   }
 });
 
+adminRouter.patch('/products/:id/featured', requirePermission('products.manage'), (req: AuthedRequest, res) => {
+  const pid = Number(req.params.id);
+  const skuInput = sanitizeText(req.body?.sku, 60).toUpperCase();
+  const isFeatured = req.body?.isFeatured ? 1 : 0;
+
+  let existing = (
+    Number.isInteger(pid) && pid > 0
+      ? db.prepare('SELECT id, sku FROM products WHERE id = ?').get(pid)
+      : undefined
+  ) as { id: number; sku: string } | undefined;
+
+  if (!existing && skuInput) {
+    existing = db.prepare('SELECT id, sku FROM products WHERE UPPER(sku) = UPPER(?) LIMIT 1').get(skuInput) as
+      | { id: number; sku: string }
+      | undefined;
+  }
+
+  if (!existing) {
+    return res.status(404).json({ error: 'Product not found.' });
+  }
+
+  db.prepare(`UPDATE products SET is_featured = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    isFeatured,
+    existing.id
+  );
+  checkpointDatabase();
+  logAudit(req, 'UPDATE_PRODUCT_FEATURED', 'products', String(existing.id), {
+    sku: existing.sku,
+    isFeatured: Boolean(isFeatured),
+  });
+  emitLiveSync(['products'], { source: 'admin', productId: existing.id });
+  res.json({
+    id: existing.id,
+    sku: existing.sku,
+    isFeatured: Boolean(isFeatured),
+    message: isFeatured ? 'Product marked as Featured.' : 'Product removed from Featured.',
+  });
+});
+
 adminRouter.post('/products/restore', requirePermission('products.manage'), (req: AuthedRequest, res) => {
   const rawItems: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
   if (rawItems.length === 0) {
@@ -624,12 +663,117 @@ adminRouter.post('/products/restore', requirePermission('products.manage'), (req
             );
             healedCount += 1;
           }
-          db.prepare('UPDATE products SET status = ?, updated_at = ? WHERE id = ? AND status != ?').run(
-            targetStatus,
-            nowIso,
-            existing.id,
-            targetStatus
-          );
+          const targetFeatured = item.isFeatured || item.is_featured === 1 ? 1 : 0;
+
+          const curProd = db
+            .prepare(
+              'SELECT name, brand_id, category_id, model, description, warranty_info, price_centavos, sale_price_centavos, status, is_featured FROM products WHERE id = ?'
+            )
+            .get(existing.id) as
+            | {
+                name: string;
+                brand_id: number;
+                category_id: number;
+                model: string;
+                description: string;
+                warranty_info: string;
+                price_centavos: number;
+                sale_price_centavos: number | null;
+                status: string;
+                is_featured: number;
+              }
+            | undefined;
+
+          if (curProd) {
+            const reqBrandId = Number(item.brandId ?? item.brand_id);
+            const brandValid =
+              Number.isInteger(reqBrandId) &&
+              reqBrandId > 0 &&
+              Boolean(db.prepare('SELECT id FROM brands WHERE id = ?').get(reqBrandId));
+            const nextBrandId = brandValid ? reqBrandId : curProd.brand_id;
+
+            const parsedCats = parseCategoryIds({
+              categoryId: item.categoryId ?? item.category_id,
+              categoryIds: item.categoryIds ?? item.category_ids,
+            }).filter((cid) => Boolean(db.prepare('SELECT id FROM categories WHERE id = ?').get(cid)));
+            const nextCategoryId = parsedCats.length > 0 ? parsedCats[0] : curProd.category_id;
+
+            const nextPriceRaw = Number(item.priceCentavos ?? item.price_centavos ?? 0);
+            const nextPrice =
+              Number.isFinite(nextPriceRaw) && nextPriceRaw >= 100
+                ? Math.round(nextPriceRaw)
+                : curProd.price_centavos;
+            const nextSaleRaw = item.salePriceCentavos ?? item.sale_price_centavos;
+            const nextSalePrice =
+              nextSaleRaw !== undefined
+                ? nextSaleRaw !== null && Number(nextSaleRaw) > 0
+                  ? Math.round(Number(nextSaleRaw))
+                  : null
+                : curProd.sale_price_centavos;
+
+            const nextModel =
+              item.model !== undefined ? sanitizeText(item.model, 100) : curProd.model;
+            const nextDesc =
+              item.description !== undefined ? sanitizeText(item.description, 2000) : curProd.description;
+            const rawWarranty = item.warrantyInfo ?? item.warranty_info;
+            const nextWarranty =
+              rawWarranty !== undefined
+                ? sanitizeText(rawWarranty, 160) || curProd.warranty_info
+                : curProd.warranty_info;
+
+            if (
+              curProd.name !== name ||
+              curProd.brand_id !== nextBrandId ||
+              curProd.category_id !== nextCategoryId ||
+              curProd.model !== nextModel ||
+              curProd.description !== nextDesc ||
+              curProd.warranty_info !== nextWarranty ||
+              curProd.price_centavos !== nextPrice ||
+              curProd.sale_price_centavos !== nextSalePrice ||
+              curProd.status !== targetStatus ||
+              curProd.is_featured !== targetFeatured
+            ) {
+              db.prepare(
+                `UPDATE products
+                 SET name = ?, brand_id = ?, category_id = ?, model = ?, description = ?,
+                     warranty_info = ?, price_centavos = ?, sale_price_centavos = ?,
+                     status = ?, is_featured = ?, updated_at = ?
+                 WHERE id = ?`
+              ).run(
+                name,
+                nextBrandId,
+                nextCategoryId,
+                nextModel,
+                nextDesc,
+                nextWarranty,
+                nextPrice,
+                nextSalePrice,
+                targetStatus,
+                targetFeatured,
+                nowIso,
+                existing.id
+              );
+              healedCount += 1;
+            }
+
+            if (parsedCats.length > 0) {
+              const curCatRows = db
+                .prepare('SELECT category_id FROM product_categories WHERE product_id = ? ORDER BY category_id ASC')
+                .all(existing.id) as { category_id: number }[];
+              const curCatSet = curCatRows.map((r) => r.category_id).join(',');
+              const nextCatSet = [...new Set(parsedCats)].sort((a, b) => a - b).join(',');
+              if (curCatSet !== nextCatSet) {
+                db.prepare('DELETE FROM product_categories WHERE product_id = ?').run(existing.id);
+                const insCat = db.prepare(
+                  'INSERT OR IGNORE INTO product_categories (product_id, category_id) VALUES (?, ?)'
+                );
+                for (const cid of parsedCats) {
+                  insCat.run(existing.id, cid);
+                }
+                healedCount += 1;
+              }
+            }
+          }
         }
         if (candidateImage) {
           const curImg = db
@@ -640,7 +784,10 @@ adminRouter.post('/products/restore', requirePermission('products.manage'), (req
               'INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order) VALUES (?, ?, ?, 1, 0)'
             ).run(existing.id, candidateImage, name);
             healedCount += 1;
-          } else if (isLocalUploadMissing(curImg.image_url) && curImg.image_url !== candidateImage) {
+          } else if (
+            (item.syncStock === true && curImg.image_url !== candidateImage && !candidateImage.startsWith('/uploads/')) ||
+            (isLocalUploadMissing(curImg.image_url) && curImg.image_url !== candidateImage)
+          ) {
             db.prepare('UPDATE product_images SET image_url = ?, alt_text = ?, is_primary = 1 WHERE id = ?').run(
               candidateImage,
               name,
@@ -1342,6 +1489,14 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
   const oid = order.id;
 
   const now = new Date().toISOString();
+  const restoredItems: Array<{
+    productId: number;
+    sku: string;
+    name: string;
+    previousStock: number;
+    newStock: number;
+    quantityChanged: number;
+  }> = [];
 
   db.transaction(() => {
     // If cancelling an order whose stock was already deducted (Paid or COD/Cash), restore inventory safely once
@@ -1355,9 +1510,18 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
       (order.payment_status === 'Paid' || hadStockDeduction) &&
       order.order_status !== 'Cancelled'
     ) {
-      const items = db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(oid) as {
+      const items = db
+        .prepare(
+          `SELECT oi.product_id, oi.quantity, p.sku, p.name
+           FROM order_items oi
+           LEFT JOIN products p ON p.id = oi.product_id
+           WHERE oi.order_id = ?`
+        )
+        .all(oid) as {
         product_id: number;
         quantity: number;
+        sku: string | null;
+        name: string | null;
       }[];
       for (const item of items) {
         const inv = db.prepare('SELECT stock_qty FROM inventory WHERE product_id = ?').get(item.product_id) as {
@@ -1386,6 +1550,16 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
           req.authUser!.id,
           oid
         );
+        if (item.sku) {
+          restoredItems.push({
+            productId: item.product_id,
+            sku: item.sku,
+            name: item.name || item.sku,
+            previousStock: inv.stock_qty,
+            newStock: restored,
+            quantityChanged: item.quantity,
+          });
+        }
       }
     }
 
@@ -1437,7 +1611,7 @@ adminRouter.put('/orders/:id/status', requirePermission('orders.manage'), (req: 
     nextStatus === 'Cancelled' ? ['orders', 'inventory', 'products'] : ['orders'],
     { source: 'admin', orderId: oid }
   );
-  res.json({ message: `Order updated to ${nextStatus}.`, orderId: oid });
+  res.json({ message: `Order updated to ${nextStatus}.`, orderId: oid, restoredItems });
 });
 
 adminRouter.put('/orders/:id/shipping', requirePermission('orders.manage'), (req: AuthedRequest, res) => {
@@ -2638,6 +2812,40 @@ adminRouter.put('/inquiries/:id', requirePermission('settings.manage'), (req: Au
   logAudit(req, 'UPDATE_INQUIRY_STATUS', 'support_inquiries', String(id), { status });
   emitLiveSync(['inquiries'], { source: 'admin' });
   res.json({ ok: true });
+});
+
+adminRouter.delete('/audit-logs/:id', requirePermission('settings.manage'), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid audit log ID.' });
+  }
+  const info = db.prepare('DELETE FROM audit_logs WHERE id = ?').run(id);
+  checkpointDatabase();
+  res.json({ ok: true, deleted: info.changes });
+});
+
+adminRouter.post('/audit-logs/bulk-delete', requirePermission('settings.manage'), (req: AuthedRequest, res) => {
+  if (req.body?.all === true) {
+    const info = db.prepare('DELETE FROM audit_logs').run();
+    checkpointDatabase();
+    return res.json({ ok: true, deleted: info.changes });
+  }
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const validIds: number[] = [];
+  for (const val of rawIds) {
+    const n = Number(val);
+    if (Number.isInteger(n) && n > 0 && !validIds.includes(n)) {
+      validIds.push(n);
+    }
+    if (validIds.length >= 500) break;
+  }
+  if (validIds.length === 0) {
+    return res.status(400).json({ error: 'No valid audit log IDs selected.' });
+  }
+  const placeholders = validIds.map(() => '?').join(', ');
+  const info = db.prepare(`DELETE FROM audit_logs WHERE id IN (${placeholders})`).run(...validIds);
+  checkpointDatabase();
+  res.json({ ok: true, deleted: info.changes });
 });
 
 adminRouter.post('/push/broadcast', requirePermission('settings.manage'), async (req: AuthedRequest, res) => {

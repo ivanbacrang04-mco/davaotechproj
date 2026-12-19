@@ -35,6 +35,7 @@ import {
   recordLocalCheckoutStockDeductions,
   restoreLocalCheckoutStockDeductions,
 } from '../../lib/storeVault.ts';
+import { broadcastLiveSync } from '../../lib/liveBroadcast.ts';
 import { ProductImage } from '../BrandMark.tsx';
 import { PushNotificationControl } from '../PWAControls.tsx';
 import {
@@ -901,6 +902,7 @@ export function CheckoutPage() {
         recordLocalCheckoutStockDeductions(res.orderNumber, localFallbackItems);
       }
       window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+      broadcastLiveSync(['inventory', 'products', 'orders', 'payments'], 'store');
 
       clearCart();
       if (res.checkoutUrl.startsWith('http')) {
@@ -2035,6 +2037,7 @@ export function PayMongoSandboxPage({ sessionId }: { sessionId: string }) {
         restoreLocalCheckoutStockDeductions(res.orderNumber);
         window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
       }
+      broadcastLiveSync(['inventory', 'products', 'orders', 'payments'], 'store');
       navigate(`/order-confirmation/${encodeURIComponent(res.orderNumber)}`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Simulation failed.', 'error');

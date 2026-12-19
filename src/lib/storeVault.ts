@@ -27,9 +27,11 @@ export interface AdminSettingsVaultEntry {
 }
 
 const SETTINGS_VAULT_KEY = 'dtb_admin_settings_vault';
+const SETTINGS_PENDING_CLOUD_SYNC_KEY = 'dtb_settings_pending_cloud_sync';
 const CATALOG_VAULT_KEY = 'dtb_admin_catalog_vault';
 const CATALOG_DELETED_KEY = 'dtb_admin_catalog_deleted';
 const CATALOG_PENDING_CLOUD_DELETES_KEY = 'dtb_admin_catalog_pending_cloud_deletes';
+const CATALOG_DIRTY_SKUS_KEY = 'dtb_admin_catalog_dirty_skus';
 
 export function normalizeWebUrlClient(raw: string): { value: string; valid: boolean } {
   const clean = String(raw || '').trim();
@@ -75,6 +77,62 @@ function writeJson(key: string, value: unknown): void {
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function markSettingsPendingCloudSync(pending: boolean): void {
+  try {
+    if (pending) {
+      localStorage.setItem(SETTINGS_PENDING_CLOUD_SYNC_KEY, String(Date.now()));
+    } else {
+      localStorage.removeItem(SETTINGS_PENDING_CLOUD_SYNC_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isSettingsPendingCloudSync(): boolean {
+  try {
+    return Boolean(localStorage.getItem(SETTINGS_PENDING_CLOUD_SYNC_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export function getAdminProductDirtyMap(): Record<string, number> {
+  return readJson<Record<string, number>>(CATALOG_DIRTY_SKUS_KEY, {});
+}
+
+export function markAdminProductDirty(sku?: string, updatedAt = Date.now()): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const map = getAdminProductDirtyMap();
+  map[skuUpper] = updatedAt;
+  writeJson(CATALOG_DIRTY_SKUS_KEY, map);
+}
+
+export function clearAdminProductDirty(sku?: string): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const map = getAdminProductDirtyMap();
+  if (skuUpper in map) {
+    delete map[skuUpper];
+    writeJson(CATALOG_DIRTY_SKUS_KEY, map);
+  }
+}
+
+export function clearAdminProductDirtyBatch(skus: string[]): void {
+  if (skus.length === 0) return;
+  const map = getAdminProductDirtyMap();
+  let changed = false;
+  for (const raw of skus) {
+    const skuUpper = String(raw || '').trim().toUpperCase();
+    if (skuUpper && skuUpper in map) {
+      delete map[skuUpper];
+      changed = true;
+    }
+  }
+  if (changed) writeJson(CATALOG_DIRTY_SKUS_KEY, map);
 }
 
 export function saveAdminSettingsVault(settings: Record<string, string>): void {
@@ -141,6 +199,9 @@ export function markCatalogDeletedInVault(productId: number | string, sku?: stri
   }
   if (upperSku) {
     delMap[`sku_${deriveProductDocId(upperSku)}`] = Date.now();
+    clearAdminProductDirty(upperSku);
+    clearAdminStockOverride(upperSku);
+    clearAdminFeaturedOverride(upperSku);
   }
 
   writeJson(CATALOG_VAULT_KEY, vault);
@@ -489,4 +550,57 @@ export function setAdminStockOverride(
   }
 }
 
+export interface AdminFeaturedOverrideEntry {
+  sku: string;
+  isFeatured: boolean;
+  updatedAt: number;
+}
 
+const ADMIN_FEATURED_OVERRIDES_KEY = 'dtb_admin_featured_overrides';
+
+export function getAdminFeaturedOverrides(): Record<string, AdminFeaturedOverrideEntry> {
+  return readJson<Record<string, AdminFeaturedOverrideEntry>>(ADMIN_FEATURED_OVERRIDES_KEY, {});
+}
+
+export function clearAdminFeaturedOverride(sku?: string): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const map = getAdminFeaturedOverrides();
+  if (skuUpper in map) {
+    delete map[skuUpper];
+    writeJson(ADMIN_FEATURED_OVERRIDES_KEY, map);
+  }
+}
+
+export function setAdminFeaturedOverride(sku: string, isFeatured: boolean): void {
+  const skuUpper = String(sku || '').trim().toUpperCase();
+  if (!skuUpper) return;
+  const now = Date.now();
+  const map = getAdminFeaturedOverrides();
+  map[skuUpper] = {
+    sku: skuUpper,
+    isFeatured: Boolean(isFeatured),
+    updatedAt: now,
+  };
+  writeJson(ADMIN_FEATURED_OVERRIDES_KEY, map);
+
+  const vault = readJson<Record<string, AdminCatalogVaultEntry>>(CATALOG_VAULT_KEY, {});
+  let vaultChanged = false;
+  for (const [k, v] of Object.entries(vault)) {
+    if (v.sku.toUpperCase() === skuUpper) {
+      vault[k] = {
+        ...v,
+        isFeatured: Boolean(isFeatured),
+        updatedAt: now,
+      };
+      vaultChanged = true;
+    }
+  }
+  if (vaultChanged) {
+    writeJson(CATALOG_VAULT_KEY, vault);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+  }
+}

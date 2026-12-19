@@ -11,7 +11,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { useApp } from '../../context/AppContext.tsx';
+import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP } from '../../lib/api.ts';
 import { ProductCard } from './ProductCard.tsx';
@@ -20,7 +20,7 @@ import { PushNotificationControl } from '../PWAControls.tsx';
 import type { Product } from '../../shared/types.ts';
 
 export function CustomerAccountPage() {
-  const { user, logoutSession, refreshMe, navigate, notify, refreshNotificationCount, wishlistIds } =
+  const { user, logoutSession, refreshMe, navigate, notify, refreshNotificationCount, wishlistIds, mergeStoreProducts } =
     useApp();
   const {
     firebaseUser,
@@ -136,6 +136,14 @@ export function CustomerAccountPage() {
     }
   }, [user]);
 
+  useLiveSync(['products', 'inventory'], () => {
+    if (!user) {
+      apiFetch<Product[]>('/api/products').then(setGuestCatalog).catch(() => {});
+    } else if (user.role === 'Customer') {
+      apiFetch<Product[]>('/api/customer/wishlist').then(setWishlist).catch(() => {});
+    }
+  });
+
   const loadAccountData = async () => {
     if (!user) return;
     setEditName(user.fullName);
@@ -168,7 +176,8 @@ export function CustomerAccountPage() {
   }, [user]);
 
   if (!user) {
-    const guestWishlistProducts = guestCatalog.filter((p) => wishlistIds.includes(p.id));
+    const liveGuestCatalog = mergeStoreProducts(guestCatalog);
+    const guestWishlistProducts = liveGuestCatalog.filter((p) => wishlistIds.includes(p.id));
     return (
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 border-b border-white/10 pb-6">
@@ -938,9 +947,9 @@ export function CustomerAccountPage() {
 
       {activeTab === 'wishlist' && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {wishlist.map((p) => (
-            <ProductCard key={p.id} product={p} />
-          ))}
+          {mergeStoreProducts(wishlist, { subsetOnly: true }).map((p) => (
+              <ProductCard key={p.id} product={p} />
+            ))}
         </div>
       )}
 

@@ -53,6 +53,7 @@ import {
 } from '../../lib/staffVault.ts';
 import {
   getAdminSettingsVault,
+  markSettingsPendingCloudSync,
   normalizeWebUrlClient,
   saveAdminSettingsVault,
 } from '../../lib/storeVault.ts';
@@ -293,11 +294,31 @@ export function AdminPaymentsModule({ canVerify, canRefund }: { canVerify: boole
         ...paymentPayload,
       };
       saveAdminSettingsVault(mergedSnapshot);
+      markSettingsPendingCloudSync(true);
+      let cloudSynced = false;
+      let cloudErrMsg = '';
       if (isBootstrapAdmin) {
-        await syncStoreContactToCloud(mergedSnapshot).catch(() => false);
+        try {
+          cloudSynced = await syncStoreContactToCloud(mergedSnapshot);
+          if (cloudSynced) markSettingsPendingCloudSync(false);
+        } catch (cloudErr: unknown) {
+          cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
+        }
       }
       await refreshSettings();
-      notify('Online payment accounts & QR codes saved permanently.', 'success');
+      if (cloudSynced) {
+        notify('Online payment accounts & QR codes saved & synced to all devices.', 'success');
+      } else if (isBootstrapAdmin) {
+        notify(
+          `Saved locally, but Cloud DB sync failed: ${cloudErrMsg || 'Check connection and retry.'}`,
+          'info'
+        );
+      } else {
+        notify(
+          'Saved on this device only. Connect Cloud DB above to sync payment accounts to Customer & Staff devices.',
+          'info'
+        );
+      }
       setEditModalOpen(false);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to save payment settings.', 'error');
@@ -2136,18 +2157,18 @@ export function AdminStaffModule() {
               onClick={async () => {
                 try {
                   await loginWithGoogle();
-                  notify('Cloud Staff Backup connected via Google.', 'success');
+                  notify('Cloud DB connected via Google.', 'success');
                 } catch (err: unknown) {
                   notify(err instanceof Error ? err.message : 'Google Sign-In cancelled.', 'error');
                 }
               }}
               className="px-3.5 py-2 rounded-lg border border-[#0088FF]/45 bg-[#0088FF]/10 text-xs font-medium text-[#70BEFF] hover:bg-[#0088FF]/20"
             >
-              Connect Cloud Sync (Google)
+              Connect Cloud DB
             </button>
           ) : (
             <span className="px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[11px] font-medium text-emerald-300">
-              Cloud Staff Sync Active
+              Cloud DB Synced
             </span>
           )}
           <button
@@ -2628,6 +2649,10 @@ export function AdminSettingsModule() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState('');
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
+  const [selectedAuditIds, setSelectedAuditIds] = useState<number[]>([]);
+  const [confirmDeleteAuditId, setConfirmDeleteAuditId] = useState<number | null>(null);
+  const [confirmAuditBulkMode, setConfirmAuditBulkMode] = useState<'selected' | 'all' | null>(null);
+  const [deletingAuditLogs, setDeletingAuditLogs] = useState(false);
   const [sqlInquiries, setSqlInquiries] = useState<Record<string, unknown>[]>([]);
   const [staffMembers, setStaffMembers] = useState<Record<string, unknown>[]>([]);
   const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
@@ -2703,6 +2728,8 @@ export function AdminSettingsModule() {
           String(Number(mergedAdminSettings.free_shipping_threshold_centavos ?? cloudStoreContact?.freeShippingThresholdCentavos ?? '0') / 100)
         );
         setAuditLogs(res.auditLogs);
+        const validAuditIds = new Set(res.auditLogs.map((l) => Number(l.id)));
+        setSelectedAuditIds((prev) => prev.filter((id) => validAuditIds.has(id)));
         setSqlInquiries(res.inquiries);
         if (Array.isArray(res.staffMembers)) {
           setStaffMembers(res.staffMembers);
@@ -2990,28 +3017,30 @@ export function AdminSettingsModule() {
       };
       setSettings((prev) => ({ ...prev, ...finalSnapshot }));
       saveAdminSettingsVault(finalSnapshot);
+      markSettingsPendingCloudSync(true);
 
       let cloudSynced = false;
+      let cloudErrMsg = '';
       if (isBootstrapAdmin) {
         try {
           cloudSynced = await syncStoreContactToCloud(finalSnapshot);
+          if (cloudSynced) markSettingsPendingCloudSync(false);
         } catch (cloudErr: unknown) {
-          notify(
-            cloudErr instanceof Error
-              ? `Saved locally, but Cloud Sync returned an error: ${cloudErr.message}`
-              : 'Saved locally, but Cloud Sync could not complete.',
-            'info'
-          );
+          cloudErrMsg = cloudErr instanceof Error ? cloudErr.message : 'Cloud Sync could not complete.';
         }
       }
 
       await refreshSettings();
-      notify(
-        cloudSynced
-          ? 'Store Contact & Gateway Configuration saved and backed up to Cloud.'
-          : 'Store Contact & Gateway Configuration saved permanently.',
-        'success'
-      );
+      if (cloudSynced) {
+        notify('Store Contact & Gateway Configuration saved and synced to all devices.', 'success');
+      } else if (isBootstrapAdmin) {
+        notify(`Saved locally, but Cloud Sync returned an error: ${cloudErrMsg}`, 'info');
+      } else {
+        notify(
+          'Saved on this device only. Connect Cloud DB above to sync settings to Customer & Staff devices.',
+          'info'
+        );
+      }
       load();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to save settings.';
@@ -3037,7 +3066,7 @@ export function AdminSettingsModule() {
           <div className="flex flex-wrap items-center gap-3">
             {isBootstrapAdmin ? (
               <span className="text-[11px] text-emerald-400 font-medium">
-                Cloud Contact Sync Active
+                Cloud DB Synced
               </span>
             ) : (
               <button
@@ -3046,7 +3075,7 @@ export function AdminSettingsModule() {
                   try {
                     const u = await loginWithGoogle();
                     if (isBootstrapAdmin || u.email === 'bacrangwendelivan@gmail.com' || u.email === 'ivanbacrang04@gmail.com') {
-                      notify('Google Cloud Sync connected. Saving settings will also back up Store Contact to cloud.', 'success');
+                      notify('Cloud DB connected. Saving settings now syncs Store Contact across all devices.', 'success');
                     } else {
                       notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
                     }
@@ -3059,7 +3088,7 @@ export function AdminSettingsModule() {
                 }}
                 className="px-2.5 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25"
               >
-                Connect Cloud Sync (Google)
+                Connect Cloud DB
               </button>
             )}
             <span className="text-xs text-slate-400">
@@ -3744,55 +3773,321 @@ export function AdminSettingsModule() {
         )}
       </div>
 
-      {/* Immutable Audit Logs */}
+      {/* Security & Staff Audit Logs */}
       <div className="bg-[#0F131C] border border-white/10 rounded-xl p-4 sm:p-6 space-y-3">
-        <h3 className="text-sm font-semibold text-white">Security & Staff Audit Logs</h3>
-        <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
-          {auditLogs.slice(0, 20).map((log, idx) => (
-            <div key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`} className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[#0088FF] font-medium truncate">{String(log.action)}</span>
-                <span className="font-mono text-[11px] text-slate-300 shrink-0">
-                  {String(log.entity_type)} #{String(log.entity_id)}
-                </span>
-              </div>
-              <p className="text-slate-200 truncate">
-                {String(log.actor_email)} ({String(log.actor_role)})
-              </p>
-              <p className="font-mono text-[11px] text-slate-400">
-                {new Date(String(log.created_at)).toLocaleString('en-PH')}
-              </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-white">
+            Security & Staff Audit Logs ({auditLogs.length})
+          </h3>
+          {auditLogs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={
+                    auditLogs.slice(0, 25).length > 0 &&
+                    auditLogs
+                      .slice(0, 25)
+                      .every((l) => selectedAuditIds.includes(Number(l.id)))
+                  }
+                  onChange={() => {
+                    const visibleIds = auditLogs
+                      .slice(0, 25)
+                      .map((l) => Number(l.id))
+                      .filter((id) => Number.isFinite(id) && id > 0);
+                    const allChecked =
+                      visibleIds.length > 0 &&
+                      visibleIds.every((id) => selectedAuditIds.includes(id));
+                    if (allChecked) {
+                      setSelectedAuditIds([]);
+                      setConfirmAuditBulkMode(null);
+                    } else {
+                      setSelectedAuditIds(visibleIds);
+                    }
+                  }}
+                  className="rounded border-white/25 bg-[#07090E] text-[#0088FF]"
+                />
+                Select All
+              </label>
+
+              {selectedAuditIds.length > 0 && confirmAuditBulkMode !== 'selected' && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmAuditBulkMode('selected')}
+                  className="px-2.5 py-1 rounded border border-red-500/40 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-2.5 h-2.5" />
+                  Delete Selected ({selectedAuditIds.length})
+                </button>
+              )}
+
+              {confirmAuditBulkMode !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmAuditBulkMode('all')}
+                  className="px-2.5 py-1 rounded border border-red-500/35 bg-red-500/10 text-[11px] font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-2.5 h-2.5" />
+                  Delete All Logs
+                </button>
+              )}
+
+              {confirmAuditBulkMode && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deletingAuditLogs}
+                    onClick={async () => {
+                      setDeletingAuditLogs(true);
+                      try {
+                        const clearAll = confirmAuditBulkMode === 'all';
+                        await apiFetch('/api/admin/audit-logs/bulk-delete', {
+                          method: 'POST',
+                          body: JSON.stringify(clearAll ? { all: true } : { ids: selectedAuditIds }),
+                        });
+                        if (clearAll) {
+                          setAuditLogs([]);
+                          setSelectedAuditIds([]);
+                          notify('All security & staff audit logs deleted.', 'success');
+                        } else {
+                          const removed = new Set(selectedAuditIds);
+                          setAuditLogs((prev) => prev.filter((l) => !removed.has(Number(l.id))));
+                          setSelectedAuditIds([]);
+                          notify(`Deleted ${removed.size} audit log(s).`, 'success');
+                        }
+                        setConfirmAuditBulkMode(null);
+                        load();
+                      } catch (err: unknown) {
+                        notify(
+                          err instanceof Error ? err.message : 'Unable to delete audit logs.',
+                          'error'
+                        );
+                      } finally {
+                        setDeletingAuditLogs(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                  >
+                    {deletingAuditLogs
+                      ? 'Deleting...'
+                      : confirmAuditBulkMode === 'all'
+                      ? 'Confirm Delete All'
+                      : 'Confirm Delete'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAuditBulkMode(null)}
+                    className="px-2 py-1 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
             </div>
-          ))}
+          )}
         </div>
-        <div className="hidden xl:block overflow-hidden">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-white/10 text-slate-400">
-              <tr>
-                <th className="py-2 pr-3">Time</th>
-                <th className="py-2 pr-3">Staff</th>
-                <th className="py-2 pr-3">Role</th>
-                <th className="py-2 pr-3">Action</th>
-                <th className="py-2 pr-3">Entity</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/8">
-              {auditLogs.slice(0, 25).map((log, idx) => (
-                <tr key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`}>
-                  <td className="py-2 pr-3 font-mono text-slate-400">
-                    {new Date(String(log.created_at)).toLocaleString('en-PH')}
-                  </td>
-                  <td className="py-2 pr-3 text-slate-200">{String(log.actor_email)}</td>
-                  <td className="py-2 pr-3 text-slate-300">{String(log.actor_role)}</td>
-                  <td className="py-2 pr-3 font-mono text-[#0088FF]">{String(log.action)}</td>
-                  <td className="py-2 pr-3 font-mono text-slate-300">
-                    {String(log.entity_type)} #{String(log.entity_id)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+
+        {auditLogs.length === 0 ? (
+          <p className="text-xs text-slate-400">No security or staff audit logs yet.</p>
+        ) : (
+          <>
+            <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {auditLogs.slice(0, 20).map((log, idx) => {
+                const logId = Number(log.id);
+                const checked = selectedAuditIds.includes(logId);
+                const confirmingSingle = confirmDeleteAuditId === logId;
+                return (
+                  <div
+                    key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`}
+                    className="bg-[#07090E] border border-white/8 rounded-lg p-3 text-xs space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <label className="flex items-center gap-2 min-w-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedAuditIds((prev) =>
+                              prev.includes(logId)
+                                ? prev.filter((item) => item !== logId)
+                                : [...prev, logId]
+                            )
+                          }
+                          className="rounded border-white/25 bg-[#0F131C] text-[#0088FF] shrink-0"
+                        />
+                        <span className="font-mono text-[#0088FF] font-medium truncate">
+                          {String(log.action)}
+                        </span>
+                      </label>
+                      <span className="font-mono text-[11px] text-slate-300 shrink-0">
+                        {String(log.entity_type)} #{String(log.entity_id)}
+                      </span>
+                    </div>
+                    <p className="text-slate-200 truncate">
+                      {String(log.actor_email)} ({String(log.actor_role)})
+                    </p>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <p className="font-mono text-[11px] text-slate-400">
+                        {new Date(String(log.created_at)).toLocaleString('en-PH')}
+                      </p>
+                      {confirmingSingle ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={deletingAuditLogs}
+                            onClick={async () => {
+                              setDeletingAuditLogs(true);
+                              try {
+                                await apiFetch(`/api/admin/audit-logs/${logId}`, {
+                                  method: 'DELETE',
+                                });
+                                setAuditLogs((prev) => prev.filter((l) => Number(l.id) !== logId));
+                                setSelectedAuditIds((prev) => prev.filter((id) => id !== logId));
+                                setConfirmDeleteAuditId(null);
+                                notify('Audit log deleted.', 'success');
+                                load();
+                              } catch (err: unknown) {
+                                notify(
+                                  err instanceof Error ? err.message : 'Unable to delete audit log.',
+                                  'error'
+                                );
+                              } finally {
+                                setDeletingAuditLogs(false);
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                          >
+                            {deletingAuditLogs ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteAuditId(null)}
+                            className="px-2 py-0.5 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteAuditId(logId)}
+                          className="px-2 py-0.5 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-[11px] inline-flex items-center gap-1 shrink-0"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="hidden xl:block overflow-hidden">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-white/10 text-slate-400">
+                  <tr>
+                    <th className="py-2 pr-2 w-7"></th>
+                    <th className="py-2 pr-3">Time</th>
+                    <th className="py-2 pr-3">Staff</th>
+                    <th className="py-2 pr-3">Role</th>
+                    <th className="py-2 pr-3">Action</th>
+                    <th className="py-2 pr-3">Entity</th>
+                    <th className="py-2 text-right">Delete</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/8">
+                  {auditLogs.slice(0, 25).map((log, idx) => {
+                    const logId = Number(log.id);
+                    const checked = selectedAuditIds.includes(logId);
+                    const confirmingSingle = confirmDeleteAuditId === logId;
+                    return (
+                      <tr key={`${String(log.id)}-${String(log.created_at || idx)}-${idx}`}>
+                        <td className="py-2 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedAuditIds((prev) =>
+                                prev.includes(logId)
+                                  ? prev.filter((item) => item !== logId)
+                                  : [...prev, logId]
+                              )
+                            }
+                            className="rounded border-white/25 bg-[#07090E] text-[#0088FF]"
+                          />
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-slate-400">
+                          {new Date(String(log.created_at)).toLocaleString('en-PH')}
+                        </td>
+                        <td className="py-2 pr-3 text-slate-200">{String(log.actor_email)}</td>
+                        <td className="py-2 pr-3 text-slate-300">{String(log.actor_role)}</td>
+                        <td className="py-2 pr-3 font-mono text-[#0088FF]">{String(log.action)}</td>
+                        <td className="py-2 pr-3 font-mono text-slate-300">
+                          {String(log.entity_type)} #{String(log.entity_id)}
+                        </td>
+                        <td className="py-2 text-right">
+                          {confirmingSingle ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={deletingAuditLogs}
+                                onClick={async () => {
+                                  setDeletingAuditLogs(true);
+                                  try {
+                                    await apiFetch(`/api/admin/audit-logs/${logId}`, {
+                                      method: 'DELETE',
+                                    });
+                                    setAuditLogs((prev) =>
+                                      prev.filter((l) => Number(l.id) !== logId)
+                                    );
+                                    setSelectedAuditIds((prev) =>
+                                      prev.filter((id) => id !== logId)
+                                    );
+                                    setConfirmDeleteAuditId(null);
+                                    notify('Audit log deleted.', 'success');
+                                    load();
+                                  } catch (err: unknown) {
+                                    notify(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to delete audit log.',
+                                      'error'
+                                    );
+                                  } finally {
+                                    setDeletingAuditLogs(false);
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded bg-red-600 text-white text-[11px] font-semibold hover:bg-red-500 disabled:opacity-50"
+                              >
+                                {deletingAuditLogs ? 'Deleting...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteAuditId(null)}
+                                className="px-2 py-0.5 rounded border border-white/15 text-[11px] text-slate-300 hover:bg-white/5"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteAuditId(logId)}
+                              className="px-2.5 py-1 rounded border border-red-500/35 text-red-300 hover:bg-red-500/10 text-[11px] inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                              Delete
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

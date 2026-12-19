@@ -68,17 +68,19 @@ export function ProductDetailPage({ slug }: { slug: string }) {
       `/api/products/${encodeURIComponent(slug)}`
     )
       .then((res) => {
-        const healed = mergeStoreProducts([res.product])[0] || res.product;
+        const healed = mergeStoreProducts([res.product], { subsetOnly: true })[0] || null;
         setProduct(healed);
         setReviews(res.reviews);
-        setRelated(mergeStoreProducts(res.related || []));
-        if (!silent) {
-          setSelectedImage(0);
-          setZoomed(false);
-          setSelectedVariantId(healed.variants[0]?.id ?? null);
-          setQty(1);
+        setRelated(mergeStoreProducts(res.related || [], { subsetOnly: true }));
+        if (healed) {
+          if (!silent) {
+            setSelectedImage(0);
+            setZoomed(false);
+            setSelectedVariantId(healed.variants[0]?.id ?? null);
+            setQty(1);
+          }
+          recordProductView(healed);
         }
-        recordProductView(healed);
       })
       .catch(() => {
         const fallback = findFallbackProductBySlug(slug);
@@ -111,7 +113,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
   });
 
   const activeProduct = product
-    ? (mergeStoreProducts([product])[0] || product)
+    ? (mergeStoreProducts([product], { subsetOnly: true })[0] || null)
     : findFallbackProductBySlug(slug);
 
   useEffect(() => {
@@ -541,18 +543,22 @@ export function ProductDetailPage({ slug }: { slug: string }) {
       </div>
 
       {/* Related Products */}
-      {related.length > 0 && (
-        <section className="border-t border-white/10 pt-12">
-          <h2 className="font-display text-2xl font-bold text-white mb-6">
-            Related Hardware
-          </h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-            {related.map((item) => (
-              <ProductCard key={item.id} product={item} />
-            ))}
-          </div>
-        </section>
-      )}
+      {(() => {
+        const displayedRelated = mergeStoreProducts(related, { subsetOnly: true });
+        if (displayedRelated.length === 0) return null;
+        return (
+          <section className="border-t border-white/10 pt-12">
+            <h2 className="font-display text-2xl font-bold text-white mb-6">
+              Related Hardware
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+              {displayedRelated.map((item) => (
+                <ProductCard key={item.id} product={item} />
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Ask About Product Modal */}
       {askModalOpen && (

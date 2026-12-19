@@ -33,13 +33,18 @@ import {
 import { deriveStaffDocKey, type AdminStaffVaultEntry } from '../lib/staffVault.ts';
 import { getAdminVault, findAdminSelfSnapshot } from '../lib/adminVault.ts';
 import {
+  clearAdminFeaturedOverride,
+  clearAdminProductDirty,
+  clearAdminProductDirtyBatch,
   clearAdminStockOverride,
   clearLocalStockOverride,
   deriveProductDocId,
   getAdminCatalogVault,
+  markSettingsPendingCloudSync,
   normalizeWebUrlClient,
   type AdminCatalogVaultEntry,
 } from '../lib/storeVault.ts';
+import { broadcastLiveSync } from '../lib/liveBroadcast.ts';
 import type { Product } from '../shared/types.ts';
 
 export function isRecognizedAdminEmail(email?: string | null): boolean {
@@ -155,6 +160,7 @@ export interface CloudCatalogProduct {
   status: 'Active' | 'Inactive' | 'Out of Stock';
   isFeatured: boolean;
   primaryImageUrl: string;
+  updatedAtMs: number;
 }
 
 export type CloudCatalogInput = Product | AdminCatalogVaultEntry | Record<string, unknown>;
@@ -340,6 +346,7 @@ interface FirebaseContextValue {
     message: string;
   }) => Promise<void>;
   cloudCatalog: CloudCatalogProduct[];
+  cloudCatalogLoaded: boolean;
   syncProductsToCloudCatalog: (products: CloudCatalogInput[]) => Promise<number>;
   syncSingleProductToCloudCatalog: (product: CloudCatalogInput) => Promise<boolean>;
   deleteProductsFromCloudCatalog: (productIds: string[]) => Promise<void>;
@@ -494,6 +501,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [cloudStaffAccounts, setCloudStaffAccounts] = useState<CloudStaffAccount[]>([]);
   const [cloudStoreContact, setCloudStoreContact] = useState<CloudStoreContact | null>(null);
   const [cloudCatalog, setCloudCatalog] = useState<CloudCatalogProduct[]>([]);
+  const [cloudCatalogLoaded, setCloudCatalogLoaded] = useState(false);
   const [cloudCategories, setCloudCategories] = useState<CloudCategoryItem[]>([]);
   const [cloudBrands, setCloudBrands] = useState<CloudBrandItem[]>([]);
   const [cloudOrders, setCloudOrders] = useState<CloudOrderRecord[]>([]);
@@ -569,9 +577,11 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       ? query(collection(db, 'storeCatalog'), limit(200))
       : query(collection(db, 'storeCatalog'), where('status', 'in', ['Active', 'Out of Stock']), limit(200));
 
+    setCloudCatalogLoaded(false);
     const unsub = onSnapshot(
       catalogQuery,
       (snap) => {
+        setCloudCatalogLoaded(true);
         setCloudCatalog(
           snap.docs.map((d) => {
             const raw = d.data() as Record<string, unknown>;
@@ -598,6 +608,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
               status,
               isFeatured: Boolean(raw.isFeatured),
               primaryImageUrl: String(raw.primaryImageUrl || ''),
+              updatedAtMs:
+                typeof (raw.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+                  ? (raw.updatedAt as { toMillis: () => number }).toMillis()
+                  : 0,
             };
           })
         );
@@ -1419,7 +1433,11 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const docPath = `storeCatalog/${canonicalId}`;
       try {
         await setDoc(doc(db, 'storeCatalog', canonicalId), finalPayload);
+        clearAdminProductDirty(finalPayload.sku);
         clearAdminStockOverride(finalPayload.sku);
+        clearAdminFeaturedOverride(finalPayload.sku);
+        clearLocalStockOverride(finalPayload.sku);
+        broadcastLiveSync(['products', 'inventory'], 'admin');
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, docPath);
@@ -1434,6 +1452,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Verified Store Admin Google sign-in required.');
       }
       let synced = 0;
+      const syncedSkus: string[] = [];
       for (const product of products) {
         const payload = buildCatalogPayload(product);
         const canonicalId = await resolveCanonicalCatalogDocId(payload.productId, payload.sku.toUpperCase());
@@ -1441,10 +1460,17 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         const docPath = `storeCatalog/${canonicalId}`;
         try {
           await setDoc(doc(db, 'storeCatalog', canonicalId), finalPayload);
+          clearAdminStockOverride(finalPayload.sku);
+          clearAdminFeaturedOverride(finalPayload.sku);
+          clearLocalStockOverride(finalPayload.sku);
+          syncedSkus.push(finalPayload.sku);
           synced += 1;
         } catch (error) {
           handleFirestoreError(error, OperationType.WRITE, docPath);
         }
+      }
+      if (syncedSkus.length > 0) {
+        clearAdminProductDirtyBatch(syncedSkus);
       }
       return synced;
     },
@@ -1514,6 +1540,9 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           console.warn(`deductCatalogStockOnCheckout skipped for ${docId}:`, err);
         }
+      }
+      if (deductedSkus.length > 0) {
+        broadcastLiveSync(['inventory', 'products'], 'store');
       }
       return { deductedSkus };
     },
@@ -1953,12 +1982,13 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const ref = doc(db, 'storeSettings', 'public');
       try {
         await setDoc(ref, payload);
+        markSettingsPendingCloudSync(false);
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, docPath);
       }
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const normalizeCloudOrderPayloads = useCallback(
@@ -2589,7 +2619,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       return synced;
     },
-    [firebaseUser]
+    [firebaseUser, hasAdminCloudDoc]
   );
 
   const syncPaymentToCloud = useCallback(
@@ -2749,13 +2779,16 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       const productId = await resolveCanonicalCatalogDocId(input.productId, skuUpper);
       const nextStock = Math.max(0, Math.round(Number(input.newStock) || 0));
       const prevStock = Math.max(0, Math.round(Number(input.previousStock) || 0));
-      const nextStatus: CloudCatalogProduct['status'] = nextStock <= 0 ? 'Out of Stock' : 'Active';
+      const defaultStatus: CloudCatalogProduct['status'] = nextStock <= 0 ? 'Out of Stock' : 'Active';
 
       const catRef = doc(db, 'storeCatalog', productId);
       let catalogUpdated = false;
       try {
         const catSnap = await getDoc(catRef);
         if (catSnap.exists()) {
+          const existingStatus = String((catSnap.data() as Record<string, unknown>).status || '');
+          const nextStatus: CloudCatalogProduct['status'] =
+            existingStatus === 'Inactive' ? 'Inactive' : defaultStatus;
           await updateDoc(catRef, {
             stockQty: nextStock,
             status: nextStatus,
@@ -2783,11 +2816,13 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
               : undefined;
           if (baseFallback) {
             const payload = buildCatalogPayload(baseFallback);
+            const fallbackStatus =
+              payload.status === 'Inactive' ? 'Inactive' : defaultStatus;
             await setDoc(catRef, {
               ...payload,
               productId,
               stockQty: nextStock,
-              status: nextStatus,
+              status: fallbackStatus,
               updatedAt: serverTimestamp(),
             });
             catalogUpdated = true;
@@ -2830,6 +2865,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         });
         clearLocalStockOverride(input.sku);
         clearAdminStockOverride(input.sku);
+        clearAdminProductDirty(input.sku);
+        broadcastLiveSync(['inventory', 'products'], isAdminUser ? 'admin' : 'staff');
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, logPath);
@@ -2884,6 +2921,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         removeCloudAddress,
         submitCloudInquiry,
         cloudCatalog,
+        cloudCatalogLoaded,
         syncProductsToCloudCatalog,
         syncSingleProductToCloudCatalog,
         deleteProductsFromCloudCatalog,
