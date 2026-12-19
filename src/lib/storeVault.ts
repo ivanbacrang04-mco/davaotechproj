@@ -604,3 +604,19 @@ export function setAdminFeaturedOverride(sku: string, isFeatured: boolean): void
     window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
   }
 }
+
+export function pickLatestCloudBySku<T extends { sku?: string; updatedAtMs?: number }>(
+  items: T[]
+): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const item of items) {
+    const skuKey = String(item.sku || '').trim().toUpperCase();
+    if (!skuKey) continue;
+    const prev = map.get(skuKey);
+    if (!prev || (item.updatedAtMs || 0) >= (prev.updatedAtMs || 0)) {
+      map.set(skuKey, item);
+    }
+  }
+  return map;
+}
+

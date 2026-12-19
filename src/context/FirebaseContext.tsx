@@ -1471,6 +1471,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       if (syncedSkus.length > 0) {
         clearAdminProductDirtyBatch(syncedSkus);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+        }
+        broadcastLiveSync(['products', 'inventory'], 'admin');
       }
       return synced;
     },

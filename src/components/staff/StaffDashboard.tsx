@@ -5,6 +5,7 @@ import {
   Bike,
   CheckCircle2,
   ClipboardList,
+  CloudOff,
   CreditCard,
   ExternalLink,
   Eye,
@@ -38,12 +39,14 @@ import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
 import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
 import {
   clearAdminProductDirty,
+  clearAdminStockOverride,
   clearLocalStockOverride,
   deriveProductDocId,
   getAdminProductDirtyMap,
   getAdminStockOverrides,
   getCatalogDeletedMap,
   markAdminProductDirty,
+  pickLatestCloudBySku,
   setAdminStockOverride,
   upsertAdminCatalogVault,
 } from '../../lib/storeVault.ts';
@@ -690,7 +693,12 @@ export function StaffDashboard() {
             />
           )}
           {activeTab === 'inventory' && (
-            <StaffInventoryModule canAdjust={canAdjustInventory} searchFilter={searchTerm} />
+            <StaffInventoryModule
+              canAdjust={canAdjustInventory}
+              searchFilter={searchTerm}
+              onConnectCloudDb={handleQuickConnectCloudDb}
+              connectingCloudDb={connectingGoogleDb}
+            />
           )}
           {activeTab === 'payments' && canPayments && <StaffPaymentsModule />}
           {activeTab === 'inquiries' && canInquiries && <StaffInquiriesModule />}
@@ -2111,9 +2119,13 @@ function StaffTrackingModule({
 function StaffInventoryModule({
   canAdjust,
   searchFilter,
+  onConnectCloudDb,
+  connectingCloudDb,
 }: {
   canAdjust: boolean;
   searchFilter: string;
+  onConnectCloudDb?: () => Promise<void>;
+  connectingCloudDb?: boolean;
 }) {
   const { notify, user } = useApp();
   const {
@@ -2140,9 +2152,7 @@ function StaffInventoryModule({
     const adminStockMap = getAdminStockOverrides();
     const deletedMap = getCatalogDeletedMap();
     const dirtyMap = getAdminProductDirtyMap();
-    const cloudBySku = new Map(
-      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c])
-    );
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
 
     const bySku = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
@@ -2367,6 +2377,8 @@ function StaffInventoryModule({
       });
       if (cloudOk && sku) {
         clearAdminProductDirty(sku);
+        clearAdminStockOverride(sku);
+        clearLocalStockOverride(sku);
       }
     } catch (cloudErr: unknown) {
       cloudError = cloudErr instanceof Error ? cloudErr.message : 'Cloud sync failed';
@@ -2387,6 +2399,7 @@ function StaffInventoryModule({
           : row
       ),
     }));
+    setStockRevision((r) => r + 1);
     broadcastLiveSync(['inventory', 'products'], 'staff');
     return {
       syncedToCloud: cloudOk,
@@ -2446,6 +2459,37 @@ function StaffInventoryModule({
     }
   };
 
+  const invSyncMetaBySku = React.useMemo(() => {
+    const dirtyMap = getAdminProductDirtyMap();
+    const adminStockMap = getAdminStockOverrides();
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
+    const meta: Record<string, { unsynced: boolean; cloudStockQty: number | null; item: Record<string, unknown> }> = {};
+    for (const item of data.stockList) {
+      const skuUpper = String(item.sku || '').trim().toUpperCase();
+      if (!skuUpper) continue;
+      const cm = cloudBySku.get(skuUpper);
+      const cloudTs = cm?.updatedAtMs || 0;
+      const hasDirty = Boolean(skuUpper in dirtyMap && (!cloudTs || dirtyMap[skuUpper] >= cloudTs));
+      const ovr = adminStockMap[skuUpper];
+      const hasUnsyncedStockOvr = Boolean(
+        ovr && (!cloudTs || ovr.updatedAt >= cloudTs) && (!cm || ovr.stockQty !== cm.stockQty)
+      );
+      const missingFromCloud = Boolean(cloudCatalogLoaded && !cm);
+      const differsFromCloud = Boolean(cm && Number(item.stock_qty ?? 0) !== cm.stockQty && (hasDirty || Boolean(ovr)));
+      meta[skuUpper] = {
+        unsynced: hasDirty || hasUnsyncedStockOvr || missingFromCloud || differsFromCloud,
+        cloudStockQty: cm ? cm.stockQty : null,
+        item,
+      };
+    }
+    return meta;
+  }, [data.stockList, cloudCatalog, cloudCatalogLoaded, stockRevision]);
+
+  const unsyncedInvItems = React.useMemo(
+    () => Object.entries(invSyncMetaBySku).filter(([, m]) => m.unsynced),
+    [invSyncMetaBySku]
+  );
+
   const filtered = data.stockList.filter(
     (s) =>
       !searchFilter ||
@@ -2465,6 +2509,39 @@ function StaffInventoryModule({
             : 'Read-only stock visibility.'}
         </p>
       </div>
+
+      {unsyncedInvItems.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-semibold text-amber-100">
+                {unsyncedInvItems.length} stock {unsyncedInvItems.length === 1 ? 'update is' : 'updates are'} saved on this device only
+              </p>
+              <p className="text-[11px] text-amber-200/90 break-words">
+                {unsyncedInvItems
+                  .slice(0, 3)
+                  .map(([skuKey, m]) =>
+                    m.cloudStockQty !== null
+                      ? `${skuKey}: Local ${String(m.item.stock_qty ?? 0)} vs Cloud DB ${m.cloudStockQty}`
+                      : `${skuKey}: Not yet in Cloud DB`
+                  )
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+          {!(isBootstrapAdmin || isActiveCloudStaff) && onConnectCloudDb && (
+            <button
+              type="button"
+              disabled={connectingCloudDb}
+              onClick={() => void onConnectCloudDb()}
+              className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#07090E] text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              {connectingCloudDb ? 'Connecting...' : 'Connect Cloud DB & Sync'}
+            </button>
+          )}
+        </div>
+      )}
 
       {canAdjust && (
         <form
@@ -2559,10 +2636,16 @@ function StaffInventoryModule({
                 No products in inventory yet.
               </div>
             ) : (
-              filtered.map((s, idx) => (
+              filtered.map((s, idx) => {
+                const skuUpper = String(s.sku || '').trim().toUpperCase();
+                const syncMeta = invSyncMetaBySku[skuUpper];
+                const isUnsynced = Boolean(syncMeta?.unsynced);
+                return (
                 <div
                   key={String(s.sku || s.id || idx)}
-                  className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2 text-xs"
+                  className={`bg-[#0F131C] rounded-xl p-4 space-y-2 text-xs ${
+                    isUnsynced ? 'border border-amber-500/50' : 'border border-white/10'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -2571,7 +2654,7 @@ function StaffInventoryModule({
                     </div>
                     <span
                       className={`font-mono font-bold tabular-nums shrink-0 ${
-                        Number(s.stock_qty) <= Number(s.low_stock_threshold)
+                        isUnsynced || Number(s.stock_qty) <= Number(s.low_stock_threshold)
                           ? 'text-amber-400'
                           : 'text-emerald-400'
                       }`}
@@ -2579,6 +2662,16 @@ function StaffInventoryModule({
                       {String(s.stock_qty)} in stock
                     </span>
                   </div>
+                  {isUnsynced && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 font-medium">
+                      <CloudOff className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span>
+                        {syncMeta?.cloudStockQty !== null
+                          ? `Local only · Cloud DB: ${syncMeta.cloudStockQty}`
+                          : 'Local only · Not synced'}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between pt-2 border-t border-white/8">
                     <span className="font-mono text-slate-300">
                       {formatPHP(Number(s.sale_price_centavos ?? s.price_centavos ?? 0))} · {String(s.status)}
@@ -2598,7 +2691,8 @@ function StaffInventoryModule({
                     )}
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -2623,16 +2717,32 @@ function StaffInventoryModule({
                     </td>
                   </tr>
                 ) : (
-                  filtered.map((s, idx) => (
-                    <tr key={String(s.sku || s.id || idx)}>
+                  filtered.map((s, idx) => {
+                    const skuUpper = String(s.sku || '').trim().toUpperCase();
+                    const syncMeta = invSyncMetaBySku[skuUpper];
+                    const isUnsynced = Boolean(syncMeta?.unsynced);
+                    return (
+                    <tr key={String(s.sku || s.id || idx)} className={isUnsynced ? 'bg-amber-500/[0.04]' : undefined}>
                       <td className="py-2.5 px-4 font-mono text-slate-300">{String(s.sku)}</td>
-                      <td className="py-2.5 px-4 text-white">{String(s.name)}</td>
+                      <td className="py-2.5 px-4 text-white">
+                        <div>{String(s.name)}</div>
+                        {isUnsynced && (
+                          <div className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-200">
+                            <CloudOff className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                            <span>
+                              {syncMeta?.cloudStockQty !== null
+                                ? `Local only · Cloud DB: ${syncMeta.cloudStockQty}`
+                                : 'Local only · Not synced'}
+                            </span>
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">
                         {formatPHP(Number(s.sale_price_centavos ?? s.price_centavos ?? 0))}
                       </td>
                       <td
                         className={`py-2.5 px-4 text-right font-mono font-bold tabular-nums ${
-                          Number(s.stock_qty) <= Number(s.low_stock_threshold)
+                          isUnsynced || Number(s.stock_qty) <= Number(s.low_stock_threshold)
                             ? 'text-amber-400'
                             : 'text-emerald-400'
                         }`}
@@ -2656,7 +2766,8 @@ function StaffInventoryModule({
                         </td>
                       )}
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

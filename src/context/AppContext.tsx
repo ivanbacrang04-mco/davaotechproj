@@ -10,6 +10,7 @@ import {
   getCatalogDeletedMap,
   getLocalStockOverrides,
   isSettingsPendingCloudSync,
+  pickLatestCloudBySku,
 } from '../lib/storeVault.ts';
 import { useFirebase, type CloudCatalogProduct } from './FirebaseContext.tsx';
 import { saveAdminSelfSnapshot } from '../lib/adminVault.ts';
@@ -1049,7 +1050,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     const bySku = new Map<string, Product>();
-    for (const c of cloudCatalog) {
+    const latestCloudBySku = pickLatestCloudBySku(cloudCatalog);
+    for (const c of latestCloudBySku.values()) {
       const converted = toProduct(c);
       if (converted && converted.status !== 'Inactive') {
         bySku.set(converted.sku, converted);
@@ -1091,7 +1093,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const localStockMap = getLocalStockOverrides();
       const dirtyMap = getAdminProductDirtyMap();
       const cloudSyncedActive = cloudCatalogLoaded && cloudCatalog.length > 0;
-      const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
+      const cloudBySku = pickLatestCloudBySku(cloudCatalog);
       const cloudById = new Map(cloudCatalog.map((c) => [deriveProductDocId(c.productId), c]));
       const fallbackBySku = new Map(fallbackCatalogProducts.map((p) => [p.sku.toUpperCase(), p]));
       const fallbackById = new Map(fallbackCatalogProducts.map((p) => [p.id, p]));

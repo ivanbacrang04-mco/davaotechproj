@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Bell,
   Bike,
   Box,
   Check,
   ChevronDown,
+  CloudOff,
   CreditCard,
   Download,
   ExternalLink,
@@ -86,6 +88,7 @@ import {
   markAdminProductDirty,
   markCatalogDeletedInVault,
   markSettingsPendingCloudSync,
+  pickLatestCloudBySku,
   saveAdminSettingsVault,
   setAdminFeaturedOverride,
   setAdminStockOverride,
@@ -518,9 +521,7 @@ export function AdminDashboard() {
           dbProducts.map((p) => [String(p.sku || '').trim().toUpperCase(), p])
         );
 
-        const cloudBySku = new Map(
-          validCloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c])
-        );
+        const cloudBySku = pickLatestCloudBySku(validCloudCatalog);
         const itemsToRestoreOrHeal = vaultItems
           .map((v) => {
             const skuUpper = v.sku.toUpperCase();
@@ -709,7 +710,21 @@ export function AdminDashboard() {
             );
           });
           if (dirtyForCloud.length > 0) {
-            await syncProductsToCloudCatalog(dirtyForCloud);
+            try {
+              await syncProductsToCloudCatalog(dirtyForCloud);
+              if (!cancelled) {
+                window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+              }
+            } catch (syncErr: unknown) {
+              if (!cancelled) {
+                notify(
+                  `Pending local changes failed to sync to Cloud DB: ${
+                    syncErr instanceof Error ? syncErr.message : 'Check connection and retry.'
+                  }`,
+                  'error'
+                );
+              }
+            }
           }
         }
 
@@ -822,8 +837,10 @@ export function AdminDashboard() {
             await syncStoreContactToCloud(toSave);
           }
         }
-      } catch {
-        // ignore transient sync error
+      } catch (err: unknown) {
+        if (!cancelled) {
+          console.warn('Cloud catalog reconcile failed:', err);
+        }
       }
     };
 
@@ -1257,8 +1274,20 @@ export function AdminDashboard() {
 
         <main className="flex-1 p-3 sm:p-5 lg:p-6 max-w-[1440px] w-full mx-auto min-w-0">
           {activeTab === 'overview' && <AdminOverviewModule onNavigateTab={setActiveTab} />}
-          {activeTab === 'products' && <AdminProductsModule searchFilter={globalSearch} />}
-          {activeTab === 'inventory' && <AdminInventoryModule searchFilter={globalSearch} />}
+          {activeTab === 'products' && (
+            <AdminProductsModule
+              searchFilter={globalSearch}
+              onConnectCloudDb={handleQuickConnectCloudDb}
+              connectingCloudDb={connectingCloudDb}
+            />
+          )}
+          {activeTab === 'inventory' && (
+            <AdminInventoryModule
+              searchFilter={globalSearch}
+              onConnectCloudDb={handleQuickConnectCloudDb}
+              connectingCloudDb={connectingCloudDb}
+            />
+          )}
           {activeTab === 'orders' && (
             <AdminOrdersModule
               searchFilter={globalSearch}
@@ -1700,13 +1729,22 @@ const OFFICIAL_CATEGORY_GROUPS = [
   'MONITORS & ACCESSORIES',
 ] as const;
 
-function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
+function AdminProductsModule({
+  searchFilter,
+  onConnectCloudDb,
+  connectingCloudDb,
+}: {
+  searchFilter: string;
+  onConnectCloudDb?: () => Promise<void>;
+  connectingCloudDb?: boolean;
+}) {
   const { categories, refreshCategories, brands, notify, settings, refreshSettings } = useApp();
   const {
     isBootstrapAdmin,
     cloudCatalog,
     cloudCatalogLoaded,
     syncSingleProductToCloudCatalog,
+    syncProductsToCloudCatalog,
     deleteProductsFromCloudCatalog,
     syncCategoriesToCloud,
     deleteCategoryFromCloud,
@@ -1714,6 +1752,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   } = useFirebase();
   const [sqlProducts, setSqlProducts] = useState<Record<string, unknown>[]>([]);
   const [stockRevision, setStockRevision] = useState(0);
+  const [syncingPending, setSyncingPending] = useState(false);
   const [featuredFilter, setFeaturedFilter] = useState<'all' | 'featured' | 'standard'>('all');
   const [togglingFeaturedSku, setTogglingFeaturedSku] = useState<string | null>(null);
 
@@ -1792,7 +1831,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     apiFetch<Record<string, unknown>[]>('/api/admin/products')
       .then((rows) => {
         if (!Array.isArray(rows)) return;
-        const cloudBySku = new Map(cloudCatalogRef.current.map((c) => [c.sku.trim().toUpperCase(), c]));
+        const cloudBySku = pickLatestCloudBySku(cloudCatalogRef.current);
         const dirtyMap = getAdminProductDirtyMap();
         const adminStockMap = getAdminStockOverrides();
         const adminFeaturedMap = getAdminFeaturedOverrides();
@@ -1868,7 +1907,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     const adminStockMap = getAdminStockOverrides();
     const adminFeaturedMap = getAdminFeaturedOverrides();
     const cloudSyncedActive = cloudCatalogLoaded && cloudCatalog.length > 0;
-    const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
     const bySku = new Map<string, Record<string, unknown>>();
     for (const p of sqlProducts) {
       const skuUpper = String(p.sku || '').trim().toUpperCase();
@@ -1955,7 +1994,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
     }
 
     const cloudUpdatedBySku = new Map(
-      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c.updatedAtMs || 0])
+      Array.from(cloudBySku.entries()).map(([k, v]) => [k, v.updatedAtMs || 0])
     );
     for (const [skuKey, entry] of bySku.entries()) {
       const ovr = adminStockMap[skuKey];
@@ -2332,6 +2371,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         throw new Error(cloudSyncError || sqlErrorMsg || 'Unable to save product to local or cloud database.');
       }
 
+      setStockRevision((r) => r + 1);
       broadcastLiveSync(['products', 'inventory'], 'admin');
       if (syncedToCloud) {
         notify(
@@ -2342,12 +2382,12 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         );
       } else if (isBootstrapAdmin) {
         notify(
-          `Saved locally, but Cloud DB sync failed: ${cloudSyncError || 'Check connection and retry.'}`,
-          'info'
+          `Saved locally only — Cloud DB sync failed: ${cloudSyncError || 'Click Sync to All Devices to retry.'}`,
+          'error'
         );
       } else {
         notify(
-          'Saved on this device only. Click "Connect Cloud DB" above to sync to Customer & Staff devices.',
+          `Saved on this device only (Stock: ${normalizedStockQty}). Other devices still show the old Cloud DB stock until you click "Connect Cloud DB & Sync".`,
           'info'
         );
       }
@@ -2465,6 +2505,7 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         throw new Error(cloudErrText || 'Unable to save featured status.');
       }
 
+      setStockRevision((r) => r + 1);
       broadcastLiveSync(['products'], 'admin');
       if (syncedToCloud) {
         notify(
@@ -2474,9 +2515,9 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
           'success'
         );
       } else if (isBootstrapAdmin) {
-        notify(`Updated locally, but Cloud DB sync failed: ${cloudErrText || 'Retry shortly.'}`, 'info');
+        notify(`Updated locally only — Cloud DB sync failed: ${cloudErrText || 'Click Sync to All Devices to retry.'}`, 'error');
       } else {
-        notify('Updated on this device only. Click "Connect Cloud DB" above to sync other devices.', 'info');
+        notify('Updated on this device only. Click "Connect Cloud DB & Sync" to update other devices.', 'info');
       }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to update featured status.', 'error');
@@ -2643,6 +2684,97 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         c.parent_group as (typeof OFFICIAL_CATEGORY_GROUPS)[number]
       )
   );
+
+  const syncMetaBySku = useMemo(() => {
+    const dirtyMap = getAdminProductDirtyMap();
+    const adminStockMap = getAdminStockOverrides();
+    const adminFeaturedMap = getAdminFeaturedOverrides();
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
+    const meta: Record<
+      string,
+      {
+        unsynced: boolean;
+        cloudStockQty: number | null;
+        cloudStatus: string | null;
+        cloudIsFeatured: boolean | null;
+        product: Record<string, unknown>;
+      }
+    > = {};
+
+    for (const p of products) {
+      const skuUpper = String(p.sku || '').trim().toUpperCase();
+      if (!skuUpper) continue;
+      const cloudMatch = cloudBySku.get(skuUpper);
+      const cloudTs = cloudMatch?.updatedAtMs || 0;
+      const localStock = Number(p.stock_qty ?? 0);
+      const localFeatured = Number(p.is_featured) === 1;
+      const hasDirty = Boolean(skuUpper in dirtyMap && (!cloudTs || dirtyMap[skuUpper] >= cloudTs));
+      const ovr = adminStockMap[skuUpper];
+      const fOvr = adminFeaturedMap[skuUpper];
+      const hasUnsyncedStockOvr = Boolean(
+        ovr && (!cloudTs || ovr.updatedAt >= cloudTs) && (!cloudMatch || ovr.stockQty !== cloudMatch.stockQty)
+      );
+      const hasUnsyncedFeatOvr = Boolean(
+        fOvr && (!cloudTs || fOvr.updatedAt >= cloudTs) && (!cloudMatch || fOvr.isFeatured !== cloudMatch.isFeatured)
+      );
+      const missingFromCloud = Boolean(cloudCatalogLoaded && !cloudMatch);
+      const stockDiffersFromCloud = Boolean(cloudMatch && localStock !== cloudMatch.stockQty && (hasDirty || Boolean(ovr)));
+      const featDiffersFromCloud = Boolean(cloudMatch && localFeatured !== cloudMatch.isFeatured && (hasDirty || Boolean(fOvr)));
+      const unsynced =
+        hasDirty || hasUnsyncedStockOvr || hasUnsyncedFeatOvr || missingFromCloud || stockDiffersFromCloud || featDiffersFromCloud;
+
+      meta[skuUpper] = {
+        unsynced,
+        cloudStockQty: cloudMatch ? cloudMatch.stockQty : null,
+        cloudStatus: cloudMatch ? cloudMatch.status : null,
+        cloudIsFeatured: cloudMatch ? cloudMatch.isFeatured : null,
+        product: p,
+      };
+    }
+    return meta;
+  }, [products, cloudCatalog, cloudCatalogLoaded, stockRevision]);
+
+  const unsyncedProducts = useMemo(
+    () => Object.entries(syncMetaBySku).filter(([, m]) => m.unsynced),
+    [syncMetaBySku]
+  );
+
+  const handleSyncPendingProducts = async () => {
+    if (syncingPending || unsyncedProducts.length === 0) return;
+    if (!isBootstrapAdmin) {
+      if (onConnectCloudDb) await onConnectCloudDb();
+      return;
+    }
+    setSyncingPending(true);
+    try {
+      const vaultEntries = upsertAdminCatalogVault(
+        unsyncedProducts.map(([, m]) => m.product)
+      );
+      if (vaultEntries.length === 0) {
+        notify('No pending product records to sync.', 'info');
+        return;
+      }
+      const cloudBySku = pickLatestCloudBySku(cloudCatalog);
+      const payload = vaultEntries.map((entry) => {
+        const cm = cloudBySku.get(entry.sku.toUpperCase());
+        return cm ? { ...entry, productId: cm.productId } : entry;
+      });
+      const count = await syncProductsToCloudCatalog(payload);
+      setStockRevision((r) => r + 1);
+      broadcastLiveSync(['products', 'inventory'], 'admin');
+      notify(
+        `Synced ${count} ${count === 1 ? 'product' : 'products'} to Cloud DB across all devices.`,
+        'success'
+      );
+    } catch (err: unknown) {
+      notify(
+        `Cloud DB sync failed: ${err instanceof Error ? err.message : 'Please retry.'}`,
+        'error'
+      );
+    } finally {
+      setSyncingPending(false);
+    }
+  };
 
   const featuredCount = products.filter((p) => Number(p.is_featured) === 1).length;
   const standardCount = products.length - featuredCount;
@@ -2870,6 +3002,47 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
         </p>
       </div>
 
+      {unsyncedProducts.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-semibold text-amber-100">
+                {unsyncedProducts.length}{' '}
+                {unsyncedProducts.length === 1 ? 'product is' : 'products are'} saved on this device only (not yet synced to other devices)
+              </p>
+              <p className="text-[11px] text-amber-200/90 break-words">
+                {unsyncedProducts
+                  .slice(0, 3)
+                  .map(([skuKey, m]) =>
+                    m.cloudStockQty !== null
+                      ? `${skuKey}: Local Stock ${String(m.product.stock_qty ?? 0)} vs Cloud DB ${m.cloudStockQty}`
+                      : `${skuKey}: Not yet in Cloud DB`
+                  )
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={syncingPending || connectingCloudDb}
+            onClick={() => void handleSyncPendingProducts()}
+            className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#07090E] text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingPending ? 'animate-spin' : ''}`} />
+            <span>
+              {isBootstrapAdmin
+                ? syncingPending
+                  ? 'Syncing...'
+                  : `Sync to All Devices (${unsyncedProducts.length})`
+                : connectingCloudDb
+                ? 'Connecting...'
+                : 'Connect Cloud DB & Sync'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Mobile, Tablet & Compact Laptop Stacked Product Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.length === 0 ? (
@@ -2890,10 +3063,14 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
               Number.isFinite(Number(p.id)) && Number(p.id) > 0
                 ? Number(p.id)
                 : String(p.cloud_id || p.id || p.sku || '');
+            const syncMeta = syncMetaBySku[skuUpper];
+            const isUnsynced = Boolean(syncMeta?.unsynced);
             return (
               <div
                 key={rowKey}
-                className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between"
+                className={`bg-[#0F131C] rounded-xl p-4 space-y-3 text-xs flex flex-col justify-between ${
+                  isUnsynced ? 'border border-amber-500/50' : 'border border-white/10'
+                }`}
               >
                 <div className="flex items-start gap-3">
                   <div className="w-14 h-11 rounded-md overflow-hidden bg-[#07090E] border border-white/10 shrink-0">
@@ -2915,11 +3092,21 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                     <p className="font-mono font-bold text-white tabular-nums">
                       {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
                     </p>
-                    <p className="text-[11px] text-slate-300 tabular-nums">
+                    <p className={`text-[11px] tabular-nums ${isUnsynced ? 'text-amber-300 font-semibold' : 'text-slate-300'}`}>
                       Stock: {String(p.stock_qty ?? 0)}
                     </p>
                   </div>
                 </div>
+                {isUnsynced && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <CloudOff className="w-3 h-3 text-amber-400 shrink-0" />
+                      {syncMeta?.cloudStockQty !== null
+                        ? `Local only · Other devices see: ${syncMeta.cloudStockQty}`
+                        : 'Local only · Not synced to Cloud DB'}
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
                   <span className="text-[11px] text-slate-300">Status: {String(p.status)}</span>
                   <div className="flex flex-wrap items-center gap-2">
@@ -2995,8 +3182,10 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                   Number.isFinite(Number(p.id)) && Number(p.id) > 0
                     ? Number(p.id)
                     : String(p.cloud_id || p.id || p.sku || '');
+                const syncMeta = syncMetaBySku[skuUpper];
+                const isUnsynced = Boolean(syncMeta?.unsynced);
                 return (
-                  <tr key={rowKey} className="hover:bg-white/[0.02]">
+                  <tr key={rowKey} className={isUnsynced ? 'bg-amber-500/[0.04] hover:bg-amber-500/[0.07]' : 'hover:bg-white/[0.02]'}>
                     <td className="py-2.5 px-4">
                       <div className="w-12 h-9 rounded-md overflow-hidden bg-[#07090E] border border-white/10">
                         <ProductImage
@@ -3008,12 +3197,24 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
                       </div>
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-300">{String(p.sku)}</td>
-                    <td className="py-3 px-4 font-medium text-white">{String(p.name)}</td>
+                    <td className="py-3 px-4 font-medium text-white">
+                      <div>{String(p.name)}</div>
+                      {isUnsynced && (
+                        <div className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-200">
+                          <CloudOff className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                          <span>
+                            {syncMeta?.cloudStockQty !== null
+                              ? `Local only · Cloud DB: ${syncMeta.cloudStockQty}`
+                              : 'Local only · Not synced'}
+                          </span>
+                        </div>
+                      )}
+                    </td>
                     <td className="py-3 px-4 text-slate-400 max-w-[220px]">{String(p.category_name)}</td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-white">
                       {formatPHP(Number(p.sale_price_centavos ?? p.price_centavos))}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                    <td className={`py-3 px-4 text-right font-mono tabular-nums ${isUnsynced ? 'text-amber-300 font-bold' : 'text-slate-200'}`}>
                       {String(p.stock_qty ?? 0)}
                     </td>
                     <td className="py-3 px-4 text-slate-200 whitespace-nowrap">{String(p.status)}</td>
@@ -3662,7 +3863,15 @@ function AdminProductsModule({ searchFilter }: { searchFilter: string }) {
   );
 }
 
-function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
+function AdminInventoryModule({
+  searchFilter,
+  onConnectCloudDb,
+  connectingCloudDb,
+}: {
+  searchFilter: string;
+  onConnectCloudDb?: () => Promise<void>;
+  connectingCloudDb?: boolean;
+}) {
   const { notify, user } = useApp();
   const {
     isBootstrapAdmin,
@@ -3670,12 +3879,14 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     cloudCatalogLoaded,
     cloudInventoryLogs,
     adjustCatalogStockInCloud,
+    syncProductsToCloudCatalog,
   } = useFirebase();
   const [sqlData, setSqlData] = useState<{
     stockList: Record<string, unknown>[];
     logs: Record<string, unknown>[];
   }>({ stockList: [], logs: [] });
   const [stockRevision, setStockRevision] = useState(0);
+  const [syncingPending, setSyncingPending] = useState(false);
   const [adjustTarget, setAdjustTarget] = useState<Record<string, unknown> | null>(null);
   const [actionType, setActionType] = useState<'in' | 'out' | 'set'>('in');
   const [quantity, setQuantity] = useState('5');
@@ -3698,7 +3909,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     const dirtyMap = getAdminProductDirtyMap();
     const adminStockMap = getAdminStockOverrides();
     const cloudSyncedActive = cloudCatalogLoaded && cloudCatalog.length > 0;
-    const cloudBySku = new Map(cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c]));
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
     const stockMap = new Map<string, Record<string, unknown>>();
     for (const s of sqlData.stockList) {
       const key = String(s.sku || s.id || '').trim().toUpperCase();
@@ -3768,7 +3979,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
     }
 
     const cloudUpdatedBySku = new Map(
-      cloudCatalog.map((c) => [c.sku.trim().toUpperCase(), c.updatedAtMs || 0])
+      Array.from(cloudBySku.entries()).map(([k, v]) => [k, v.updatedAtMs || 0])
     );
     for (const [skuKey, entry] of stockMap.entries()) {
       const ovr = adminStockMap[skuKey];
@@ -3911,13 +4122,14 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
             : row
         ),
       }));
+      setStockRevision((r) => r + 1);
       broadcastLiveSync(['inventory', 'products'], 'admin');
       if (cloudOk) {
         notify('Inventory updated & synced to all devices.', 'success');
       } else if (isBootstrapAdmin) {
-        notify(`Stock updated locally, but Cloud DB sync failed: ${cloudErrText || 'Retry shortly.'}`, 'info');
+        notify(`Stock updated locally only — Cloud DB sync failed: ${cloudErrText || 'Click Sync to All Devices to retry.'}`, 'error');
       } else {
-        notify('Stock saved on this device only. Click "Connect Cloud DB" above to sync other devices.', 'info');
+        notify(`Stock saved on this device only (${nextStock}). Other devices still show the old Cloud DB stock until you connect & sync.`, 'info');
       }
       setAdjustTarget(null);
       load();
@@ -3932,11 +4144,109 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
       String(s.sku).toLowerCase().includes(searchFilter.toLowerCase())
   );
 
+  const invSyncMetaBySku = useMemo(() => {
+    const dirtyMap = getAdminProductDirtyMap();
+    const adminStockMap = getAdminStockOverrides();
+    const cloudBySku = pickLatestCloudBySku(cloudCatalog);
+    const meta: Record<string, { unsynced: boolean; cloudStockQty: number | null; item: Record<string, unknown> }> = {};
+    for (const item of data.stockList) {
+      const skuUpper = String(item.sku || '').trim().toUpperCase();
+      if (!skuUpper) continue;
+      const cm = cloudBySku.get(skuUpper);
+      const cloudTs = cm?.updatedAtMs || 0;
+      const hasDirty = Boolean(skuUpper in dirtyMap && (!cloudTs || dirtyMap[skuUpper] >= cloudTs));
+      const ovr = adminStockMap[skuUpper];
+      const hasUnsyncedStockOvr = Boolean(
+        ovr && (!cloudTs || ovr.updatedAt >= cloudTs) && (!cm || ovr.stockQty !== cm.stockQty)
+      );
+      const missingFromCloud = Boolean(cloudCatalogLoaded && !cm);
+      const differsFromCloud = Boolean(cm && Number(item.stock_qty ?? 0) !== cm.stockQty && (hasDirty || Boolean(ovr)));
+      meta[skuUpper] = {
+        unsynced: hasDirty || hasUnsyncedStockOvr || missingFromCloud || differsFromCloud,
+        cloudStockQty: cm ? cm.stockQty : null,
+        item,
+      };
+    }
+    return meta;
+  }, [data.stockList, cloudCatalog, cloudCatalogLoaded, stockRevision]);
+
+  const unsyncedInvItems = useMemo(
+    () => Object.entries(invSyncMetaBySku).filter(([, m]) => m.unsynced),
+    [invSyncMetaBySku]
+  );
+
+  const handleSyncPendingInventory = async () => {
+    if (syncingPending || unsyncedInvItems.length === 0) return;
+    if (!isBootstrapAdmin) {
+      if (onConnectCloudDb) await onConnectCloudDb();
+      return;
+    }
+    setSyncingPending(true);
+    try {
+      const vaultEntries = upsertAdminCatalogVault(
+        unsyncedInvItems.map(([, m]) => m.item)
+      );
+      const cloudBySku = pickLatestCloudBySku(cloudCatalog);
+      const payload = vaultEntries.map((entry) => {
+        const cm = cloudBySku.get(entry.sku.toUpperCase());
+        return cm ? { ...entry, productId: cm.productId } : entry;
+      });
+      const count = await syncProductsToCloudCatalog(payload);
+      setStockRevision((r) => r + 1);
+      broadcastLiveSync(['inventory', 'products'], 'admin');
+      notify(`Synced ${count} stock ${count === 1 ? 'record' : 'records'} to all devices.`, 'success');
+    } catch (err: unknown) {
+      notify(`Cloud DB sync failed: ${err instanceof Error ? err.message : 'Please retry.'}`, 'error');
+    } finally {
+      setSyncingPending(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-display text-2xl font-bold text-white">Inventory & Stock Control</h2>
       </div>
+
+      {unsyncedInvItems.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-semibold text-amber-100">
+                {unsyncedInvItems.length} stock {unsyncedInvItems.length === 1 ? 'update is' : 'updates are'} saved on this device only
+              </p>
+              <p className="text-[11px] text-amber-200/90 break-words">
+                {unsyncedInvItems
+                  .slice(0, 3)
+                  .map(([skuKey, m]) =>
+                    m.cloudStockQty !== null
+                      ? `${skuKey}: Local ${String(m.item.stock_qty ?? 0)} vs Cloud DB ${m.cloudStockQty}`
+                      : `${skuKey}: Not yet in Cloud DB`
+                  )
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={syncingPending || connectingCloudDb}
+            onClick={() => void handleSyncPendingInventory()}
+            className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#07090E] text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingPending ? 'animate-spin' : ''}`} />
+            <span>
+              {isBootstrapAdmin
+                ? syncingPending
+                  ? 'Syncing...'
+                  : `Sync to All Devices (${unsyncedInvItems.length})`
+                : connectingCloudDb
+                ? 'Connecting...'
+                : 'Connect Cloud DB & Sync'}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Mobile, Tablet & Compact Laptop Stacked Inventory Cards */}
       <div className="xl:hidden grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -3947,10 +4257,15 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
         ) : (
           filtered.map((item, idx) => {
             const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
+            const skuUpper = String(item.sku || '').trim().toUpperCase();
+            const syncMeta = invSyncMetaBySku[skuUpper];
+            const isUnsynced = Boolean(syncMeta?.unsynced);
             return (
               <div
                 key={String(item.cloud_id || item.sku || item.id || idx)}
-                className="bg-[#0F131C] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs"
+                className={`bg-[#0F131C] rounded-xl p-4 space-y-2.5 text-xs ${
+                  isUnsynced ? 'border border-amber-500/50' : 'border border-white/10'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -3959,7 +4274,7 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
                     <p className="text-[11px] text-slate-400">{String(item.category_name)}</p>
                   </div>
                   <div className="text-right shrink-0">
-                    <p className={`font-mono font-bold tabular-nums ${low ? 'text-amber-400' : 'text-white'}`}>
+                    <p className={`font-mono font-bold tabular-nums ${isUnsynced || low ? 'text-amber-400' : 'text-white'}`}>
                       {String(item.stock_qty)} units
                     </p>
                     <p className="text-[11px] text-slate-400 tabular-nums">
@@ -3967,6 +4282,16 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
                     </p>
                   </div>
                 </div>
+                {isUnsynced && (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 font-medium">
+                    <CloudOff className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span>
+                      {syncMeta?.cloudStockQty !== null
+                        ? `Local only · Other devices see: ${syncMeta.cloudStockQty}`
+                        : 'Local only · Not synced to Cloud DB'}
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
                   <span className="text-[11px] text-slate-300">Status: {String(item.status)}</span>
                   <button
@@ -4010,12 +4335,27 @@ function AdminInventoryModule({ searchFilter }: { searchFilter: string }) {
             ) : (
               filtered.map((item, idx) => {
                 const low = Number(item.stock_qty) <= Number(item.low_stock_threshold);
+                const skuUpper = String(item.sku || '').trim().toUpperCase();
+                const syncMeta = invSyncMetaBySku[skuUpper];
+                const isUnsynced = Boolean(syncMeta?.unsynced);
                 return (
-                  <tr key={String(item.cloud_id || item.sku || item.id || idx)}>
+                  <tr key={String(item.cloud_id || item.sku || item.id || idx)} className={isUnsynced ? 'bg-amber-500/[0.04]' : undefined}>
                   <td className="py-3 px-4 font-mono text-slate-300">{String(item.sku)}</td>
-                  <td className="py-3 px-4 text-white font-medium">{String(item.name)}</td>
+                  <td className="py-3 px-4 text-white font-medium">
+                    <div>{String(item.name)}</div>
+                    {isUnsynced && (
+                      <div className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-200">
+                        <CloudOff className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                        <span>
+                          {syncMeta?.cloudStockQty !== null
+                            ? `Local only · Cloud DB: ${syncMeta.cloudStockQty}`
+                            : 'Local only · Not synced'}
+                        </span>
+                      </div>
+                    )}
+                  </td>
                   <td className="py-3 px-4 text-slate-400">{String(item.category_name)}</td>
-                  <td className={`py-3 px-4 text-right font-mono tabular-nums ${low ? 'text-amber-400 font-bold' : 'text-white'}`}>
+                  <td className={`py-3 px-4 text-right font-mono tabular-nums ${isUnsynced || low ? 'text-amber-400 font-bold' : 'text-white'}`}>
                     {String(item.stock_qty)}
                   </td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
