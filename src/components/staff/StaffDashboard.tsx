@@ -36,6 +36,7 @@ import {
 import { useApp, useLiveSync } from '../../context/AppContext.tsx';
 import { useFirebase, type CloudOrderRecord } from '../../context/FirebaseContext.tsx';
 import { apiFetch, formatPHP, isQuotaExceededError } from '../../lib/api.ts';
+import { GooglePopupBlockedError, isGoogleAuthInEmbeddedFrame } from '../../lib/firebase.ts';
 import { findStaffSelfSnapshot, saveStaffSelfSnapshot } from '../../lib/staffVault.ts';
 import {
   clearAdminProductDirty,
@@ -205,6 +206,7 @@ export function StaffDashboard() {
     isActiveCloudStaff,
     isBootstrapAdmin,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     syncOwnStaffAccountToCloud,
   } = useFirebase();
   const [activeTab, setActiveTab] = useState<StaffTab>('operations');
@@ -215,6 +217,7 @@ export function StaffDashboard() {
   const [notifications, setNotifications] = useState<Record<string, unknown>[]>([]);
   const [deletingNotifs, setDeletingNotifs] = useState(false);
   const [connectingGoogleDb, setConnectingGoogleDb] = useState(false);
+  const [staffPopupBlocked, setStaffPopupBlocked] = useState<{ inFrame: boolean; message: string } | null>(null);
 
   const cloudDbAuthorized = Boolean(
     firebaseUser?.emailVerified && (isActiveCloudStaff || isBootstrapAdmin)
@@ -232,6 +235,7 @@ export function StaffDashboard() {
   const handleQuickConnectCloudDb = async () => {
     if (!user || connectingGoogleDb) return;
     setConnectingGoogleDb(true);
+    setStaffPopupBlocked(null);
     try {
       const fbUser = await loginWithGoogle();
       if ((fbUser.email || '').trim().toLowerCase() !== user.email.toLowerCase()) {
@@ -267,6 +271,9 @@ export function StaffDashboard() {
         notify(`Signed in with ${fbUser.email}, but Cloud DB authorization could not finish. Please refresh or check Staff Settings.`, 'error');
       }
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setStaffPopupBlocked({ inFrame: err.inFrame, message: err.message });
+      }
       notify(err instanceof Error ? err.message : 'Google Cloud DB connection cancelled.', 'error');
     } finally {
       setConnectingGoogleDb(false);
@@ -657,16 +664,45 @@ export function StaffDashboard() {
           {!cloudDbAuthorized && (
             <div className="mb-5 bg-[#0F131C] border border-amber-500/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <span className="text-amber-200">
-                Connect your Staff Gmail ({user.email}) with Google Cloud DB Sync to access all customer cloud orders and real-time updates across devices.
+                {staffPopupBlocked
+                  ? staffPopupBlocked.message
+                  : `Connect your Staff Gmail (${user.email}) with Google Cloud DB Sync to access all customer cloud orders and real-time updates across devices.`}
               </span>
-              <button
-                type="button"
-                disabled={connectingGoogleDb}
-                onClick={() => void handleQuickConnectCloudDb()}
-                className="px-3.5 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50 shrink-0"
-              >
-                {connectingGoogleDb ? 'Connecting...' : 'Connect Cloud DB Sync'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {staffPopupBlocked && isGoogleAuthInEmbeddedFrame() ? (
+                  <a
+                    href={typeof window !== 'undefined' ? window.location.href : '/staff'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-amber-500 text-[#07090E] font-bold hover:bg-amber-400 inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open in New Tab</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={connectingGoogleDb}
+                    onClick={() => void loginWithGoogleRedirect().catch((err: unknown) => {
+                      if (err instanceof GooglePopupBlockedError) {
+                        setStaffPopupBlocked({ inFrame: err.inFrame, message: err.message });
+                      }
+                      notify(err instanceof Error ? err.message : 'Unable to start full-page sign-in.', 'error');
+                    })}
+                    className="px-3 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 text-amber-100 font-semibold hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    Use Full-Page Sign-In
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={connectingGoogleDb}
+                  onClick={() => void handleQuickConnectCloudDb()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#0088FF] hover:bg-[#0073DB] text-white font-semibold disabled:opacity-50 shrink-0"
+                >
+                  {connectingGoogleDb ? 'Connecting...' : 'Connect Cloud DB Sync'}
+                </button>
+              </div>
             </div>
           )}
           {activeTab === 'operations' && (

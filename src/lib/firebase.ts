@@ -20,11 +20,45 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const GOOGLE_REDIRECT_SYNC_KEY = 'dtb_google_redirect_sync';
 
-function isInEmbeddedFrame(): boolean {
+export function isGoogleAuthInEmbeddedFrame(): boolean {
   try {
     return typeof window !== 'undefined' && window.self !== window.top;
   } catch {
     return true;
+  }
+}
+
+export class GooglePopupBlockedError extends Error {
+  readonly inFrame: boolean;
+  constructor(message: string, inFrame: boolean) {
+    super(message);
+    this.name = 'GooglePopupBlockedError';
+    this.inFrame = inFrame;
+  }
+}
+
+export function markGoogleRedirectPending(pending: boolean): void {
+  try {
+    if (pending) {
+      sessionStorage.setItem(GOOGLE_REDIRECT_SYNC_KEY, '1');
+      localStorage.setItem(GOOGLE_REDIRECT_SYNC_KEY, '1');
+    } else {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
+      localStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+export function hasGoogleRedirectPending(): boolean {
+  try {
+    return (
+      sessionStorage.getItem(GOOGLE_REDIRECT_SYNC_KEY) === '1' ||
+      localStorage.getItem(GOOGLE_REDIRECT_SYNC_KEY) === '1'
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -103,6 +137,32 @@ export async function consumeGoogleRedirectResult(): Promise<User | null> {
   }
 }
 
+export async function signInWithGoogleRedirect(): Promise<void> {
+  if (isGoogleAuthInEmbeddedFrame()) {
+    throw new GooglePopupBlockedError(
+      'Google sign-in cannot redirect inside the embedded preview frame. Open the app in a new full browser tab first, then click Connect Cloud DB.',
+      true
+    );
+  }
+  markGoogleRedirectPending(true);
+  try {
+    await signInWithRedirect(auth, googleProvider);
+  } catch (err: unknown) {
+    markGoogleRedirectPending(false);
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      throw new Error(
+        `Domain "${host}" is not authorized in Firebase Authentication. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
+      );
+    }
+    throw err;
+  }
+}
+
 export async function signInWithGoogle(): Promise<User> {
   try {
     const cred = await signInWithPopup(auth, googleProvider);
@@ -116,30 +176,23 @@ export async function signInWithGoogle(): Promise<User> {
     const lowerMsg = msg.toLowerCase();
 
     if (code === 'auth/popup-blocked' || lowerMsg.includes('popup-blocked')) {
-      if (!isInEmbeddedFrame()) {
-        try {
-          sessionStorage.setItem(GOOGLE_REDIRECT_SYNC_KEY, '1');
-        } catch {
-          // ignore storage access issues
-        }
+      if (!isGoogleAuthInEmbeddedFrame()) {
+        markGoogleRedirectPending(true);
         try {
           await signInWithRedirect(auth, googleProvider);
-          // Hold briefly while the browser navigates away to Google OAuth;
-          // if navigation is blocked by browser policies, surface instructions.
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 2500);
-          });
+          // Page is navigating away to Google OAuth — do not throw a premature error
+          return await new Promise<User>(() => {});
         } catch {
-          // fall through to clear actionable guidance
+          markGoogleRedirectPending(false);
         }
-        try {
-          sessionStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
-        } catch {
-          // ignore
-        }
+        throw new GooglePopupBlockedError(
+          'Pop-up sign-in was blocked. Click "Use Full-Page Sign-In" below to sign in without pop-ups.',
+          false
+        );
       }
-      throw new Error(
-        'Pop-up sign-in was blocked by your browser. Click the pop-up blocked icon in your browser address bar to allow pop-ups for this site (or open the app in a new full browser tab) and click Connect Cloud DB again.'
+      throw new GooglePopupBlockedError(
+        'Pop-up sign-in was blocked inside this preview frame. Click "Open in New Tab" below, then click Connect Cloud DB.',
+        true
       );
     }
 

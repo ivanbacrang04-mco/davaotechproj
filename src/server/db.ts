@@ -364,7 +364,7 @@ function seedStoreSettings(): void {
     ['store_tagline', 'Precision PC Hardware & Custom Engineering'],
     ['store_email', ''],
     ['store_phone', ''],
-    ['store_address', 'https://maps.app.goo.gl/bhTvj13Rauw4yZA49'],
+    ['store_address', ''],
     ['facebook_url', ''],
     ['messenger_url', ''],
     ['shipping_mode', 'free'],

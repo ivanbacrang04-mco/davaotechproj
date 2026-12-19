@@ -21,12 +21,14 @@ import {
   consumeGoogleRedirectResult,
   db,
   deriveEmailKey,
-  GOOGLE_REDIRECT_SYNC_KEY,
   handleFirestoreError,
+  hasGoogleRedirectPending,
+  markGoogleRedirectPending,
   OperationType,
   sanitizeBlueprintId,
   sanitizeBlueprintString,
   signInWithGoogle,
+  signInWithGoogleRedirect,
   signOutFirebase,
   testConnection,
 } from '../lib/firebase.ts';
@@ -327,6 +329,7 @@ interface FirebaseContextValue {
   cloudAddresses: CloudSavedAddress[];
   cloudInquiries: CloudSupportInquiry[];
   loginWithGoogle: () => Promise<User>;
+  loginWithGoogleRedirect: () => Promise<void>;
   logoutGoogle: () => Promise<void>;
   toggleCloudWishlist: (product: Product) => Promise<boolean>;
   saveCloudAddress: (input: {
@@ -350,6 +353,10 @@ interface FirebaseContextValue {
   syncProductsToCloudCatalog: (products: CloudCatalogInput[]) => Promise<number>;
   syncSingleProductToCloudCatalog: (product: CloudCatalogInput) => Promise<boolean>;
   deleteProductsFromCloudCatalog: (productIds: string[]) => Promise<void>;
+  resetCloudStoreData: (options?: {
+    includeStaff?: boolean;
+    resetSettings?: boolean;
+  }) => Promise<{ deletedCount: number; skippedImmutable: boolean }>;
   deductCatalogStockOnCheckout: (
     items: Array<{ productId: string | number; sku?: string; quantity: number }>,
     userOverride?: User
@@ -784,13 +791,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     void consumeGoogleRedirectResult().then((redirectUser) => {
       if (!active) return;
-      let hadRedirectPending = false;
-      try {
-        hadRedirectPending = sessionStorage.getItem(GOOGLE_REDIRECT_SYNC_KEY) === '1';
-        sessionStorage.removeItem(GOOGLE_REDIRECT_SYNC_KEY);
-      } catch {
-        // ignore storage restrictions
-      }
+      const hadRedirectPending = hasGoogleRedirectPending();
+      markGoogleRedirectPending(false);
       if (!redirectUser) return;
       setFirebaseUser(redirectUser);
       setAuthReady(true);
@@ -1194,6 +1196,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     return u;
   }, [ensureProfileDocuments]);
 
+  const loginWithGoogleRedirect = useCallback(async () => {
+    await signInWithGoogleRedirect();
+  }, []);
+
   const logoutGoogle = useCallback(async () => {
     await signOutFirebase();
   }, []);
@@ -1496,6 +1502,78 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           handleFirestoreError(error, OperationType.DELETE, docPath);
         }
       }
+    },
+    [firebaseUser, hasAdminCloudDoc]
+  );
+
+  const resetCloudStoreData = useCallback(
+    async (options?: {
+      includeStaff?: boolean;
+      resetSettings?: boolean;
+    }): Promise<{ deletedCount: number; skippedImmutable: boolean }> => {
+      if (!firebaseUser || !firebaseUser.emailVerified || (!isRecognizedAdminEmail(firebaseUser.email) && !hasAdminCloudDoc)) {
+        return { deletedCount: 0, skippedImmutable: false };
+      }
+
+      const collectionsToClear = ['storeCatalog', 'orders', 'orderTracking', 'payments'];
+      if (options?.includeStaff !== false) {
+        collectionsToClear.push('staffAccounts', 'staffDirectory');
+      }
+
+      let deletedCount = 0;
+      for (const colName of collectionsToClear) {
+        const snap = await getDocs(collection(db, colName)).catch(() => null);
+        if (!snap) continue;
+        for (const docSnap of snap.docs) {
+          try {
+            await deleteDoc(doc(db, colName, docSnap.id));
+            deletedCount += 1;
+          } catch (error) {
+            handleFirestoreError(error, OperationType.DELETE, `${colName}/${docSnap.id}`);
+          }
+        }
+      }
+
+      if (options?.resetSettings !== false) {
+        const settingRef = doc(db, 'storeSettings', 'public');
+        await setDoc(settingRef, {
+          settingId: 'public',
+          storeName: 'DAVAO TECH BARGAIN',
+          storeTagline: 'Precision PC Hardware & Custom Engineering',
+          storeEmail: '',
+          storePhone: '',
+          storeAddress: '',
+          facebookUrl: '',
+          messengerUrl: '',
+          shippingMode: 'free',
+          shippingBaseFeeCentavos: 0,
+          shippingFlatFeeCentavos: 0,
+          freeShippingThresholdCentavos: 0,
+          paymongoMode: 'test',
+          gcashEnabled: true,
+          gcashMode: 'direct_qr',
+          gcashAccountName: '',
+          gcashAccountNumber: '',
+          gcashQrUrl: '',
+          gcashInstructions: 'Scan the GCash QR code or send exact amount, then enter your GCash Reference No. below.',
+          bpiEnabled: true,
+          bpiAccountName: '',
+          bpiAccountNumber: '',
+          bpiQrUrl: '',
+          bpiInstructions: 'Scan the BPI QR code or transfer to our BPI account, then enter your BPI Reference No. below.',
+          codEnabled: true,
+          cashPaymentEnabled: true,
+          updatedAt: serverTimestamp(),
+        }).catch((error) => {
+          handleFirestoreError(error, OperationType.WRITE, 'storeSettings/public');
+        });
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+      }
+      broadcastLiveSync(['products', 'inventory', 'orders', 'payments', 'settings'], 'admin');
+      return { deletedCount, skippedImmutable: true };
     },
     [firebaseUser, hasAdminCloudDoc]
   );
@@ -2919,6 +2997,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         cloudAddresses,
         cloudInquiries,
         loginWithGoogle,
+        loginWithGoogleRedirect,
         logoutGoogle,
         toggleCloudWishlist,
         saveCloudAddress,
@@ -2929,6 +3008,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         syncProductsToCloudCatalog,
         syncSingleProductToCloudCatalog,
         deleteProductsFromCloudCatalog,
+        resetCloudStoreData,
         deductCatalogStockOnCheckout,
         cloudStaffAccounts,
         syncStaffAccountsToCloud,

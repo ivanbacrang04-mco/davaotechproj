@@ -52,6 +52,7 @@ import {
   upsertAdminStaffVault,
 } from '../../lib/staffVault.ts';
 import {
+  clearAllStoreVaults,
   getAdminSettingsVault,
   markSettingsPendingCloudSync,
   normalizeWebUrlClient,
@@ -2679,6 +2680,7 @@ export function AdminSettingsModule() {
     loginWithGoogle,
     logoutGoogle,
     syncProductsToCloudCatalog,
+    resetCloudStoreData,
     syncStaffAccountsToCloud,
     deleteStaffAccountsFromCloud,
     syncAdminAccountToCloud,
@@ -2717,6 +2719,12 @@ export function AdminSettingsModule() {
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [showNewAdminPw, setShowNewAdminPw] = useState(false);
   const [updatingAdminPw, setUpdatingAdminPw] = useState(false);
+  const [showFactoryResetBox, setShowFactoryResetBox] = useState(false);
+  const [factoryResetText, setFactoryResetText] = useState('');
+  const [factoryResetIncludeStaff, setFactoryResetIncludeStaff] = useState(true);
+  const [factoryResetSettings, setFactoryResetSettings] = useState(true);
+  const [factoryResetIncludeAdmin, setFactoryResetIncludeAdmin] = useState(false);
+  const [runningFactoryReset, setRunningFactoryReset] = useState(false);
 
   const load = () => {
     apiFetch<{
@@ -4154,6 +4162,173 @@ export function AdminSettingsModule() {
               </table>
             </div>
           </>
+        )}
+      </div>
+
+      {/* Reset System to Brand New */}
+      <div className="bg-[#0F131C] border border-red-500/25 rounded-xl p-4 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-red-400" />
+              Reset System to Brand New
+            </h3>
+            <p className="text-xs text-slate-400">
+              Clears products, orders, payments, logs, and cached overrides (including connected Cloud DB records). Categories, brands, and all controls stay ready for fresh setup.
+            </p>
+          </div>
+          {!showFactoryResetBox && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowFactoryResetBox(true);
+                setFactoryResetText('');
+              }}
+              className="px-3 py-1.5 rounded-lg border border-red-500/40 bg-red-500/10 text-xs font-medium text-red-300 hover:bg-red-500/20 inline-flex items-center gap-1.5"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Start Fresh Reset
+            </button>
+          )}
+        </div>
+
+        {showFactoryResetBox && (
+          <div className="rounded-lg border border-red-500/30 bg-[#07090E] p-4 space-y-3 text-xs">
+            <div className="space-y-2 text-slate-300">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={factoryResetIncludeStaff}
+                  onChange={(e) => setFactoryResetIncludeStaff(e.target.checked)}
+                  className="rounded border-white/25 bg-[#0F131C] text-red-500"
+                />
+                Clear all Staff accounts
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={factoryResetSettings}
+                  onChange={(e) => setFactoryResetSettings(e.target.checked)}
+                  className="rounded border-white/25 bg-[#0F131C] text-red-500"
+                />
+                Reset contact info, social links, shipping fees, and GCash/BPI details to blank defaults
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none text-red-300">
+                <input
+                  type="checkbox"
+                  checked={factoryResetIncludeAdmin}
+                  onChange={(e) => setFactoryResetIncludeAdmin(e.target.checked)}
+                  className="rounded border-red-400/40 bg-[#0F131C] text-red-500"
+                />
+                Also remove Admin account (returns system to first-run Admin setup screen)
+              </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] text-slate-400">
+                Type <span className="font-mono font-semibold text-red-300">RESET</span> to confirm wiping existing data:
+              </label>
+              <input
+                type="text"
+                value={factoryResetText}
+                onChange={(e) => setFactoryResetText(e.target.value)}
+                placeholder="RESET"
+                className="w-full sm:w-56 bg-[#0F131C] border border-red-500/35 rounded-lg px-3 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-red-400"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={runningFactoryReset || factoryResetText.trim().toUpperCase() !== 'RESET'}
+                onClick={async () => {
+                  setRunningFactoryReset(true);
+                  try {
+                    let cloudDeleted = 0;
+                    if (firebaseUser?.emailVerified && isBootstrapAdmin) {
+                      const cloudRes = await resetCloudStoreData({
+                        includeStaff: factoryResetIncludeStaff,
+                        resetSettings: factoryResetSettings,
+                      });
+                      cloudDeleted = cloudRes.deletedCount;
+                      if (factoryResetIncludeAdmin) {
+                        await deleteAdminAccountFromCloud(firebaseUser).catch(() => false);
+                      }
+                    }
+
+                    await apiFetch('/api/admin/factory-reset', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        confirmText: 'RESET',
+                        includeStaff: factoryResetIncludeStaff,
+                        includeAdmin: factoryResetIncludeAdmin,
+                        resetSettings: factoryResetSettings,
+                      }),
+                    }).catch(() => null);
+
+                    clearAllStoreVaults();
+                    if (factoryResetIncludeStaff) {
+                      try {
+                        window.localStorage.removeItem('dtb_admin_staff_vault');
+                        window.localStorage.removeItem('dtb_admin_staff_deleted');
+                        window.localStorage.removeItem('dtb_admin_staff_pending_cloud_deletes');
+                        window.localStorage.removeItem('dtb_staff_self_snapshots');
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    }
+                    if (factoryResetIncludeAdmin) {
+                      try {
+                        window.localStorage.removeItem('dtb_admin_vault');
+                        window.localStorage.removeItem('dtb_admin_self_snapshots');
+                      } catch {
+                        // Ignore storage errors
+                      }
+                      logoutSession();
+                      if (firebaseUser) {
+                        await logoutGoogle().catch(() => {});
+                      }
+                      notify('System reset to brand new. Create your new Admin account to begin.', 'success');
+                      navigate('/admin/login');
+                      return;
+                    }
+
+                    setShowFactoryResetBox(false);
+                    setFactoryResetText('');
+                    refreshSettings();
+                    load();
+                    notify(
+                      cloudDeleted > 0
+                        ? `System reset complete (${cloudDeleted} Cloud DB record(s) cleared). Ready for fresh setup.`
+                        : 'System data cleared. Ready for fresh setup.',
+                      'success'
+                    );
+                  } catch (err: unknown) {
+                    notify(
+                      err instanceof Error ? err.message : 'Unable to complete system reset.',
+                      'error'
+                    );
+                  } finally {
+                    setRunningFactoryReset(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-500 disabled:opacity-45"
+              >
+                {runningFactoryReset ? 'Resetting...' : 'Confirm Reset to Brand New'}
+              </button>
+              <button
+                type="button"
+                disabled={runningFactoryReset}
+                onClick={() => {
+                  setShowFactoryResetBox(false);
+                  setFactoryResetText('');
+                }}
+                className="px-3 py-1.5 rounded-lg border border-white/15 text-xs text-slate-300 hover:bg-white/5"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
         )}
       </div>
     </div>

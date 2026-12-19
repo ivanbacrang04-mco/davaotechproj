@@ -620,3 +620,28 @@ export function pickLatestCloudBySku<T extends { sku?: string; updatedAtMs?: num
   return map;
 }
 
+export function clearAllStoreVaults(): void {
+  if (typeof window === 'undefined') return;
+  const keys = [
+    SETTINGS_VAULT_KEY,
+    SETTINGS_PENDING_CLOUD_SYNC_KEY,
+    CATALOG_VAULT_KEY,
+    CATALOG_DELETED_KEY,
+    CATALOG_PENDING_CLOUD_DELETES_KEY,
+    CATALOG_DIRTY_SKUS_KEY,
+    LOCAL_STOCK_OVERRIDES_KEY,
+    LOCAL_ORDER_STOCK_RECEIPTS_KEY,
+    ADMIN_STOCK_OVERRIDES_KEY,
+    ADMIN_FEATURED_OVERRIDES_KEY,
+  ];
+  for (const key of keys) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // Ignore storage removal errors
+    }
+  }
+  window.dispatchEvent(new CustomEvent('dtb:stock-updated'));
+}
+
+

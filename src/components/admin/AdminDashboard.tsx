@@ -62,6 +62,7 @@ import {
   getClientAuthEpoch,
   isQuotaExceededError,
 } from '../../lib/api.ts';
+import { GooglePopupBlockedError, isGoogleAuthInEmbeddedFrame } from '../../lib/firebase.ts';
 import { prepareUploadImageDataUrl } from '../../lib/imageUpload.ts';
 import {
   clearPendingCloudDeletes,
@@ -273,6 +274,7 @@ export function AdminDashboard() {
     firebaseUser,
     firestoreConnected,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     isBootstrapAdmin,
     cloudStaffAccounts,
     syncStaffAccountsToCloud,
@@ -289,6 +291,7 @@ export function AdminDashboard() {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [focusedTrackingOrderNumber, setFocusedTrackingOrderNumber] = useState<string | null>(null);
   const [connectingCloudDb, setConnectingCloudDb] = useState(false);
+  const [cloudPopupBlocked, setCloudPopupBlocked] = useState<{ inFrame: boolean; message: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
@@ -299,6 +302,7 @@ export function AdminDashboard() {
   const handleQuickConnectCloudDb = async () => {
     if (connectingCloudDb) return;
     setConnectingCloudDb(true);
+    setCloudPopupBlocked(null);
     try {
       const fbUser = await loginWithGoogle();
       const adminVault = getAdminVault();
@@ -315,8 +319,25 @@ export function AdminDashboard() {
       }
       notify(`Cloud Database connected (${fbUser.email || 'Google'}).`, 'success');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setCloudPopupBlocked({ inFrame: err.inFrame, message: err.message });
+      }
       notify(err instanceof Error ? err.message : 'Google Cloud DB sign-in cancelled.', 'error');
     } finally {
+      setConnectingCloudDb(false);
+    }
+  };
+
+  const handleFullPageCloudSignIn = async () => {
+    if (connectingCloudDb) return;
+    setConnectingCloudDb(true);
+    try {
+      await loginWithGoogleRedirect();
+    } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setCloudPopupBlocked({ inFrame: err.inFrame, message: err.message });
+      }
+      notify(err instanceof Error ? err.message : 'Unable to start full-page Google sign-in.', 'error');
       setConnectingCloudDb(false);
     }
   };
@@ -1257,18 +1278,44 @@ export function AdminDashboard() {
 
         {!(firebaseUser?.emailVerified && isBootstrapAdmin) && (
           <div className="px-3 sm:px-6 py-2.5 bg-amber-500/10 border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <p className="text-amber-200">
-              <strong className="font-semibold text-amber-100">Local Device Mode:</strong>{' '}
-              Product, stock, price & store changes save on this browser only until you connect Google Cloud DB to sync automatically across Customer & Staff devices.
-            </p>
-            <button
-              type="button"
-              disabled={connectingCloudDb}
-              onClick={() => void handleQuickConnectCloudDb()}
-              className="px-3 py-1 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] disabled:opacity-50 shrink-0"
-            >
-              {connectingCloudDb ? 'Connecting...' : 'Connect Cloud DB'}
-            </button>
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-amber-200">
+                <strong className="font-semibold text-amber-100">Local Device Mode:</strong>{' '}
+                {cloudPopupBlocked
+                  ? cloudPopupBlocked.message
+                  : 'Product, stock, price & store changes save on this browser only until you connect Google Cloud DB to sync automatically across Customer & Staff devices.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {cloudPopupBlocked && isGoogleAuthInEmbeddedFrame() ? (
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '/admin'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1 rounded-lg bg-amber-500 text-[#07090E] font-bold hover:bg-amber-400 inline-flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Open in New Tab</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled={connectingCloudDb}
+                  onClick={() => void handleFullPageCloudSignIn()}
+                  className="px-3 py-1 rounded-lg border border-amber-400/50 bg-amber-500/15 text-amber-100 font-semibold hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  Use Full-Page Sign-In
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={connectingCloudDb}
+                onClick={() => void handleQuickConnectCloudDb()}
+                className="px-3 py-1 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0073DB] disabled:opacity-50 shrink-0"
+              >
+                {connectingCloudDb ? 'Connecting...' : 'Connect Cloud DB'}
+              </button>
+            </div>
           </div>
         )}
 

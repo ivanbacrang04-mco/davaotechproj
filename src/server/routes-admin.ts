@@ -2890,3 +2890,163 @@ adminRouter.post('/push/broadcast', requirePermission('settings.manage'), async 
         : 'No matching active push subscribers yet.',
   });
 });
+
+adminRouter.post('/factory-reset', requirePermission('settings.manage'), (req: AuthedRequest, res) => {
+  const confirmText = sanitizeText(req.body?.confirmText, 20).toUpperCase();
+  if (confirmText !== 'RESET') {
+    return res.status(400).json({ error: 'Type RESET to confirm clearing system data.' });
+  }
+
+  const includeStaff = req.body?.includeStaff !== false;
+  const includeAdmin = req.body?.includeAdmin === true;
+  const resetSettings = req.body?.resetSettings !== false;
+  const nextAuthEpoch = `epoch_reset_${Date.now()}`;
+
+  const clearedTables = [
+    'cart_items',
+    'carts',
+    'wishlist_items',
+    'wishlists',
+    'pc_build_items',
+    'pc_builds',
+    'product_reviews',
+    'product_images',
+    'product_categories',
+    'product_variants',
+    'inventory_logs',
+    'inventory',
+    'order_items',
+    'payment_webhook_events',
+    'refunds',
+    'payments',
+    'shipping',
+    'orders',
+    'products',
+    'promotions',
+    'coupons',
+    'support_inquiries',
+    'notifications',
+    'audit_logs',
+    'uploaded_assets',
+    'push_subscriptions',
+    'deleted_staff_tombstones',
+  ];
+
+  const tx = db.transaction(() => {
+    for (const table of clearedTables) {
+      db.prepare(`DELETE FROM ${table}`).run();
+    }
+
+    if (includeAdmin) {
+      db.prepare('DELETE FROM addresses').run();
+      db.prepare('DELETE FROM customer_profiles').run();
+      db.prepare('DELETE FROM user_roles').run();
+      db.prepare('DELETE FROM users').run();
+      db.prepare(
+        `INSERT INTO store_settings (setting_key, setting_value, updated_at)
+         VALUES ('auth_reset_epoch', ?, datetime('now'))
+         ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
+      ).run(nextAuthEpoch);
+    } else if (includeStaff) {
+      // Keep Admin/Super Admin accounts only; clear customers and staff
+      db.prepare(
+        `DELETE FROM users WHERE id NOT IN (
+           SELECT user_id FROM user_roles WHERE role IN ('Super Admin', 'Admin')
+         )`
+      ).run();
+    } else {
+      // Keep Admin and Staff accounts; clear customer accounts
+      db.prepare(
+        `DELETE FROM users WHERE id NOT IN (
+           SELECT user_id FROM user_roles WHERE role IN ('Super Admin', 'Admin', 'Staff', 'Sales Staff', 'Inventory Staff', 'Payment Staff')
+         )`
+      ).run();
+    }
+
+    if (resetSettings) {
+      const blankKeys: [string, string][] = [
+        ['store_email', ''],
+        ['store_phone', ''],
+        ['store_address', ''],
+        ['facebook_url', ''],
+        ['messenger_url', ''],
+        ['shipping_mode', 'free'],
+        ['shipping_base_fee_centavos', '0'],
+        ['shipping_flat_fee_centavos', '0'],
+        ['free_shipping_threshold_centavos', '0'],
+        ['paymongo_mode', process.env.PAYMONGO_MODE || 'test'],
+        ['gcash_enabled', '1'],
+        ['gcash_mode', 'direct_qr'],
+        ['gcash_account_name', ''],
+        ['gcash_account_number', ''],
+        ['gcash_qr_url', ''],
+        ['gcash_instructions', 'Scan the GCash QR code or send exact amount, then enter your GCash Reference No. below.'],
+        ['bpi_enabled', '1'],
+        ['bpi_account_name', ''],
+        ['bpi_account_number', ''],
+        ['bpi_qr_url', ''],
+        ['bpi_instructions', 'Scan the BPI QR code or transfer to our BPI account, then enter your BPI Reference No. below.'],
+        ['cod_enabled', '1'],
+        ['cash_payment_enabled', '1'],
+      ];
+      const upsertSetting = db.prepare(
+        `INSERT INTO store_settings (setting_key, setting_value, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
+      );
+      for (const [k, v] of blankKeys) {
+        upsertSetting.run(k, v);
+      }
+    }
+
+    // Reset auto-increment counters for wiped tables if sqlite_sequence exists
+    const seqExists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")
+      .get();
+    if (seqExists) {
+      const seqTables = includeAdmin
+        ? [...clearedTables, 'addresses', 'customer_profiles', 'users']
+        : clearedTables;
+      const delSeq = db.prepare('DELETE FROM sqlite_sequence WHERE name = ?');
+      for (const tbl of seqTables) {
+        delSeq.run(tbl);
+      }
+    }
+  });
+
+  tx();
+
+  if (!IS_VERCEL) {
+    try {
+      const uploadDir = path.join(getUploadsRootDir(), 'products');
+      if (fs.existsSync(uploadDir)) {
+        for (const entry of fs.readdirSync(uploadDir)) {
+          try {
+            fs.rmSync(path.join(uploadDir, entry), { recursive: true, force: true });
+          } catch {
+            // Ignore individual file removal error
+          }
+        }
+      }
+    } catch {
+      // Ignore upload directory cleanup error
+    }
+  }
+
+  checkpointDatabase();
+  emitLiveSync(['products', 'inventory', 'orders', 'payments', 'settings', 'inquiries'], {
+    source: 'admin',
+  });
+
+  res.json({
+    ok: true,
+    includeStaff,
+    includeAdmin,
+    resetSettings,
+    authEpoch: includeAdmin ? nextAuthEpoch : undefined,
+    message: includeAdmin
+      ? 'System reset complete. All data and admin accounts cleared for brand-new setup.'
+      : 'System data cleared. Categories, brands, and controls are ready for fresh setup.',
+  });
+});
+
