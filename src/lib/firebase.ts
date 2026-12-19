@@ -182,13 +182,26 @@ export async function signInWithGoogle(): Promise<User> {
           await signInWithRedirect(auth, googleProvider);
           // Page is navigating away to Google OAuth — do not throw a premature error
           return await new Promise<User>(() => {});
-        } catch {
+        } catch (redirectErr: unknown) {
           markGoogleRedirectPending(false);
+          const rCode =
+            redirectErr && typeof redirectErr === 'object' && 'code' in redirectErr
+              ? String((redirectErr as { code?: unknown }).code || '')
+              : '';
+          if (rCode === 'auth/unauthorized-domain') {
+            const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+            throw new Error(
+              `Domain "${host}" is not authorized in Firebase Authentication. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
+            );
+          }
+          const rMsg = redirectErr instanceof Error ? redirectErr.message : '';
+          throw new GooglePopupBlockedError(
+            rMsg
+              ? `Pop-up sign-in was blocked and redirect could not start (${rMsg}). Use the button below to try Full-Page Sign-In or allow pop-ups.`
+              : 'Pop-up sign-in was blocked. Click "Use Full-Page Sign-In" below to sign in without pop-ups.',
+            false
+          );
         }
-        throw new GooglePopupBlockedError(
-          'Pop-up sign-in was blocked. Click "Use Full-Page Sign-In" below to sign in without pop-ups.',
-          false
-        );
       }
       throw new GooglePopupBlockedError(
         'Pop-up sign-in was blocked inside this preview frame. Click "Open in New Tab" below, then click Connect Cloud DB.',

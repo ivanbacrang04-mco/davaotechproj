@@ -8,6 +8,7 @@ import { BrandLogoMark } from '../BrandMark.tsx';
 import { InvalidGmailModal } from '../auth/InvalidGmailModal.tsx';
 import { findAdminSelfSnapshot, saveAdminSelfSnapshot } from '../../lib/adminVault.ts';
 import { clearAllStoreVaults } from '../../lib/storeVault.ts';
+import { GooglePopupBlockedError, isGoogleAuthInEmbeddedFrame } from '../../lib/firebase.ts';
 import type { UserSession } from '../../shared/types.ts';
 
 type ApiErr = Error & {
@@ -27,12 +28,14 @@ export function AdminLoginPage() {
     cloudCatalog,
     cloudStoreContact,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     fetchAdminAccountFromCloud,
     syncAdminAccountToCloud,
     resetCloudStoreData,
     deleteAdminAccountFromCloud,
   } = useFirebase();
   const [cleaningCloud, setCleaningCloud] = useState(false);
+  const [googlePopupBlocked, setGooglePopupBlocked] = useState(false);
   const [bootstrapStatus, setBootstrapStatus] = useState<{
     needsFirstRunSetup: boolean;
     envPasscodeConfigured: boolean;
@@ -168,8 +171,14 @@ export function AdminLoginPage() {
         setFullName(fbUser.displayName);
       }
       setInvalidModal((prev) => ({ ...prev, open: false }));
+      setGooglePopupBlocked(false);
       notify(`Connected Google Gmail: ${check.email}`, 'success');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setGooglePopupBlocked(true);
+        setError(err.message);
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Google Sign-In cancelled or failed.';
       if (
         msg.includes('popup') ||
@@ -352,10 +361,16 @@ export function AdminLoginPage() {
           fbUser
         ).catch(() => false);
       }
+      setGooglePopupBlocked(false);
       loginSession(res.token, res.user);
       notify(`Signed in with connected Gmail (${res.user.email}).`, 'success');
       navigate('/admin');
     } catch (err: unknown) {
+      if (err instanceof GooglePopupBlockedError) {
+        setGooglePopupBlocked(true);
+        setError(err.message);
+        return;
+      }
       const apiErr = err as ApiErr;
       const msg = apiErr instanceof Error ? apiErr.message : 'Google Admin Sign-In failed.';
       if (
@@ -608,7 +623,12 @@ export function AdminLoginPage() {
                     );
                     void refreshBootstrapStatus();
                   } catch (err: unknown) {
-                    setError(err instanceof Error ? err.message : 'Unable to clear Cloud DB data.');
+                    if (err instanceof GooglePopupBlockedError) {
+                      setGooglePopupBlocked(true);
+                      setError(err.message);
+                    } else {
+                      setError(err instanceof Error ? err.message : 'Unable to clear Cloud DB data.');
+                    }
                   } finally {
                     setCleaningCloud(false);
                   }
@@ -622,9 +642,68 @@ export function AdminLoginPage() {
                   ? 'Wipe Cloud DB Now (Brand New)'
                   : 'Sign In & Wipe Cloud DB (Brand New)'}
               </button>
+              {googlePopupBlocked && !canWipeNow && (
+                <div className="space-y-2 pt-1">
+                  {error && (
+                    <p className="text-[11px] text-amber-100 leading-relaxed">{error}</p>
+                  )}
+                  {isGoogleAuthInEmbeddedFrame() ? (
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '/admin/login'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+                    >
+                      Open in New Tab
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void loginWithGoogleRedirect().catch((err: unknown) => {
+                          setError(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                        })
+                      }
+                      className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+                    >
+                      Use Full-Page Sign-In
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })()}
+
+        {googlePopupBlocked && cloudCatalog.length === 0 && !cloudStoreContact?.storeAddress && (
+          <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3.5 space-y-2 text-xs">
+            <p className="text-amber-200 leading-relaxed">
+              {error || 'Pop-up sign-in was blocked. Use Full-Page Sign-In below without pop-ups.'}
+            </p>
+            {isGoogleAuthInEmbeddedFrame() ? (
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '/admin/login'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+              >
+                Open in New Tab
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  void loginWithGoogleRedirect().catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                  })
+                }
+                className="w-full py-2 px-3 rounded-lg bg-[#0088FF] text-white font-semibold hover:bg-[#0077E0] inline-flex items-center justify-center gap-1.5"
+              >
+                Use Full-Page Sign-In
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="bg-[#0F131C] border border-white/12 rounded-xl p-6 sm:p-8 space-y-6">
           {checkingBootstrap ? (

@@ -38,7 +38,11 @@ import {
   type CloudPaymentRecord,
   type CloudSupportInquiry,
 } from '../../context/FirebaseContext.tsx';
-import { firebaseProjectInfo } from '../../lib/firebase.ts';
+import {
+  firebaseProjectInfo,
+  GooglePopupBlockedError,
+  isGoogleAuthInEmbeddedFrame,
+} from '../../lib/firebase.ts';
 import {
   apiFetch,
   exportReportToExcel,
@@ -2678,6 +2682,7 @@ export function AdminSettingsModule() {
     isBootstrapAdmin,
     firestoreConnected,
     loginWithGoogle,
+    loginWithGoogleRedirect,
     logoutGoogle,
     syncProductsToCloudCatalog,
     resetCloudStoreData,
@@ -2698,6 +2703,7 @@ export function AdminSettingsModule() {
   const [freeThresholdPeso, setFreeThresholdPeso] = useState('0');
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState('');
+  const [settingsPopupBlocked, setSettingsPopupBlocked] = useState(false);
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
   const [selectedAuditIds, setSelectedAuditIds] = useState<number[]>([]);
   const [confirmDeleteAuditId, setConfirmDeleteAuditId] = useState<number | null>(null);
@@ -3144,27 +3150,60 @@ export function AdminSettingsModule() {
                 Cloud DB Synced
               </span>
             ) : (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const u = await loginWithGoogle();
-                    if (isBootstrapAdmin || u.email === 'bacrangwendelivan@gmail.com' || u.email === 'ivanbacrang04@gmail.com') {
-                      notify('Cloud DB connected. Saving settings now syncs Store Contact across all devices.', 'success');
-                    } else {
-                      notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setSettingsError('');
+                    try {
+                      const u = await loginWithGoogle();
+                      setSettingsPopupBlocked(false);
+                      if (isBootstrapAdmin || u.email === 'bacrangwendelivan@gmail.com' || u.email === 'ivanbacrang04@gmail.com') {
+                        notify('Cloud DB connected. Saving settings now syncs Store Contact across all devices.', 'success');
+                      } else {
+                        notify('Signed in, but only the verified Store Admin Google account can sync Store Contact.', 'info');
+                      }
+                    } catch (err: unknown) {
+                      if (err instanceof GooglePopupBlockedError) {
+                        setSettingsPopupBlocked(true);
+                        setSettingsError(err.message);
+                      } else {
+                        notify(
+                          err instanceof Error ? err.message : 'Google sign-in cancelled.',
+                          'error'
+                        );
+                      }
                     }
-                  } catch (err: unknown) {
-                    notify(
-                      err instanceof Error ? err.message : 'Google sign-in cancelled.',
-                      'error'
-                    );
-                  }
-                }}
-                className="px-2.5 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25"
-              >
-                Connect Cloud DB
-              </button>
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0088FF]/15 border border-[#0088FF]/35 text-[11px] font-semibold text-[#66B8FF] hover:bg-[#0088FF]/25"
+                >
+                  Connect Cloud DB
+                </button>
+                {settingsPopupBlocked && (
+                  isGoogleAuthInEmbeddedFrame() ? (
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '/admin'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0088FF] text-white text-[11px] font-semibold hover:bg-[#0077E0]"
+                    >
+                      Open in New Tab
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void loginWithGoogleRedirect().catch((err: unknown) => {
+                          setSettingsError(err instanceof Error ? err.message : 'Full-page sign-in failed.');
+                        })
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0088FF] text-white text-[11px] font-semibold hover:bg-[#0077E0]"
+                    >
+                      Use Full-Page Sign-In
+                    </button>
+                  )
+                )}
+              </div>
             )}
             <span className="text-xs text-slate-400">
               PayMongo Secret Key: {settings.paymongo_secret_configured === '1' ? 'Configured in Server Env' : 'Not Configured (Sandbox Mode)'}
